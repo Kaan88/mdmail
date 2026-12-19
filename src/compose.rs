@@ -3344,7 +3344,34 @@ mod gate_tests {
             let doc = rte::doc();
             assert!(contiguous(&doc));
             assert!(!doc.blocks.iter().any(|b| b.text() == "Bea Lab" || b.text() == "Logo"));
-            // saved as a draft and reopened, the signature is still the automatic one
+            // saved as a draft and reopened, the signature is still the automatic one (the text
+            // editor does not keep an HTML signature through a draft, tables or not)
+            if !rich {
+                let paragraphs = [
+                    serde_json::json!({"id":"work","email":"me@example.org","htmlSignature":"<p>Ada Lovelace CEO</p><p>Confidential notice</p>"}),
+                    serde_json::json!({"id":"lab","email":"me@lab.example","htmlSignature":"<p>Logo</p><p>Bea Lab</p>"}),
+                ];
+                let reopened_swaps = |ids: &[serde_json::Value]| {
+                    start(ComposeKind::New, None, "", &[]);
+                    rte::set_doc(Doc { blocks: vec![Block::para("Hello")] });
+                    set_identities("me@example.org", "", ids, &ReplyFrom::default());
+                    assert!(apply_signature(0));
+                    let out = outgoing(&Fields::default());
+                    let (start_line, end_line) = out.draft_signature.expect("signature lines");
+                    let message = serde_json::json!({
+                        "id":"draft", "from":[{"email":"me@example.org"}],
+                        "header:X-Mdmail-Draft-Signature:asText": format!("{start_line}-{end_line}"),
+                        "htmlBody":[{"partId":"h","type":"text/html"}],
+                        "textBody":[{"partId":"t","type":"text/plain"}],
+                        "bodyValues":{"h":{"value": out.html.clone().unwrap()}, "t":{"value": out.text.clone()}}
+                    });
+                    let (opening, _) = start_draft(&message);
+                    set_ordered_identities(ids, &opening.reply);
+                    apply_signature(1)
+                };
+                assert_eq!(reopened_swaps(&ids), reopened_swaps(&paragraphs));
+                continue;
+            }
             let out = outgoing(&Fields::default());
             let (start_line, end_line) = out.draft_signature.expect("signature lines");
             let message = serde_json::json!({

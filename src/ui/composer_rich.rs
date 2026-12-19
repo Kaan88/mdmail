@@ -1795,7 +1795,13 @@ fn clipboard_blocks(html: &str) -> (Vec<Block>, bool) {
             i += 1;
         }
         if rows < 2 || cols < 2 {
-            for block in &mut blocks[start..i] { block.kind = Kind::Para; }
+            // one cell (a number copied from a spreadsheet) is text for the line it goes into,
+            // whatever its alignment
+            let single = i - start == 1;
+            for block in &mut blocks[start..i] {
+                block.kind = Kind::Para;
+                if single { block.align = Align::Left; }
+            }
         }
     }
     let mut has_image = false;
@@ -2493,7 +2499,7 @@ mod tests {
         let _rich = crate::compose::RichEditorScope::enabled();
         let sku = "SKU-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJ";
         let mut body = RichBody::new(Doc::from_text(""));
-        assert!(body.paste_html(&format!("<table><tr><td>{sku}</td><td>next</td><td>last</td></tr></table>")));
+        assert!(body.paste_html(&format!("<table><tr><td>{sku}</td><td>next</td><td>last</td></tr><tr><td>a</td><td>b</td><td>c</td></tr></table>")));
         let mut gfx = Gfx::new();
         let mut bmp = mdshared_text::Bitmap::new(260, 200);
         let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
@@ -2562,7 +2568,7 @@ mod tests {
     fn one_right_aligned_cell_pastes_into_a_sentence() {
         let _rich = crate::compose::RichEditorScope::enabled();
         let mut body = RichBody::new(Doc::from_text(""));
-        assert!(body.paste_html("<table><tr><td>Total</td><td style=\"text-align:right\">1,234</td></tr></table>"));
+        assert!(body.paste_html("<table><tr><td>Item</td><td>Sum</td></tr><tr><td>Total</td><td style=\"text-align:right\">1,234</td></tr></table>"));
         let number = body.editor.doc.blocks.iter().position(|b| b.text() == "1,234").unwrap();
         assert_eq!(body.editor.doc.blocks[number].align, Align::Right);
         body.editor.select(Pos::new(number, 0), Pos::new(number, 5));
@@ -2573,6 +2579,12 @@ mod tests {
         let texts: Vec<_> = body.editor.doc.blocks.iter().map(|b| b.text()).collect();
         assert_eq!(texts, ["The total is 1,234 today."]);
         assert_eq!(body.editor.doc.blocks[0].align, Align::Left);
+        // one cell copied from a spreadsheet (a table of one cell) goes in the same way
+        let mut body = RichBody::new(Doc::from_text("The total is  today."));
+        body.editor.select(Pos::new(0, 13), Pos::new(0, 13));
+        assert!(body.paste_html("<table><tr><td style=\"text-align:right\">1,234</td></tr></table>"));
+        let texts: Vec<_> = body.editor.doc.blocks.iter().map(|b| b.text()).collect();
+        assert_eq!(texts, ["The total is 1,234 today."]);
     }
 
     #[test]
