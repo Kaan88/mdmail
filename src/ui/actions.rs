@@ -201,9 +201,9 @@ pub const RISKY_TTL: Duration = Duration::from_secs(10);
 /// The question "Open anyway?" about an attachment that can run a program.
 #[derive(Clone, Debug)]
 pub struct RiskyAsk {
-    /// The message and the attachment's card it is about.
+    /// The message and the attachment it is about (as the message lists it; None for a link).
     pub msg: String,
-    pub index: usize,
+    pub att: Option<serde_json::Value>,
     pub name: String,
     pub at: Instant,
     /// The keyboard is on "Open anyway" (else on Cancel).
@@ -554,7 +554,7 @@ mod tests {
     #[test]
     fn a_risky_open_needs_a_second_deliberate_press() {
         let t0 = Instant::now();
-        let q = RiskyAsk { msg: "m".into(), index: 0, name: "invoice.pdf.hta".into(), at: t0, on_open: false, link: None };
+        let q = RiskyAsk { msg: "m".into(), att: None, name: "invoice.pdf.hta".into(), at: t0, on_open: false, link: None };
         let ms = |n| t0 + Duration::from_millis(n);
         assert_eq!(q.press(ms(100), 1), RiskyPress::Ignore, "too soon");
         assert_eq!(q.press(ms(900), 2), RiskyPress::Ignore, "the second click of a double click");

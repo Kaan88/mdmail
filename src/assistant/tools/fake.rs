@@ -31,7 +31,7 @@ pub struct State {
 
 impl State {
     fn account_mut(&mut self, id: &str) -> &mut Account {
-        self.accounts.iter_mut().find(|a| a.id == id).unwrap_or_else(|| panic!("fake: no account {id}"))
+        self.accounts.iter_mut().find(|a| a.id == id).expect("fake: the test names an account the store does not have")
     }
 }
 
