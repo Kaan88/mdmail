@@ -5,9 +5,9 @@ GitHub release, its first line is the note Hub shows, and a release is refused w
 has no section here. Before tagging, rename "Unreleased" to the version and the date, for
 example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
-## Unreleased
+## 0.19.0 — 2026-12-20
 
-Attachments open in mdmail's own preview: PDFs, pictures, text and code, CSV tables, contacts and calendar files, without leaving the reader.
+The AI assistant can do much more of what you can: write and revise mail, plan repeating events with guests, and manage contacts, Files, filters and calendars, always asking before it emails anyone or deletes mail, events, contacts or files; attachments open in mdmail's own preview; cells copied from a spreadsheet paste as a table; and on Windows, notifications no longer fill up memory and the Servo reader shows emoji in colour.
 
 - Reader: clicking an attachment previews it in mdmail, in the same preview Files uses, when Settings > Reading > Attachment click action is "Preview when possible" (the default). PDFs, pictures (now TIFF too), text, source code, Markdown, HTML files and forwarded messages show as they do in Files, with the same size limits: nothing in them runs and nothing loads from the web, whatever your remote content setting, and their links are as safe as the message's (a link whose text names another address asks first; none work in a message marked as phishing). A CSV or TSV file shows as a table (its first 1,000 rows and 50 columns), a .vcf file lists its contacts and an .ics file its events. Escape or × closes the preview; Download saves the file and "Open in another app" hands it to the system's app as before (asking first about a file that can run a program). Word, Excel and PowerPoint files, archives, audio, video, SVG and files too large to preview still open in another app. The attachment's ⋯ menu has Preview and "Open in another app", and a conversation card's attachments preview too instead of being saved at once.
 - Contacts: a birthday that came from a .vcf file (a date without a time) now shows in the contact's details and is kept when you edit the contact, instead of showing nothing and being dropped on save.
