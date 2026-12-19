@@ -23,6 +23,7 @@ mod records;
 mod extras;
 mod writing;
 mod attachment;
+mod files;
 mod organise;
 pub(crate) use writing::{OUTGOING_KEY, UNREADABLE_ATTACHMENT};
 
@@ -560,6 +561,7 @@ pub fn all() -> &'static [Tool] {
         tools.extend(calendar::tools());
         tools.extend(jmap::tools());
         tools.extend(extras::tools());
+        tools.extend(files::tools());
         tools.extend(organise::tools());
         tools
     })
@@ -697,6 +699,10 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
                 || (matches!(tool.name, "move_messages" | "copy_messages") && args["_toTrashJunk"] == true)
                 || (tool.name == "mark_messages" && args["junk"] == true)
                 || (tool.name == "update_contact" && (args.get("emails").is_some() || args.get("phones").is_some()))
+                // the model's own text becomes a file: the user reads it first
+                || tool.name == "create_text_file"
+                // an outsider's bytes go into the user's Files
+                || tool.name == "save_attachment_to_files"
                 // a calendar change that emails other people (invitations, answers) or changes guests
                 || args["_alwaysAsk"] == true,
             name: tool.name,
@@ -712,7 +718,8 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
             html_link_count: args["_prepared"]["htmlLinkCount"].as_u64().map(|n| n as usize),
             confirm_label: tool.confirm_label.and_then(|f| f(&args)),
             danger: (risk == Risk::Confirm && tool.name != "send_message")
-                || (tool.name == "copy_messages" && args["_crossAccount"] == true),
+                || (tool.name == "copy_messages" && args["_crossAccount"] == true)
+                || (tool.name == "save_attachment_to_files" && (args["_crossLogin"] == true || args["_suspect"] == true)),
         };
         // The time the user takes to decide is not part of the tool execution budget.
         match wait_for_work(ctx, None, move |c| c.host.approve(&description, opts, &c.signal))? {
