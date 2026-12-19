@@ -48,7 +48,7 @@ icu_properties = { version = "2", default-features = false, features = ["compile
 # Confusables are used only for the summary. Grapheme boundaries keep marked text readable.
 unicode-security = "0.1"
 unicode-segmentation = "1"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
 # The window, its widgets and painter (U4, docs/UI-TOOLKIT-EVAL.md): the owner's toolkit, pinned
 # by commit. This pin includes the reader's in-step composition layer resizing and moves the
 # resize band away from the right and bottom scrollbars (toolkit pull request 393).
