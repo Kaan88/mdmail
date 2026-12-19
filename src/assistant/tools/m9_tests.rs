@@ -69,7 +69,7 @@ fn creates_default_durations_and_updates_keep_duration_and_series_scope() {
     assert_eq!(s.calls("CalendarEvent/set")[3]["update"]["weekly"]["duration"], "P1D");
     assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/done", "completed": false})).starts_with("Updated:"));
     assert_eq!(s.calls("CalendarEvent/set")[4]["update"]["done"]["percentComplete"], 0);
-    assert!(call(&c, "delete_calendar_item", json!({"id": "l1/a/weekly"})).starts_with("Deleted"));
+    assert!(call(&c, "delete_calendar_item", json!({"id": "l1/a/weekly", "scope": "all"})).starts_with("Deleted"));
     assert!(h.asked().last().unwrap().description.contains("the whole series"));
     assert!(s.calls("CalendarEvent/set").iter().all(|r| r["sendSchedulingMessages"] == false));
 }
@@ -534,7 +534,7 @@ fn missing_approval_means_no_calendar_writes() {
     for mode in [Actions::Off, Actions::Ask, Actions::Auto] {
         let s = store();
         let (c, h) = context(&s, mode, false);
-        call(&c, "delete_calendar_item", json!({"id": "l1/a/weekly"}));
+        call(&c, "delete_calendar_item", json!({"id": "l1/a/weekly", "scope": "all"}));
         if mode != Actions::Auto {
             call(&c, "create_event", json!({"title": "Skipped", "start": "2027-01-01"}));
             call(&c, "create_task", json!({"title": "Skipped"}));

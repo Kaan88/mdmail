@@ -115,25 +115,18 @@ fn pointer(path: &str) -> Vec<String> {
 
 fn patch(e: &mut Value, path: &str, value: &Value) {
     let parts = pointer(path);
-    match parts.as_slice() {
-        [a] => {
-            if value.is_null() {
-                e.as_object_mut().unwrap().remove(a);
-            } else {
-                e[a] = value.clone();
-            }
+    let (last, parents) = parts.split_last().expect("fake: an empty patch path");
+    let mut at = e;
+    for part in parents {
+        if at[part].is_null() {
+            at[part] = Value::Object(Map::new());
         }
-        [a, b] => {
-            if e[a].is_null() {
-                e[a] = Value::Object(Map::new());
-            }
-            if value.is_null() {
-                e[a].as_object_mut().unwrap().remove(b);
-            } else {
-                e[a][b] = value.clone();
-            }
-        }
-        other => panic!("fake: a patch path of {} parts", other.len()),
+        at = &mut at[part];
+    }
+    if value.is_null() {
+        at.as_object_mut().unwrap().remove(last);
+    } else {
+        at[last] = value.clone();
     }
 }
 
@@ -466,10 +459,11 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
                 let ids: Vec<_> = rows.iter().skip(position).take(limit).map(|r| &r["id"]).collect();
                 json!([name, {"accountId": account, "position": position, "total": rows.len(), "ids": ids}, id])
             }
-            "ContactCard/set" | "CalendarEvent/set" => {
+            "ContactCard/set" | "CalendarEvent/set" | "Calendar/set" => {
                 let kind = name.split_once('/').unwrap().0;
                 let rows = state.account_mut(&account).objects.entry(kind.into()).or_default();
-                json!([name, set_rows(rows, args, if kind == "ContactCard" { "ct" } else { "ev" }), id])
+                let prefix = match kind { "ContactCard" => "ct", "Calendar" => "cal", _ => "ev" };
+                json!([name, set_rows(rows, args, prefix), id])
             }
             "blob/download" => {
                 let blob = state.blobs.get(args["blobId"].as_str().unwrap_or("")).cloned();
