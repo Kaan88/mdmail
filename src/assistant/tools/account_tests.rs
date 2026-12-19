@@ -194,7 +194,7 @@ fn unsubscribe_uses_only_the_list_header_and_shows_where_it_goes() {
     assert!(refused("N3").contains("no usable List-Unsubscribe"));
     let page = refused("N4");
     assert!(page.contains("list.example") && page.contains("does not open"), "{page}");
-    assert!(refused("N5").contains("did not reach one of your sending addresses"));
+    assert!(refused("N5").contains("did not reach one of your own sending addresses"));
     assert!(refused("N6").contains("in Trash"));
     assert!(refused("N7").contains("in Junk"));
     let hidden = refused("N8");
