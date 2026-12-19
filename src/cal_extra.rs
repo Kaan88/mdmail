@@ -306,7 +306,7 @@ pub fn next_open_occurrence(t: &Value) -> Option<TaskOcc> {
 
 /// A task as the list shows it (Bulwark asListedTask): a series as its first open occurrence
 /// (that due date, its override's changes), under the series' id. Other tasks as they are.
-fn listed_task(t: &Value) -> (Value, TaskTickTarget) {
+pub(crate) fn listed_task(t: &Value) -> (Value, TaskTickTarget) {
     let occurrence = next_open_occurrence(t);
     let target = TaskTickTarget::new(t, occurrence.as_ref());
     let Some(o) = occurrence else { return (t.clone(), target) };
