@@ -103,7 +103,7 @@ pub(super) fn tools() -> Vec<Tool> {
                 "from": str_("Only tasks due at or after this ISO 8601 date or time."), "to": str_("Only tasks due before this ISO 8601 date or time."),
                 "text": str_("Match title, notes or steps."), "parent": str_("Only the subtasks of this task id.")}), &[]), tasks),
         Tool {
-            details: Some(|a| a["description"].as_str().filter(|text| !text.is_empty()).map(str::to_owned)),
+            details: Some(|a| a["description"].as_str().filter(|text| !text.is_empty()).map(events::details_text)),
             ..action("create_event", "Add an event using ISO 8601 local times, or dates with allDay true, optionally with reminders, a repeat rule, guests (they are emailed invitations, and the user is always asked first), a time zone, meeting link, show as, privacy and colour.",
             event_params(obj(json!({"title": p(), "start": p(), "end": p(), "allDay": bool_(""), "location": p(),
                 "description": p(), "calendar": p(), "reminders": reminders_param(EVENT_REMINDERS)}), &["title", "start"]),
@@ -117,7 +117,7 @@ pub(super) fn tools() -> Vec<Tool> {
                 "parent": str_("Make it a subtask of this task id; it goes in the parent's list."),
                 "reminders": reminders_param(TASK_REMINDERS)}), &["title"]),
             Risk::Change, describe_task, create),
-        action("update_calendar_item", "Change an event or task by id. Fields for one kind only are refused for the other. For a repeating event give occurrence (from list_events) with scope \"this\" to change one occurrence or \"all\" for the whole series; without occurrence the whole series changes. A change to a meeting you organise emails its guests unless notifyGuests is false; the user is then always asked first.",
+        Tool { details: Some(update_details as fn(&Value) -> Option<String>), ..action("update_calendar_item", "Change an event or task by id. Fields for one kind only are refused for the other. For a repeating event give occurrence (from list_events) with scope \"this\" to change one occurrence or \"all\" for the whole series; without occurrence the whole series changes. A change to a meeting you organise emails its guests unless notifyGuests is false; the user is then always asked first.",
             event_params(obj(json!({"id": p(), "calendar": str_(LOOKUP_CALENDAR), "moveTo": str_(MOVE_TO), "title": p(),
                 "occurrence": str_(OCCURRENCE), "scope": json!({"type": "string", "enum": ["this", "all"], "description": "Events only, with occurrence: change that occurrence only (this) or the whole series (all)."}),
                 "start": str_("New start (ISO 8601); for a task, when work on it starts (empty clears)."),
@@ -128,7 +128,7 @@ pub(super) fn tools() -> Vec<Tool> {
                 "reminders": reminders_param(UPDATE_REMINDERS)}), &["id"]),
                 &[("addGuests", "Events you organise: invite these people by email address."),
                     ("removeGuests", "Events you organise: take these guests off (by email address).")]),
-            Risk::Change, describe_update, update),
+            Risk::Change, describe_update, update) },
         Tool {
             confirm_label: Some(|_| Some("Delete".into())),
             ..action("delete_calendar_item", "Delete an event or task by id. A repeating event needs scope: \"this\" (one occurrence, give occurrence from list_events), \"following\" (that occurrence and the later ones) or \"all\" (the whole series); a repeating task is deleted whole. Deleting a meeting you organise emails its guests a cancellation. The user is always asked first.",
@@ -223,10 +223,11 @@ fn date_value(t: NaiveDateTime, all_day: bool, zone: Tz) -> Value {
     else { json!(utc(t, zone).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)) }
 }
 
+/// A series: rules, or occurrences of its own. A detached occurrence on its own (a recurrenceId
+/// without rules) is one event, deleted and changed as such.
 fn recurring(e: &Value) -> bool {
     !recur::rules(e).is_empty()
         || e["recurrenceOverrides"].as_object().is_some_and(|v| !v.is_empty())
-        || e["recurrenceId"].is_string()
 }
 
 /// A task as the Tasks list shows it: a repeating one as its next open occurrence (that due date
@@ -733,9 +734,9 @@ fn describe_task(a: &mut Value, ctx: &Ctx) -> Result<String, String> { describe_
 fn describe_new(a: &mut Value, ctx: &Ctx, task: bool) -> Result<String, String> {
     require_tasks(ctx, task)?;
     let user = crate::vacation::user_tz();
-    let title = str_arg(a, "title").trim();
-    if title.is_empty() { return Err("Give it a title.".into()); }
     check_types(a)?;
+    let title = events::capped("title", str_arg(a, "title").trim())?;
+    if title.is_empty() { return Err("Give it a title.".into()); }
     refuse_other_kind(a, task)?;
     if task && given(a, "completed").is_some() {
         return Err("create_task takes status, not completed: give status (for example \"completed\") instead.".into());
@@ -758,7 +759,9 @@ fn describe_new(a: &mut Value, ctx: &Ctx, task: bool) -> Result<String, String> 
         let parent = (uid.to_owned(), str_arg(&p, "title").to_owned());
         (t, c, Some(parent))
     };
-    let label = str_arg(&c, "name");
+    // what reaches the card is shown as it is: no hidden, control or bidi characters
+    let label = events::shown(str_arg(&c, "name"));
+    let shown_title = events::shown(title);
     let mut e = json!({"@type": if task { "Task" } else { "Event" }, "title": title, "uid": cal::new_uid(),
         "calendarIds": {str_arg(&c, "id"): true}});
     if let Some(d) = a["description"].as_str() { e["description"] = json!(d); }
@@ -768,10 +771,10 @@ fn describe_new(a: &mut Value, ctx: &Ctx, task: bool) -> Result<String, String> 
     }
     let mut desc = if task {
         e["progress"] = json!("needs-action");
-        let mut parts = vec![format!("Add task “{title}” to {label}")];
+        let mut parts = vec![format!("Add task “{shown_title}” to {label}")];
         if let Some((uid, ptitle)) = &parent {
             e["relatedTo"] = crate::cal_extra::related_with_parent(&Value::Null, "", uid);
-            parts.push(format!("as a subtask of “{ptitle}”"));
+            parts.push(format!("as a subtask of “{}”", events::shown(ptitle)));
         }
         let due = str_arg(a, "due").trim();
         for (key, text) in [("due", due), ("start", str_arg(a, "start").trim())] {
@@ -804,11 +807,11 @@ fn describe_new(a: &mut Value, ctx: &Ctx, task: bool) -> Result<String, String> 
         e["duration"] = json!(recur::duration_string(elapsed.num_seconds()));
         e["showWithoutTime"] = json!(all_day);
         if !all_day { e["timeZone"] = json!(read.name()); }
-        let place = str_arg(a, "location");
+        let place = events::capped("location", str_arg(a, "location"))?;
         if !place.is_empty() { e["locations"] = location(place); }
         let end = start.checked_add_signed(elapsed).ok_or("Date range is too large.")?;
-        let place = if place.is_empty() { String::new() } else { format!(" at {place}") };
-        let mut parts = vec![format!("Add event “{title}” in {label} on {start} – {end}{place}")];
+        let place = if place.is_empty() { String::new() } else { format!(" at {}", events::shown(place)) };
+        let mut parts = vec![format!("Add event “{shown_title}” in {label} on {start} – {end}{place}")];
         if let Some(z) = zone { parts.push(format!("time zone {}", z.name())); }
         let mut extra = Map::new();
         if let Some(Some(rule)) = events::event_rule(a, start)? {
@@ -1011,6 +1014,8 @@ fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     if !writable(&t, &c) { return Err("This calendar does not take changes.".into()); }
     check_types(a)?;
     refuse_other_kind(a, task)?;
+    // the card shows a new title and place whole
+    for key in ["title", "location"] { if let Some(v) = given(a, key).and_then(Value::as_str) { events::capped(key, v.trim())?; } }
     // moving is its own argument: `calendar` only finds the item. It is resolved first, so new
     // reminders avoid the default-alert ids of the target as well as of the item's calendars.
     let cals = calendars(&t, ctx)?;
@@ -1032,7 +1037,6 @@ fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     };
     let Edit { mut patch, notes, tick, others, due_reminders_off, start_text } = edit_fields(a, &base, &c, &reserved, crate::vacation::user_tz())?;
     let mut event_changes = vec![];
-    let mut guests = None;
     let mut me = vec![];
     if !task {
         if let Some(z) = given(a, "timeZone").and_then(Value::as_str) {
@@ -1040,18 +1044,23 @@ fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
             event_changes.push(format!("time zone → {}{keeps}", z.trim()));
         }
         let start = patch.get("start").and_then(Value::as_str).or(base["start"].as_str()).and_then(wall).ok_or("The event has no valid start.")?;
-        if let Some(rule) = events::event_rule(a, start)? {
+        // a rule is the series': it starts from the series' start (moved as the occurrence is)
+        let anchor = match occ_start {
+            Some(opened) => wall(str_arg(&e, "start")).and_then(|s| s.checked_add_signed(start - opened)).ok_or("The event has no valid start.")?,
+            None => start,
+        };
+        if let Some(rule) = events::event_rule(a, anchor)? {
             event_changes.push(format!("repeat → {}", events::rule_patch(rule, Some(&e), &mut patch)));
         }
         event_changes.extend(events::editor_fields(a, Some(&base), &mut patch)?.into_iter().map(|(k, v)| format!("{k} → {v}")));
         me = events::my_addresses(&t, ctx);
-        guests = Some(events::plan_guests(a, &base, &me, &mut patch)?);
+        events::edit_guests(a, &base, &me, &mut patch)?;
     }
     let redactor = ctx.settings.provider_redactor();
     let shown = |k: &str, v: &Value| match (k, v) {
         ("steps", _) => steps_text(v),
         (_, Value::String(s)) if s.trim().is_empty() => "none".to_string(),
-        (_, Value::String(s)) => super::cap_publication(s, 200, &redactor),
+        (_, Value::String(s)) => super::cap_publication(&events::shown(s), 200, &redactor),
         _ => super::cap_publication(&v.to_string(), 200, &redactor),
     };
     let mut changes: Vec<_> = ["title", "start", "end", "allDay", "due", "location", "description", "completed", "status", "priority", "repeat", "repeatInterval", "steps"].into_iter()
@@ -1062,14 +1071,14 @@ fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     changes.extend(event_changes);
     if let Some(to) = &to {
         patch.extend(crate::cal_editor::calendar_move_patch(str_arg(&c, "id"), str_arg(to, "id")));
-        changes.push(format!("move to {}", str_arg(to, "name")));
+        changes.push(format!("move to {}", events::shown(str_arg(to, "name"))));
     }
     if let Some(spec) = given(a, "parent") {
         let spec = spec.as_str().ok_or("Give parent as a task id, or \"\" for none.")?.trim();
         let old = crate::cal_extra::task_parent_uid(&e);
         let (uid, text) = if spec.is_empty() { (String::new(), "none (a top-level task)".to_string()) } else {
             let p = parent_task(&t, ctx, &e, spec, &list)?;
-            (str_arg(&p, "uid").to_owned(), format!("“{}”", str_arg(&p, "title")))
+            (str_arg(&p, "uid").to_owned(), format!("“{}”", events::shown(str_arg(&p, "title"))))
         };
         if uid != old { patch.insert("relatedTo".into(), crate::cal_extra::related_with_parent(&e["relatedTo"], &old, &uid)); }
         changes.push(format!("subtask of → {text}"));
@@ -1079,15 +1088,21 @@ fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     } else if due_reminders_off {
         changes.push(reminders_change(&[], task, others, ", as they need a due date"));
     }
-    // last, so the card ends with who is emailed
-    if let Some(g) = &guests { changes.extend(g.card.iter().cloned()); }
     if patch.is_empty() { return Err("Give at least one field to change.".into()); }
+    const NOTHING: &str = "Nothing would change: the event already has what was asked.";
+    // `written`: the event (or the occurrence) as it is and as the write leaves it, for the guests
+    let mut written = None;
     let (series, patch) = match (&rid, occ_start) {
         (Some(r), Some(start)) => {
             let when = events::occurrence_label(&e, start);
             if scope == Some("this") {
                 if crate::cal_editor::single_edit_refusal(&base, &patch).is_some() { return Err(events::ONE_OCCURRENCE.into()); }
                 let entry = crate::cal_editor::occurrence_override(&e, r, &patch);
+                let old = recur::override_entry(&e, r).map_or_else(|| json!({}), |(_, v)| v.clone());
+                if entry == old { return Err(NOTHING.into()); }
+                let mut after = base.clone();
+                cal::apply_event_patch(&mut after, &patch);
+                written = Some((base.clone(), after));
                 (format!(" (only its occurrence of {when})"), crate::cal_editor::override_patch(&e, r, entry))
             } else {
                 let moves = if patch.contains_key("start") { "; every occurrence moves as this one does" } else { "" };
@@ -1100,7 +1115,23 @@ fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
             (if recurring(&e) && series_wide { " (the whole series)".to_string() } else { String::new() }, patch)
         }
     };
-    let desc = format!("Change “{}” in {}{series}: {}", events::shown(str_arg(&e, "title")), str_arg(&c, "name"), changes.join(", "));
+    if patch.is_empty() { return Err(NOTHING.into()); }
+    // the guests: of what is written (the series' own after "all"), so the card names exactly
+    // who the server emails
+    if !task {
+        let (before, after) = written.unwrap_or_else(|| {
+            let mut after = e.clone();
+            cal::apply_event_patch(&mut after, &patch);
+            (e.clone(), after)
+        });
+        let series = scope != Some("this") && recurring(&e);
+        let g = events::written_guests(a, &before, &after, series, &me)?;
+        // last, so the card ends with who is emailed
+        changes.extend(g.card);
+        a["_send"] = json!(g.send);
+        if g.ask { a["_alwaysAsk"] = json!(true); }
+    }
+    let desc = format!("Change “{}” in {}{series}: {}", events::shown(str_arg(&e, "title")), events::shown(str_arg(&c, "name")), changes.join(", "));
     let mut set = json!({"update": {str_arg(&e, "id"): patch}});
     if !state.is_null() { set["ifInState"] = state; }
     a["_target"] = records::pin(&t);
@@ -1108,11 +1139,15 @@ fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     a["_item"] = e;
     a["_set"] = set;
     a["_me"] = json!(me);
-    if let Some(g) = guests {
-        a["_send"] = json!(g.send);
-        if g.ask { a["_alwaysAsk"] = json!(true); }
-    }
     Ok(desc)
+}
+
+/// The details box of a change: a new description whole, as it is written (and emailed to the
+/// guests when the card says so), never cut off.
+fn update_details(a: &Value) -> Option<String> {
+    let text = a["description"].as_str()?;
+    let sent = if a["_send"] == true { " (as emailed to the guests)" } else { "" };
+    Some(if text.trim().is_empty() { format!("New description{sent}: none") } else { format!("New description{sent}:\n{}", events::details_text(text)) })
 }
 
 /// The occurrence and scope `a` names for a repeating event. Without an occurrence a change is
@@ -1179,19 +1214,23 @@ fn describe_delete(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let (rid, scope) = if task { (None, None) } else { occurrence_scope(a, &e, true)? };
     // the calendar's delete: one occurrence is excluded, "this and following" ends the series
     // before it, the rest destroys the event (crate::cal_editor::plan_deletion)
-    let (mut desc, mut set, view) = match (&rid, scope) {
+    let label = events::shown(str_arg(&c, "name"));
+    // who a cancellation reaches: the occurrence's own guests (`only`), or the series' and those of
+    // its occurrences that go (`from` on, or all)
+    let (mut desc, mut set, only, from) = match (&rid, scope) {
         (Some(r), Some(s @ ("this" | "following"))) => {
             let choice = if s == "this" { 0 } else { 1 };
             let (view, start) = events::occurrence_view(&e, r);
             let when = events::occurrence_label(&e, start);
             let desc = match crate::cal_editor::plan_deletion(&e, Some(r), choice)? {
                 crate::cal_editor::Deletion::Patch(_, patch) => {
-                    let desc = if s == "this" { format!("Delete only the occurrence of {when} of “{title}” from {} (the rest of the series stays)", str_arg(&c, "name")) }
-                        else { format!("Delete “{title}” from {} from its occurrence of {when} on (earlier ones stay)", str_arg(&c, "name")) };
-                    (desc, json!({"update": {str_arg(&e, "id"): patch}}), view)
+                    let desc = if s == "this" { format!("Delete only the occurrence of {when} of “{title}” from {label} (the rest of the series stays)") }
+                        else { format!("Delete “{title}” from {label} from its occurrence of {when} on (earlier ones stay)") };
+                    let (only, from) = if s == "this" { (Some(view), None) } else { (None, Some(r.clone())) };
+                    (desc, json!({"update": {str_arg(&e, "id"): patch}}), only, from)
                 }
                 // "this and following" from the first occurrence is the whole series
-                crate::cal_editor::Deletion::Remove(_) => (format!("Delete event “{title}” from {} (the whole series: {when} is its first occurrence)", str_arg(&c, "name")), json!({"destroy": [e["id"]]}), view),
+                crate::cal_editor::Deletion::Remove(_) => (format!("Delete event “{title}” from {label} (the whole series: {when} is its first occurrence)"), json!({"destroy": [e["id"]]}), None, None),
             };
             desc
         }
@@ -1199,12 +1238,12 @@ fn describe_delete(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
             let series = if recurring(&e) { " (the whole series)" } else { "" };
             let start = str_arg(&e, "start");
             let on = if start.is_empty() { String::new() } else { format!(" on {start}") };
-            (format!("Delete {kind} “{title}” from {}{on}{series}", str_arg(&c, "name")), json!({"destroy": [e["id"]]}), e.clone())
+            (format!("Delete {kind} “{title}” from {label}{on}{series}"), json!({"destroy": [e["id"]]}), None, None)
         }
     };
     if !task {
         let me = events::my_addresses(&t, ctx);
-        let (send, note) = events::delete_guests(&e, &view, &me);
+        let (send, note) = events::delete_guests(&e, only.as_ref(), from.as_deref(), &me);
         if let Some(note) = note { desc.push_str(&format!("; {note}")); }
         a["_send"] = json!(send);
     }

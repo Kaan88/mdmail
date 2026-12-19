@@ -19,6 +19,18 @@ const REPEAT_OPTIONS: [&str; 4] = ["repeatOn", "repeatMonthlyBy", "repeatUntil",
 const FREQUENCIES: [&str; 4] = ["daily", "weekly", "monthly", "yearly"];
 const DAY_NAMES: [&str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
 const MAX_NOTE: usize = 1000;
+const MAX_GUEST_NAME: usize = 100;
+/// The longest title and place the assistant writes: the card shows them whole.
+pub(super) const MAX_TITLE: usize = 200;
+
+/// A title or place the model gives: not over [`MAX_TITLE`] characters, so the card shows all of it.
+pub(super) fn capped<'a>(key: &str, s: &'a str) -> Result<&'a str, String> {
+    if s.chars().count() > MAX_TITLE { return Err(format!("Keep {key} under {MAX_TITLE} characters.")); }
+    Ok(s)
+}
+
+/// Text for a card's details box: whole, line by line, with hidden characters shown.
+pub(super) fn details_text(s: &str) -> String { s.lines().map(shown).collect::<Vec<_>>().join("\n") }
 /// The event editor's colours (its Colour menu), by name.
 fn event_colors() -> &'static [(&'static str, &'static str)] { &crate::ui::calendar_page::EVENT_COLORS }
 
@@ -112,6 +124,7 @@ pub(super) fn requested_people(a: &Value, key: &str) -> Result<Option<Vec<Person
         if hidden(s) { return Err(format!("{key}: “{}” has hidden or control characters. Give plain addresses.", shown(s))); }
         let p = ce::parse_person(s).ok_or_else(|| format!("{key}: “{}” is not an email address.", shown(s)))?;
         if p.name.contains(['@', '<', '>']) { return Err(format!("{key}: “{}” has an address in its name. Give the name without one.", shown(s))); }
+        if p.name.chars().count() > MAX_GUEST_NAME { return Err(format!("{key}: keep each name under {MAX_GUEST_NAME} characters.")); }
         if !out.iter().any(|o| o.email.eq_ignore_ascii_case(&p.email)) { out.push(p); }
     }
     if out.len() > ce::MAX_PARTICIPANTS { return Err(format!("An event can have at most {} guests.", ce::MAX_PARTICIPANTS)); }
@@ -144,7 +157,7 @@ pub(super) fn new_guests(a: &Value, me: impl FnOnce() -> Vec<String>) -> Result<
     Ok(Some((fields, send, text)))
 }
 
-/// What a change does about the guests of event `base` (one occurrence, or the event as it is).
+/// What a change does about the guests, as the card says it.
 pub(super) struct Guests {
     /// The server emails the guests (an invitation, update or cancellation).
     pub send: bool,
@@ -156,13 +169,15 @@ pub(super) struct Guests {
 
 const RESCHEDULE: [&str; 6] = ["start", "duration", "timeZone", "showWithoutTime", "recurrenceRules", "recurrenceRule"];
 
-/// The guest changes `a` asks for (`addGuests`, `removeGuests`, `notifyGuests`) onto `patch`, as
-/// the event editor saves: only the organiser invites; a meeting they move asks its guests to
-/// answer again; a change to a meeting with guests emails them unless notifyGuests is false.
-pub(super) fn plan_guests(a: &Value, base: &Value, me: &[String], patch: &mut Map<String, Value>) -> Result<Guests, String> {
+fn same(a: &Person, b: &Person) -> bool { a.email.trim().eq_ignore_ascii_case(b.email.trim()) }
+
+/// The guest changes `a` asks for (`addGuests`, `removeGuests`) onto `patch` against `base` (the
+/// occurrence or event as the editor opens it), as the event editor saves: only the organiser
+/// invites; a meeting they move asks its guests to answer again. What the card says comes from
+/// what is written, with [`written_guests`].
+pub(super) fn edit_guests(a: &Value, base: &Value, me: &[String], patch: &mut Map<String, Value>) -> Result<(), String> {
     let add = requested_people(a, "addGuests")?.unwrap_or_default();
     let remove = requested_people(a, "removeGuests")?.unwrap_or_default();
-    let notify = notify_arg(a)?;
     let before = ce::attendees_of(base);
     let organizer = ce::event_organizer(base);
     let organizes = ce::user_organizes(base, me);
@@ -170,12 +185,10 @@ pub(super) fn plan_guests(a: &Value, base: &Value, me: &[String], patch: &mut Ma
         let by = organizer.as_ref().map_or_else(String::new, |o| format!(" ({} organises it)", shown(&o.email)));
         return Err(format!("Only the organiser can change the guests of this meeting{by}."));
     }
-    let same = |a: &Person, b: &Person| a.email.trim().eq_ignore_ascii_case(b.email.trim());
     let mut after = before.clone();
-    let mut removed = vec![];
     for r in &remove {
         let i = after.iter().position(|p| same(p, r)).ok_or_else(|| format!("{} is not a guest of this event.", shown(&r.email)))?;
-        removed.push(after.remove(i));
+        after.remove(i);
     }
     for p in &add {
         if after.iter().any(|x| same(x, p)) { return Err(format!("{} is a guest already.", shown(&p.email))); }
@@ -186,37 +199,90 @@ pub(super) fn plan_guests(a: &Value, base: &Value, me: &[String], patch: &mut Ma
     }
     if after.len() > ce::MAX_PARTICIPANTS { return Err(format!("An event can have at most {} guests.", ce::MAX_PARTICIPANTS)); }
     let reschedule = RESCHEDULE.iter().any(|k| patch.contains_key(*k));
-    let meeting = organizes && (!before.is_empty() || !after.is_empty());
-    if notify.is_some() && !meeting { return Err("notifyGuests only applies to a meeting you organise that has guests.".into()); }
     if organizes && (reschedule && !after.is_empty() || before != after) {
         if me.is_empty() { return Err("mdmail can't tell which address is yours on this account, so it can't change the guests.".into()); }
         for (k, v) in ce::participant_fields(Some(base), &after, me, reschedule) {
             if base[&k] != v { patch.insert(k, v); }
         }
     }
-    let send = organizes && !after.is_empty() && notify.unwrap_or(true);
+    Ok(())
+}
+
+/// What the card says about the guests of a change that turns `before` into `after` (what the
+/// server holds now and will hold, for the part written: the series, or one occurrence), and
+/// whether the server emails them: as the event editor, whenever the user organises it and
+/// guests remain, unless `notifyGuests` is false. Removed guests are named too.
+pub(super) fn written_guests(a: &Value, before: &Value, after: &Value, series: bool, me: &[String]) -> Result<Guests, String> {
+    let notify = notify_arg(a)?;
+    // a series write reaches its occurrences' own guests too
+    let guests = |e: &Value| if series { reached(e, &override_keys(e, None)) } else { ce::attendees_of(e) };
+    let (old, new) = (guests(before), guests(after));
+    // what was asked must be what is written: a guest of an occurrence of its own stays one when
+    // the series changes
+    for p in requested_people(a, "removeGuests")?.unwrap_or_default() {
+        if new.iter().any(|n| same(n, &p)) {
+            return Err(format!("{} stays a guest of an occurrence of its own: take them off that occurrence (scope \"this\").", shown(&p.email)));
+        }
+    }
+    for p in requested_people(a, "addGuests")?.unwrap_or_default() {
+        if !new.iter().any(|n| same(n, &p)) { return Err(format!("{} can't be invited this way: change the whole event or that occurrence.", shown(&p.email))); }
+    }
+    let organizes = ce::user_organizes(before, me);
+    let meeting = organizes && (!old.is_empty() || !new.is_empty());
+    if notify.is_some() && !meeting { return Err("notifyGuests only applies to a meeting you organise that has guests.".into()); }
+    let added: Vec<Person> = new.iter().filter(|p| !old.iter().any(|o| same(o, p))).cloned().collect();
+    let removed: Vec<Person> = old.iter().filter(|p| !new.iter().any(|n| same(n, p))).cloned().collect();
+    let send = organizes && !new.is_empty() && notify.unwrap_or(true);
     let mut card = vec![];
-    if !add.is_empty() { card.push(format!("invite {}", people_text(&add))); }
+    if !added.is_empty() { card.push(format!("invite {}", people_text(&added))); }
     if !removed.is_empty() { card.push(format!("remove the guests {}", people_text(&removed))); }
     if send {
         let gone = if removed.is_empty() { String::new() } else { format!(", and tells {} they are no longer invited", people_text(&removed)) };
-        card.push(format!("emails the change to the guests: {}{gone}", people_text(&after)));
-    } else if meeting && after.is_empty() {
+        card.push(format!("emails the change to the guests: {}{gone}", people_text(&new)));
+    } else if meeting && new.is_empty() {
         card.push(format!("no guests are left, so nobody is told (not {})", people_text(&removed)));
     } else if meeting {
-        card.push(format!("the guests are NOT told: {}", people_text(&after)));
-    } else if !before.is_empty() {
-        let by = organizer.as_ref().map_or_else(|| "someone else".to_string(), |o| shown(&o.email));
+        card.push(format!("the guests are NOT told: {}", people_text(&new)));
+    } else if !old.is_empty() {
+        let by = ce::event_organizer(before).map_or_else(|| "someone else".to_string(), |o| shown(&o.email));
         card.push(format!("you are a guest ({by} organises it): only your calendar changes and nobody is told"));
     }
-    Ok(Guests { send, ask: send || !add.is_empty() || !removed.is_empty(), card })
+    let participants_change = before["participants"] != after["participants"];
+    Ok(Guests { send, ask: send || !added.is_empty() || !removed.is_empty() || (meeting && participants_change), card })
 }
 
-/// What deleting event `e` (the series, or `view`: the occurrence) tells its guests, as the
-/// calendar's delete does (it emails a cancellation when the user organises it and it has guests).
-pub(super) fn delete_guests(e: &Value, view: &Value, me: &[String]) -> (bool, Option<String>) {
-    if ce::delete_sends(e, me) {
-        let guests = ce::attendees_of(view);
+/// Every guest a deletion's cancellation reaches: the event's own and those of its occurrences
+/// that go (an override can have guests of its own), each address once.
+fn reached(e: &Value, rids: &[String]) -> Vec<Person> {
+    let mut out = ce::attendees_of(e);
+    for rid in rids {
+        for p in ce::attendees_of(&ce::occurrence_event(e, rid)) {
+            if !out.iter().any(|o| same(o, &p)) { out.push(p); }
+        }
+    }
+    out
+}
+
+/// The occurrences of series `e` with changes of their own (not removed ones), from `from` on.
+fn override_keys(e: &Value, from: Option<&str>) -> Vec<String> {
+    let after = from.and_then(recur::parse_local);
+    e["recurrenceOverrides"].as_object().into_iter().flatten()
+        .filter(|(k, v)| v["excluded"] != true && after.is_none_or(|f| recur::parse_local(k).is_some_and(|t| t >= f)))
+        .map(|(k, _)| k.clone()).collect()
+}
+
+/// What deleting event `e` tells its guests, as the calendar's delete does (a cancellation when
+/// the user organises it and it has guests). `only`: one occurrence goes (its own guests);
+/// `from`: the occurrences from this recurrence id on go; neither: all of it.
+pub(super) fn delete_guests(e: &Value, only: Option<&Value>, from: Option<&str>, me: &[String]) -> (bool, Option<String>) {
+    let view = only.unwrap_or(e);
+    let guests = match only {
+        Some(v) => ce::attendees_of(v),
+        None => {
+            reached(e, &override_keys(e, from))
+        }
+    };
+    if ce::user_organizes(view, me) && !guests.is_empty() {
         return (true, Some(format!("the guests are emailed that it is cancelled: {}", people_text(&guests))));
     }
     if cal::participation_in(view, me).is_some() {
@@ -435,7 +501,7 @@ pub(super) fn tools() -> Vec<Tool> {
             "response": {"type": "string", "enum": ["accept", "decline", "maybe"]},
             "note": str_("An optional note to the organiser.")}), &["id", "response"]),
         risk: Risk::Change, describe: Some(describe_answer), details: Some(|a| a["note"].as_str().filter(|n| !n.trim().is_empty()).map(|n| format!("Note to the organiser:\n{}", shown(n.trim())))),
-        confirm_label: Some(|a| Some(match a["response"].as_str().unwrap_or("") { "accept" => "Accept", "decline" => "Decline", _ => "Answer maybe" }.into())),
+        confirm_label: Some(|a| Some(match a["_response"].as_str().unwrap_or("") { "accepted" => "Accept", "declined" => "Decline", _ => "Answer maybe" }.into())),
         run: Some(answer), timeout_ms: Some(15_000),
     }]
 }
@@ -458,8 +524,14 @@ fn describe_answer(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let rid = requested_occurrence(a, &e)?;
     let me = my_addresses(&t, ctx);
     let target = rid.as_deref().map_or_else(|| e.clone(), |r| occurrence_view(&e, r).0);
+    // as the calendar's reply: not in a read-only account, a calendar the user is not
+    // subscribed to, or a web calendar subscription (a refresh would undo it, nobody is told)
+    if records::is_read_only(&t) || c["isSubscribed"] == false {
+        return Err(format!("{} doesn't let you answer invitations from here.", shown(str_arg(&c, "name"))));
+    }
     let cals = calendars(&t, ctx)?;
-    let (pid, before, old_note) = cal::rsvp_in(&target, &cals, &[], &me)
+    let subs = crate::cal_extra::subscription_calendars(&crate::cal_extra::subscriptions(&t.client));
+    let (pid, before, old_note) = cal::rsvp_in(&target, &cals, &subs, &me)
         .ok_or("You are not a guest of this meeting, or its calendar doesn't let you answer (an event you organise has nothing to answer).")?;
     if before == status && note.as_deref().is_none_or(|n| n == old_note.trim()) { return Err("That is the user's answer already.".into()); }
     let scope = if rid.is_some() { 0 } else { 2 };
@@ -469,10 +541,18 @@ fn describe_answer(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
         None if recurring(&e) => " for the whole series".into(),
         None => format!(" on {}", occurrence_label(&e, ce::occurrence_of(&e, None).0)),
     };
-    let by = ce::event_organizer(&target).map_or_else(|| "The organiser".to_string(), |o| format!("The organiser {}", who(&o)));
     let with_note = if note.as_deref().is_some_and(|n| !n.is_empty()) { " with the note below" } else { "" };
-    let desc = format!("Answer “{word}” to “{}” in {}{when}. {by} is emailed the answer{with_note}.",
-        shown(str_arg(&e, "title")), str_arg(&c, "name"));
+    // the reply goes where the invitation says replies go, which may not be the organiser's address
+    let organizer = ce::event_organizer(&target);
+    let to = match (reply_address(&target), &organizer) {
+        (Some(addr), Some(o)) if !addr.eq_ignore_ascii_case(o.email.trim()) =>
+            format!("The answer is emailed to {}, NOT to the organiser's shown address {}", shown(&addr), who(o)),
+        (Some(addr), None) => format!("The answer is emailed to {}", shown(&addr)),
+        (_, Some(o)) => format!("The organiser {} is emailed the answer", who(o)),
+        (None, None) => "The organiser is emailed the answer".into(),
+    };
+    let desc = format!("Answer “{word}” to “{}” in {}{when}. {to}{with_note}.",
+        shown(str_arg(&e, "title")), shown(str_arg(&c, "name")));
     let mut set = json!({"update": {str_arg(&e, "id"): patch}});
     if !state.is_null() { set["ifInState"] = state; }
     a["_target"] = records::pin(&t);
@@ -481,15 +561,26 @@ fn describe_answer(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     a["_set"] = set;
     a["_send"] = json!(true);
     a["_alwaysAsk"] = json!(true);
+    a["_response"] = json!(status);
     Ok(desc)
+}
+
+/// Where a reply to invitation `e` goes: its replyTo's iMIP address, else the organiser
+/// participant's sendTo (the server sends the REPLY there, not to the shown address).
+fn reply_address(e: &Value) -> Option<String> {
+    let bare = |s: &str| s.trim().trim_start_matches("mailto:").trim_start_matches("MAILTO:").to_string();
+    e["replyTo"]["imip"].as_str().map(bare).filter(|s| !s.is_empty()).or_else(|| {
+        e["participants"].as_object()?.values().find(|p| p["roles"]["owner"] == true)
+            .and_then(|p| p["sendTo"]["imip"].as_str()).map(bare).filter(|s| !s.is_empty())
+    })
 }
 
 fn answer(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let (_, r) = super::set(a, ctx)?;
     let id = str_arg(&a["_item"], "id").to_owned();
     super::super::mail::check_set(&r, std::slice::from_ref(&id), false)?;
-    let said = match a["response"].as_str().unwrap_or("") { "accept" => "Accepted", "decline" => "Declined", _ => "Answered maybe to" };
-    Ok(Outcome::ok(format!("{said} “{}”; the organiser is emailed the answer.", str_arg(&a["_item"], "title"))))
+    let said = match a["_response"].as_str().unwrap_or("") { "accepted" => "Accepted", "declined" => "Declined", _ => "Answered maybe to" };
+    Ok(Outcome::ok(format!("{said} “{}”; the answer is emailed.", str_arg(&a["_item"], "title"))))
 }
 
 /// The guests and the user's part in event `view`, for list_events.

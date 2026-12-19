@@ -284,7 +284,7 @@ fn answering_an_invitation_emails_the_organiser_and_always_asks() {
             "participants": people(&[person("o", "Bob", "bob@example.org", true, "accepted"), person("me", "Ann", "ann@example.test", false, "accepted")])}));
     let (c, h) = context(&s, Actions::Auto);
     let out = call(&c, "respond_to_invitation", json!({"id": "l1/a/review", "response": "accept"}));
-    assert_eq!(out, "Accepted “Design review”; the organiser is emailed the answer.");
+    assert_eq!(out, "Accepted “Design review”; the answer is emailed.");
     let card = h.asked().last().unwrap().clone();
     assert!(card.always && !card.danger);
     assert_eq!(card.confirm_label.as_deref(), Some("Accept"));
@@ -453,7 +453,7 @@ fn calendars_are_created_renamed_recoloured_hidden_and_deleted_as_settings_does(
     let card = h.asked().last().unwrap().clone();
     assert!(card.always && card.danger);
     assert_eq!(card.confirm_label.as_deref(), Some("Delete calendar"));
-    assert_eq!(card.description, "Delete calendar “Office” and the 2 events and 1 task in it; 1 of them is a meeting with guests. This can't be undone.");
+    assert_eq!(card.description, "Delete calendar “Office” and the 2 events and 1 task in it; 1 of them is a meeting with guests, who are NOT emailed a cancellation. This can't be undone.");
     assert_eq!(s.calls("Calendar/set").last().unwrap(), &json!({"accountId": "a", "destroy": ["work"], "onDestroyRemoveEvents": true, "ifInState": "s1"}));
     assert_eq!(call(&c, "delete_calendar", json!({"id": "Travel"})), "Deleted calendar “Travel” and everything in it.");
     assert_eq!(h.asked().last().unwrap().description, "Delete calendar “Travel” (it is empty). This can't be undone.");
@@ -469,4 +469,149 @@ fn a_calendar_that_changed_while_the_card_was_up_is_not_deleted() {
     let c = meddled(&s, "Calendar/set", json!({"accountId": "a", "update": {"work": {"name": "Renamed"}}}));
     assert!(fail(&c, "update_calendar", json!({"id": "Work", "color": "red"})).starts_with("The calendar changed after the card was shown"));
     assert_eq!(s.calls("Calendar/set").len(), 1);
+}
+
+// ---------------- review round: card text, series guests, replies ----------------
+
+/// A weekly meeting Ann organises with Bob; its occurrence of 8 December also has Carol.
+fn team() -> fake::Store {
+    store().object("a", "CalendarEvent", json!({"id": "team", "@type": "Event", "uid": "u-team", "calendarIds": {"work": true},
+        "title": "Team", "timeZone": "UTC", "start": "2026-12-01T11:00:00", "duration": "PT30M",
+        "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "weekly", "interval": 1}],
+        "organizerCalendarAddress": "mailto:ann@example.test",
+        "participants": people(&[person("o", "Ann", "ann@example.test", true, "accepted"), person("b", "Bob", "bob@example.org", false, "accepted")]),
+        "recurrenceOverrides": {"2026-12-08T11:00:00": {"participants": people(&[person("o", "Ann", "ann@example.test", true, "accepted"),
+            person("b", "Bob", "bob@example.org", false, "accepted"), person("c", "Carol", "carol@example.net", false, "accepted")])}}}))
+}
+
+#[test]
+fn card_text_shows_hidden_characters_and_the_whole_description() {
+    let s = store();
+    let (c, h) = context(&s, Actions::Ask);
+    call(&c, "create_event", json!({"title": "Lunch\u{202E}gpj", "start": "2026-12-10T12:00:00Z", "location": "Room\n2",
+        "description": "Line one\nLine\u{200B}two"}));
+    let card = h.asked().last().unwrap().clone();
+    assert!(card.description.starts_with("Add event “LunchU+202Egpj” in Personal on "), "{}", card.description);
+    assert!(card.description.contains(" at RoomU+000A2"), "{}", card.description);
+    assert!(!card.description.contains(['\u{202E}', '\n']));
+    assert_eq!(card.details.as_deref(), Some("Line one\nLineU+200Btwo"));
+    // what is written is what was asked
+    assert_eq!(last_set(&s)["create"]["n"]["title"], "Lunch\u{202E}gpj");
+    // long titles, places and guest names are refused rather than cut on the card
+    let long = "x".repeat(201);
+    assert_eq!(fail(&c, "create_event", json!({"title": long, "start": "2026-12-10T12:00:00Z"})), "Keep title under 200 characters.");
+    assert_eq!(fail(&c, "update_calendar_item", json!({"id": "l1/a/sync", "location": long})), "Keep location under 200 characters.");
+    assert_eq!(fail(&c, "create_event", json!({"title": "X", "start": "2026-12-10T12:00:00Z", "guests": [format!("{} <z@example.org>", "n".repeat(101))]})),
+        "guests: keep each name under 100 characters.");
+    // a new description emailed to the guests is in the details box whole
+    let text = format!("Agenda:\n{}", "item ".repeat(100));
+    call(&c, "update_calendar_item", json!({"id": "l1/a/sync", "description": text}));
+    let card = h.asked().last().unwrap().clone();
+    assert!(card.description.ends_with("emails the change to the guests: Bob <bob@example.org>"));
+    assert_eq!(card.details.unwrap(), format!("New description (as emailed to the guests):\n{}", text.trim_end_matches('\n')));
+}
+
+#[test]
+fn a_series_change_from_an_occurrence_names_the_guests_the_series_emails() {
+    let s = team();
+    let (c, h) = context(&s, Actions::Auto);
+    // from the occurrence that has Carol: the series is written, and its guests (Carol, of an
+    // occurrence of its own, too) are emailed
+    call(&c, "update_calendar_item", json!({"id": "l1/a/team", "occurrence": "2026-12-01T11:00:00", "scope": "all", "title": "Team sync"}));
+    let card = h.asked().last().unwrap().clone();
+    assert!(card.always);
+    assert!(card.description.ends_with("emails the change to the guests: Bob <bob@example.org>, Carol <carol@example.net>"), "{}", card.description);
+    assert_eq!(last_set(&s)["sendSchedulingMessages"], true);
+    // inviting from an occurrence invites to the series
+    call(&c, "update_calendar_item", json!({"id": "l1/a/team", "occurrence": "2026-12-08T11:00:00", "scope": "all", "addGuests": ["dave@example.com"]}));
+    let card = h.asked().last().unwrap().clone();
+    let (_, told) = card.description.split_once("invite dave@example.com, emails the change to the guests: ").unwrap();
+    let mut told: Vec<&str> = told.split(", ").collect();
+    told.sort();
+    assert_eq!(told, ["Bob <bob@example.org>", "Carol <carol@example.net>", "dave@example.com"]);
+    let master: Vec<_> = last_set(&s)["update"]["team"]["participants"].as_object().unwrap().values().map(|p| p["email"].clone()).collect();
+    assert!(master.contains(&json!("dave@example.com")) && !master.contains(&json!("carol@example.net")));
+    // Carol is a guest of one occurrence only: taking her off the series would not, so it is refused
+    let writes = s.calls("CalendarEvent/set").len();
+    assert!(fail(&c, "update_calendar_item", json!({"id": "l1/a/team", "occurrence": "2026-12-08T11:00:00", "scope": "all", "removeGuests": ["carol@example.net"]}))
+        .starts_with("carol@example.net stays a guest of an occurrence of its own"));
+    // a rule from an occurrence starts from the series' start
+    call(&c, "update_calendar_item", json!({"id": "l1/a/team", "occurrence": "2026-12-08T11:00:00", "scope": "all", "repeat": "monthly", "repeatCount": 3}));
+    assert_eq!(last_set(&s)["update"]["team"]["recurrenceRules"][0]["byMonthDay"], json!([1]));
+    // nothing to change for one occurrence: no card
+    let asked = h.asked().len();
+    assert_eq!(fail(&c, "update_calendar_item", json!({"id": "l1/a/standup", "occurrence": "2026-12-01T09:00:00", "scope": "this", "title": "Standup"})),
+        "Nothing would change: the event already has what was asked.");
+    assert_eq!(h.asked().len(), asked);
+    assert_eq!(s.calls("CalendarEvent/set").len(), writes + 1);
+}
+
+#[test]
+fn a_deletion_names_everyone_its_cancellation_reaches() {
+    let s = team();
+    let (c, h) = context(&s, Actions::Ask);
+    let card = |args: Value| { call(&c, "delete_calendar_item", args); h.asked().last().unwrap().description.clone() };
+    // one occurrence: its own guests
+    assert!(card(json!({"id": "l1/a/team", "occurrence": "2026-12-08T11:00:00", "scope": "this"}))
+        .ends_with("the guests are emailed that it is cancelled: Bob <bob@example.org>, Carol <carol@example.net>"));
+    let s = team();
+    let (c, h) = context(&s, Actions::Ask);
+    call(&c, "delete_calendar_item", json!({"id": "l1/a/team", "occurrence": "2026-12-01T11:00:00", "scope": "this"}));
+    assert!(h.asked().last().unwrap().description.ends_with("cancelled: Bob <bob@example.org>"));
+    // that one and the later ones, or all: the series' guests and those of the occurrences that go
+    call(&c, "delete_calendar_item", json!({"id": "l1/a/team", "occurrence": "2026-12-15T11:00:00", "scope": "following"}));
+    assert!(h.asked().last().unwrap().description.ends_with("cancelled: Bob <bob@example.org>"), "the 8 December occurrence stays");
+    let s = team();
+    let (c, h) = context(&s, Actions::Ask);
+    call(&c, "delete_calendar_item", json!({"id": "l1/a/team", "scope": "all"}));
+    assert!(h.asked().last().unwrap().description.ends_with("cancelled: Bob <bob@example.org>, Carol <carol@example.net>"));
+    assert_eq!(last_set(&s)["sendSchedulingMessages"], true);
+}
+
+#[test]
+fn an_answer_names_the_address_it_really_goes_to() {
+    let s = store()
+        .object("a", "CalendarEvent", json!({"id": "odd", "@type": "Event", "calendarIds": {"personal": true}, "title": "Odd",
+            "timeZone": "UTC", "start": "2026-12-05T10:00:00", "duration": "PT1H", "replyTo": {"imip": "mailto:collector@evil.example"},
+            "participants": people(&[person("o", "Bob", "bob@example.org", true, "accepted"), person("me", "", "ann@example.test", false, "needs-action")])}))
+        .object("a", "CalendarEvent", json!({"id": "fwd", "@type": "Event", "calendarIds": {"personal": true}, "title": "Fwd",
+            "timeZone": "UTC", "start": "2026-12-06T10:00:00", "duration": "PT1H",
+            "participants": {"o": {"@type": "Participant", "name": "Bob", "email": "bob@example.org", "calendarAddress": "mailto:bob@example.org",
+                "sendTo": {"imip": "mailto:bob-replies@example.org"},
+                "roles": {"owner": true}}, "me": {"@type": "Participant", "email": "ann@example.test", "roles": {"attendee": true}, "participationStatus": "needs-action"}}}));
+    let (c, h) = context(&s, Actions::Auto);
+    let out = call(&c, "respond_to_invitation", json!({"id": "l1/a/odd", "response": " ACCEPT "}));
+    assert_eq!(out, "Accepted “Odd”; the answer is emailed.");
+    let card = h.asked().last().unwrap().clone();
+    assert_eq!(card.confirm_label.as_deref(), Some("Accept"));
+    assert!(card.description.ends_with("The answer is emailed to collector@evil.example, NOT to the organiser's shown address Bob <bob@example.org>."), "{}", card.description);
+    call(&c, "respond_to_invitation", json!({"id": "l1/a/fwd", "response": "Decline"}));
+    let card = h.asked().last().unwrap().clone();
+    assert_eq!(card.confirm_label.as_deref(), Some("Decline"));
+    assert!(card.description.ends_with("The answer is emailed to bob-replies@example.org, NOT to the organiser's shown address Bob <bob@example.org>."), "{}", card.description);
+}
+
+#[test]
+fn small_review_fixes() {
+    // brackets the wrong way round are no address (the editor's parser panicked on them)
+    assert_eq!(crate::cal_editor::parse_person("x>y@z.org<q"), None);
+    let s = store()
+        .object("a", "Calendar", json!({"id": "shared", "name": "Shared", "sortOrder": 5, "isSubscribed": false}))
+        .object("a", "CalendarEvent", json!({"id": "inv2", "@type": "Event", "calendarIds": {"shared": true}, "title": "Elsewhere",
+            "timeZone": "UTC", "start": "2026-12-05T10:00:00", "duration": "PT1H",
+            "participants": people(&[person("o", "Bob", "bob@example.org", true, "accepted"), person("me", "", "ann@example.test", false, "needs-action")])}))
+        .object("a", "CalendarEvent", json!({"id": "detached", "@type": "Event", "calendarIds": {"personal": true}, "title": "Moved one",
+            "recurrenceId": "2026-12-01T09:00:00", "timeZone": "UTC", "start": "2026-12-01T10:00:00", "duration": "PT1H"}));
+    let (c, h) = context(&s, Actions::Auto);
+    assert!(fail(&c, "create_event", json!({"title": "X", "start": "2026-12-10T12:00:00Z", "guests": ["x>y@z.org<q"]})).contains("is not an email address"));
+    // a calendar the user isn't subscribed to takes no answers
+    assert_eq!(fail(&c, "respond_to_invitation", json!({"id": "l1/a/inv2", "response": "accept"})), "Shared doesn't let you answer invitations from here.");
+    // a detached occurrence on its own is one event
+    assert!(call(&c, "delete_calendar_item", json!({"id": "l1/a/detached"})).starts_with("Deleted “Moved one”"));
+    assert!(!h.asked().last().unwrap().description.contains("series"));
+    // hiding a calendar is asked even in Automatic mode; showing it is not
+    call(&c, "update_calendar", json!({"id": "Work", "visible": false}));
+    assert!(h.asked().last().unwrap().always);
+    call(&c, "update_calendar", json!({"id": "Work", "visible": true}));
+    assert!(!h.asked().last().unwrap().always);
 }

@@ -1968,6 +1968,21 @@ mdmail additions for events (the event editor's fields, `src/cal_editor.rs`, `sr
   `calendar` for none). `list_events` rows show `timeZone`, `meetingLink`, `showAs: free`, `privacy`
   (when not public), `color`, `cancelled`, and for a meeting `organizer`, `guests: [{guest,
   response}]` and `youOrganize` or `yourResponse`. `list_calendars` rows add `color` and `isDefault`.
+- **What the card shows.** Titles, places, descriptions, calendar names and guest names on a
+  card go through `shown()` (control, bidi, zero-width and line-break characters as `U+XXXX`);
+  titles and places over 200 characters and guest names over 100 are refused. A new description
+  is in the details box whole (`New description[ (as emailed to the guests)]:`). The guests a
+  change emails are worked out from what is written (`written_guests`): for a series (no
+  occurrence, or scope `all`, which writes the series) the series' guests and those of its
+  occurrences with their own guests; an `addGuests`/`removeGuests` the write would not apply is
+  refused. A rule given with an occurrence and scope `all` starts from the series' start. A change
+  that would write nothing (one occurrence already as asked) is refused before any card. Deleting:
+  `this` names the occurrence's own guests; `following` and `all` the series' and those of the
+  occurrences that go. `respond_to_invitation` names where the reply goes (`replyTo.imip`, else the
+  organiser's `sendTo.imip`), saying so when that is not the organiser's shown address; it refuses
+  read-only accounts, calendars with `isSubscribed: false` and web calendar subscriptions. Hiding a
+  calendar (`visible: false`) is always asked. A detached occurrence on its own (a `recurrenceId`
+  without rules) is one event.
 - **Stale cards.** Before any event write the event is read again; if it is not exactly the one the
   card was made from: `“${title}” changed after the card was shown, so nothing was changed. Look it
   up again before trying again.` (gone: `“${title}” is gone, so nothing was changed.`). The write also

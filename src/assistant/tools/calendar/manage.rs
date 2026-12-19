@@ -144,6 +144,9 @@ fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
         }
     }
     if patch.is_empty() { return Err("Nothing to change: give a new name, color or visible.".into()); }
+    // hiding a calendar takes its events out of sight (and out of the lists): asked even in
+    // Automatic mode
+    if patch.get("isVisible") == Some(&json!(false)) { a["_alwaysAsk"] = json!(true); }
     let desc = format!("Change calendar “{}”: {}", shown(str_arg(&c, "name")), card.join(", "));
     let mut set = json!({"update": {str_arg(&c, "id"): patch}});
     if !state.is_null() { set["ifInState"] = state; }
@@ -189,7 +192,8 @@ fn describe_delete(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let what = if events + tasks == 0 { format!("({what})") } else { what };
     let meetings = match meetings {
         0 => String::new(),
-        n => format!("; {} with guests", count(n, "of them is a meeting", "of them are meetings")),
+        // Calendar/set has no sendSchedulingMessages: the guests get no cancellation
+        n => format!("; {} with guests, who are NOT emailed a cancellation", count(n, "of them is a meeting", "of them are meetings")),
     };
     let desc = format!("Delete calendar “{}” {what}{meetings}. This can't be undone.", shown(str_arg(&c, "name")));
     let mut set = json!({"destroy": [c["id"]], "onDestroyRemoveEvents": true});
