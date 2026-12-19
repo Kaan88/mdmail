@@ -119,6 +119,10 @@ pub trait Mail: Send + Sync + 'static {
     fn untrust_sender(&self, _address: &str) -> Result<(), String> { Err(LOCAL_UNAVAILABLE.into()) }
     /// Mute or unmute a folder's new-mail notifications (`scope`: `Client::account_scope`).
     fn mute_folder(&self, _scope: &str, _folder: &str, _muted: bool) -> Result<(), String> { Err(LOCAL_UNAVAILABLE.into()) }
+    /// Whether Settings > Hide unsubscribed folders is on.
+    fn hides_unsubscribed(&self) -> bool { false }
+    /// A folder's subscription changed at the server: the sidebar shows it at once.
+    fn folder_subscribed(&self, _login: &str, _account: &str, _folder: &str, _on: bool) {}
 }
 
 /// What the local-settings tools answer where the app's settings are not reachable.

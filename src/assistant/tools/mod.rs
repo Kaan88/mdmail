@@ -289,6 +289,8 @@ pub trait Host: Send + Sync + 'static {
     /// Publish a mail observation as soon as the read lands, before later work or approval.
     fn mail_prepared(&self, sources: MailSources) {}
     fn draft_origins(&self) -> Vec<mail::MessageId> { Vec::new() }
+    /// Whether this chat has read a message marked as phishing (a card warns then).
+    fn read_phishing(&self) -> bool { false }
     /// A server-acknowledged mailbox change. This may arrive after a stopped turn.
     fn mail_changed(&self, change: mail::MailChange) {}
     /// Navigate in the window, or defer navigation until the user clicks a transcript link.
@@ -693,7 +695,7 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
                 || (tool.name == "mark_messages" && args["junk"] == true)
                 || (tool.name == "update_contact" && (args.get("emails").is_some() || args.get("phones").is_some())),
             name: tool.name,
-            account: matches!(tool.name, "send_message" | "save_draft" | "open_compose")
+            account: matches!(tool.name, "send_message" | "save_draft" | "open_compose" | "trust_sender")
                 .then(|| args["_prepared"]["approvalAccount"].as_str())
                 .flatten()
                 .filter(|s| !s.trim().is_empty())

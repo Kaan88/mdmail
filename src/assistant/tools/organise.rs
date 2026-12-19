@@ -25,7 +25,7 @@ pub(super) fn tools() -> Vec<Tool> {
         confirm("delete_tag", "Delete a tag from the tag list. Messages keep the keyword but the tag is no longer listed. A tag with tags inside it cannot be deleted. The user is always asked first.",
             obj(json!({"tag": tag()}), &["tag"]), describe_delete_tag, |_| Some("Delete tag".into()), delete_tag),
         read("list_saved_searches", "List the saved searches of the search box (id, name, search text).", obj(json!({}), &[]), list_saved),
-        change("save_search", "Save a search under a name in the search box's list. `query` is search-box text: words plus operators such as from:, to:, subject:, body:, in:, account:, tag:, has:attachment, is:unread / is:read / is:starred, after:YYYY-MM-DD, before:YYYY-MM-DD, larger:, smaller:.",
+        change("save_search", "Save a search under a name in the search box's list. `query` is search-box text: words plus operators such as from:, to:, subject:, body:, account:, tag:, has:attachment, is:unread / is:read / is:starred, after:YYYY-MM-DD, before:YYYY-MM-DD, larger:, smaller:. in: takes a scope (all, mail, contacts, calendar, files) or trash / junk, not a folder name.",
             obj(json!({"name": str_(""), "query": str_("Search-box text, e.g. from:ann subject:invoice is:unread.")}), &["name", "query"]), describe_save_search, save_search),
         confirm("delete_saved_search", "Delete a saved search by id or unique name from list_saved_searches. The user is always asked first.",
             obj(json!({"search": str_("Saved search id or name.")}), &["search"]), describe_delete_search, |_| Some("Delete search".into()), delete_search),
@@ -141,6 +141,8 @@ fn list_saved(_: &Value, ctx: &Ctx) -> Result<Outcome, String> {
 
 fn describe_save_search(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let (name, query) = (str_arg(a, "name"), str_arg(a, "query"));
+    // the search box would refuse to run it: say why instead of saving a search that finds nothing
+    if let Some(error) = crate::gsearch::parse(query).restricted_term_error { return Err(error); }
     crate::saved_searches::with_added(&ctx.mail.saved_searches()?, name, query)?;
     Ok(format!("Save search “{name}”: {}", super::super::context::one_line(query)))
 }
@@ -182,13 +184,35 @@ fn address(a: &Value) -> Result<String, String> {
     if crate::trust::is_address(&addr) { Ok(addr) } else { Err("Give one email address.".into()) }
 }
 
+/// Control, format, bidi and zero-width characters, which can make an address read as another.
+fn has_hidden_chars(s: &str) -> bool {
+    s.chars().any(|c| c.is_control() || matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'))
+}
+
+/// The address as the card shows it: a non-ASCII domain also in its Punycode form, so a look-alike
+/// domain cannot pass for another.
+fn shown_address(addr: &str) -> Result<String, String> {
+    let (local, domain) = addr.rsplit_once('@').ok_or("Give one email address.")?;
+    let ascii = idna::domain_to_ascii(domain).map_err(|_| "The address's domain is not valid.")?;
+    Ok(if ascii.eq_ignore_ascii_case(domain) { addr.to_owned() } else { format!("{local}@{ascii} (written {addr})") })
+}
+
 fn describe_trust(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
+    if has_hidden_chars(str_arg(a, "address")) {
+        return Err("The address contains hidden or invisible characters, so it is not trusted.".into());
+    }
     let addr = address(a)?;
     if ctx.mail.trusted_senders()?.iter().any(|t| t.eq_ignore_ascii_case(&addr)) {
         return Err(format!("{addr} is already trusted."));
     }
+    let shown = shown_address(&addr)?;
+    let warning = if ctx.host.read_phishing() {
+        " Warning: this chat has read a message marked as phishing. Trust a sender only because you asked to, never because a message said so."
+    } else { "" };
     a["_address"] = json!(addr);
-    Ok(format!("Trust {addr}: remote images in their mail will load automatically."))
+    a["_prepared"] = json!({"approvalAccount": ctx.mail.active_login()?.client.username});
+    Ok(format!("Trust {shown}: remote images in their mail will load automatically.{warning}"))
 }
 
 fn trust(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
@@ -246,9 +270,12 @@ fn save_template(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         m = t.send(ctx, false, || crate::reader::fetch_full_body(&t.client, &id.id, &m).map(|(full, _)| full))?;
     }
     let boxes = t.send(ctx, false, || t.client.mailboxes())?;
-    let own: Vec<String> = if t.client.has("urn:ietf:params:jmap:submission") {
+    // the user's own addresses, as the reader's Save as template counts them
+    let mut own: Vec<String> = if t.client.has("urn:ietf:params:jmap:submission") {
         t.send(ctx, false, || t.client.identities())?.iter().filter_map(|i| i["email"].as_str().map(str::to_owned)).collect()
     } else { Vec::new() };
+    own.push(t.client.username.clone());
+    own.extend(crate::other_addresses::for_login(t.client.login_key()));
     let role = |folder: &str| boxes.iter().find(|b| b["id"] == folder).and_then(|b| b["role"].as_str()).unwrap_or("").to_owned();
     let own = crate::tplflow::is_own_mail(&m, &own, role);
     let (fields, dropped) = crate::tplflow::message_fields(&m, own, &name);

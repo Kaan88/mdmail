@@ -18,13 +18,15 @@ struct Local {
 }
 
 impl Local {
-    fn new(store: &fake::Store) -> Arc<Local> {
+    fn new(store: &fake::Store) -> Arc<Local> { Local::with(fake::mail(store, vec![])) }
+
+    fn with(mail: fake::TestMail) -> Arc<Local> {
         let tags = vec![
             TagDef { id: "work".into(), label: "Work".into(), color: "blue".into() },
             TagDef { id: "work/clients".into(), label: "Clients".into(), color: "blue".into() },
             TagDef { id: "red".into(), label: "Red".into(), color: "red".into() },
         ];
-        Arc::new(Local { mail: fake::mail(store, vec![]), tags: Mutex::new(tags), saved: Mutex::default(),
+        Arc::new(Local { mail, tags: Mutex::new(tags), saved: Mutex::default(),
             trusted: Mutex::new(vec!["ann@example.test".into()]), mutes: Mutex::default() })
     }
 }
@@ -134,6 +136,8 @@ fn saved_searches_are_listed_created_and_deleted_after_asking() {
     assert!(call(&auto, "save_search", json!({"name": "Bills", "query": "from:bob subject:invoice"})).unwrap().content.starts_with("Saved."));
     assert_eq!(host.asked()[0].description, "Save search “Bills”: from:bob subject:invoice");
     assert!(call(&auto, "save_search", json!({"name": "Empty", "query": " "})).unwrap_err().contains("nothing to save"));
+    // a folder name is no search scope: the search box would refuse it, so it is not saved
+    assert!(call(&auto, "save_search", json!({"name": "Work", "query": "in:Work invoice"})).unwrap_err().contains("Unknown search scope"));
     let listed: Value = serde_json::from_str(&call(&auto, "list_saved_searches", json!({})).unwrap().content).unwrap();
     assert_eq!((listed[0]["name"].as_str(), listed[0]["query"].as_str()), (Some("Bills"), Some("from:bob subject:invoice")));
 
@@ -159,6 +163,13 @@ fn trusting_a_sender_is_always_asked_and_untrusting_is_a_change() {
     let host = Arc::new(TestHost::new(true));
     let auto = ctx(&local, &host, Actions::Auto);
     assert!(call(&auto, "trust_sender", json!({"address": "not an address"})).unwrap_err().contains("email address"));
+    assert!(call(&auto, "trust_sender", json!({"address": "bob\u{202E}@example.test"})).unwrap_err().contains("hidden or invisible"));
+    assert!(call(&auto, "trust_sender", json!({"address": "bo\u{200B}b@example.test"})).unwrap_err().contains("hidden or invisible"));
+    let skip = Arc::new(TestHost::new(false));
+    call(&ctx(&local, &skip, Actions::Auto), "trust_sender", json!({"address": "news@bücher.example"})).unwrap();
+    let card = &skip.asked()[0];
+    assert_eq!(card.description, "Trust news@xn--bcher-kva.example (written news@bücher.example): remote images in their mail will load automatically.");
+    assert!(card.account.is_some(), "the card names the account");
     assert!(call(&auto, "trust_sender", json!({"address": "ann@example.test"})).unwrap_err().contains("already trusted"));
     assert!(call(&auto, "trust_sender", json!({"address": "bob@example.test"})).unwrap().content.contains("bob@example.test"));
     assert!(call(&auto, "list_trusted_senders", json!({})).unwrap().content.contains("bob@example.test"));
@@ -185,22 +196,24 @@ fn emptying_trash_is_always_asked_and_deletes_only_mail_that_is_only_there() {
     assert_eq!(call(&ctx(&local, &skip, Actions::Auto), "empty_folder", json!({"folder": "Trash"})).unwrap().content, SKIPPED);
     let card = &skip.asked()[0];
     assert!(card.always && card.danger);
-    assert_eq!(card.description, "Empty Ann Example/Trash: permanently delete 2 messages. This cannot be undone.");
+    assert_eq!(card.description, "Empty Ann Example/Trash: permanently delete 1 message. This cannot be undone. 1 message also filed in another folder is kept.");
     assert_eq!(card.confirm_label.as_deref(), Some("Delete for good"));
     let details = card.details.as_deref().unwrap();
-    assert!(details.contains("Old offer") && details.contains("Also in Inbox"), "{details}");
+    assert!(details.contains("Old offer") && !details.contains("Also in Inbox"), "{details}");
     assert!(store.calls("Email/set").is_empty());
 
     let host = Arc::new(TestHost::new(true));
     let auto = ctx(&local, &host, Actions::Auto);
     let done = call(&auto, "empty_folder", json!({"folder": "Trash"})).unwrap().content;
-    assert!(done.starts_with("Deleted 1 of 2 messages from Trash for good. 1 were kept"), "{done}");
+    assert_eq!(done, "Deleted 1 messages from Trash for good. 1 kept because they are also filed in another folder.");
     assert!(store.email_of("a", "T1").is_null());
     assert!(!store.email_of("a", "T2").is_null(), "a message also in the Inbox is kept");
     // other folders, and an empty Junk, are refused before any card
     let before = host.asked().len();
     assert!(call(&auto, "empty_folder", json!({"folder": "Inbox"})).unwrap_err().contains("Only a Trash or Junk folder"));
     assert!(call(&auto, "empty_folder", json!({"folder": "Junk"})).unwrap_err().contains("already empty"));
+    // what is left in Trash is also in the Inbox: nothing would go
+    assert!(call(&auto, "empty_folder", json!({"folder": "Trash"})).unwrap_err().contains("also filed in another folder"));
     assert_eq!(host.asked().len(), before);
     assert!(!store.email_of("a", "M1").is_null());
 }
@@ -216,9 +229,11 @@ fn folders_are_muted_and_unsubscribed() {
     let scope = local.mail.logins()[0].client.scoped("a").account_scope();
     assert_eq!(local.mutes.lock().unwrap().as_slice(), [(scope, "work".to_owned(), true)]);
     assert!(call(&auto, "mute_folder", json!({"folder": "Clients"})).unwrap_err().contains("muted"));
+    assert!(call(&auto, "mute_folder", json!({"folder": "Trash", "muted": true})).unwrap_err().contains("never shows new-mail notifications"));
 
     assert!(call(&auto, "subscribe_folder", json!({"folder": "Clients", "subscribed": false})).unwrap().content.starts_with("Unsubscribed"));
-    assert_eq!(host.asked().last().unwrap().description, "Unsubscribe from Ann Example/Inbox/Clients (hide it from the sidebar; its mail is kept)");
+    // Hide unsubscribed folders is off here, so the folder stays in the sidebar and the card says so
+    assert_eq!(host.asked().last().unwrap().description, "Unsubscribe from Ann Example/Inbox/Clients (it stays in the sidebar; its mail is kept)");
     assert_eq!(store.calls("Mailbox/set").last().unwrap()["update"]["work"], json!({"isSubscribed": false}));
     assert_eq!(store.mailboxes("a").iter().find(|m| m["id"] == "work").unwrap()["isSubscribed"], false);
 }
@@ -233,4 +248,19 @@ fn a_template_needs_a_server_that_keeps_metadata() {
     assert!(host.asked().is_empty());
     assert_eq!(template_name(&json!({}), "Re: Fwd: Lunch on Thursday").unwrap(), "Lunch on Thursday");
     assert_eq!(template_name(&json!({"name": " Weekly "}), "x").unwrap(), "Weekly");
+}
+
+#[test]
+fn a_message_is_saved_as_a_template_in_the_inbox_metadata() {
+    let store = fake::store();
+    let mut client = store.client("a");
+    client.caps.push("urn:ietf:params:jmap:metadata".into());
+    let local = Local::with(fake::TestMail::new(vec![Login::with_id(fake::LOGIN, client)], vec![]));
+    let host = Arc::new(TestHost::new(true));
+    let done = call(&ctx(&local, &host, Actions::Auto), "save_message_as_template", json!({"id": fake::message("M1")})).unwrap();
+    assert!(done.content.starts_with("Saved as template"), "{}", done.content);
+    assert_eq!(host.asked()[0].description, "Save “Lunch on Thursday” as template “Lunch on Thursday”");
+    let inbox = store.mailboxes("a").into_iter().find(|m| m["id"] == "inbox").unwrap();
+    let saved = inbox["metadata"].to_string();
+    assert!(saved.contains("Lunch on Thursday") && saved.contains("lunch on Thursday?"), "{saved}");
 }
