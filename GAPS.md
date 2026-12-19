@@ -451,6 +451,48 @@ Reviewers' notes left for later under the owner's bar (realistic problems were f
 - **Servo reader (#73 review r2):** the 15 s start-up timeout can switch Servo off for the session if a slow shell becomes ready just after it fires (`src/ui/webview/win_servo.rs:221`); the status probe can still say "starting" after the view failed (`src/ui/webview/servo.rs:154`); the teardown test may drop the view before its first load (`engines/servo/tests/engine.rs:187`); the bench times the first message after `open` returns, leaving out Servo's start-up, and labels runs by the requested engine (`tools/servo-desktop-check.py:843`, `:845`). Drag-select copy fails in the desktop check on both engines.
 - **Narrow reader (#76 review r4):** reopening a kept conversation can apply a stale read mark to a card from another folder (`src/ui/window.rs:2748`); the reopen test stops before timer scheduling and receipt dispatch.
 
+## Later (0.19.0 reviews, 2026-12-19)
+
+Low or unlikely findings from the Neon and Opus reviews of #139–#154 that did not block a merge. Later
+rounds changed nearby code, so recheck before fixing.
+
+- **Flaky tests:** `the_shell_runs_in_servo` ("a drag selects the text", `src/ui/webview/servo.rs:2374`)
+  fails now and then on hosted macOS and Linux; `switching_between_cached_messages_never_draws_an_empty_body`
+  and `a_waiting_open_never_opens_unwanted_or_half_made` fail now and then on Windows.
+- **CI:** the shared local CI queue can hand one worktree another's results when two sessions submit the
+  identical command; add a unique flag (such as `--no-fail-fast`) until the launcher keys jobs by worktree.
+- **vCard:** the app's vCard import and export drop custom `X-` properties (`src/vcard.rs`). A partial
+  birthday is lost on edit (#140).
+- **Reader (#139, #140):** Space on the quoted-text button scrolls the page in conversation mode (the shell's
+  key handler should leave SUMMARY/BUTTON alone); the quote-fold CSS is on every page (harmless). Files-area
+  HTML risky-link text; F6/Delete guard over the preview; CSV "0 rows" note.
+- **Composer tables (#143):** in the text editor a table with merged cells now sends filler cells; `pad_tables`
+  builds rows × columns with colspan up to 64; a caption or ragged row can make `pad_tables` skip a grid. In
+  the plain text editor a reopened draft's HTML signature never swaps on a From change (predates #143).
+- **Colour emoji (#146):** a COLRv1 glyph with a huge transform may make vello flatten slowly (unverified);
+  colour fonts add glyph cache entries per text colour and alpha; emoji above about 445 px fall back to one
+  colour.
+- **AI reminders and tasks (#145):** all-day events with default reminders; clearing a due date on a startless
+  series; a date-only start shown as a date; a preset email reminder becomes a display one after re-adding a
+  due date in the task editor; kept dateless reminders are hidden in the editor; a whitespace-only place on the
+  card. Clearing a task's due date keeps its fixed-time and email reminders, unlike the task editor (owner to
+  confirm).
+- **AI writing (#147):** closing an untouched agent revision drops its proposed changes (by design); an edited
+  revision recovered after a crash comes back as a copy; `html_draft` treats an untyped HTML part as plain; a
+  reply draft reopened by the agent loses its "answering" link; `open_compose` checks a parked draft before the
+  active login.
+- **AI organising and accounts (#148, #149):** trusting a sender through the local fallback skips the refresh;
+  the forged-sender text is misleading when the window is unreachable; no window tests for the refresh and
+  account line; `save_message_as_template` accepts a spoofed own From; `folder_subscribed` ignores the account;
+  signature notes miss case and protocol-relative URLs; an identity deleted between rebuild and send; the
+  filter id is trimmed on one side only.
+- **AI contacts (#152):** an ADR label is hidden when the address has parts on the vCard export path; the
+  import card discloses a photo without showing it; U+2028 inside a note shows raw on the create and update
+  cards; a non-base64 media `data:` value over 10,000 characters refuses the import; the "and N more left out"
+  line is not counted toward the card size.
+- **AI calendar (#154):** the agent can't change "this and following" occurrences; it points to the event
+  editor.
+
 ## Later (0.16.0 review, 2026-12-14)
 
 - **Meeting card accessibility (#79, MC-5):** Expose AccessKit screen-reader nodes (name, role, activation) for the meeting card's new action, RSVP, and footer controls.
