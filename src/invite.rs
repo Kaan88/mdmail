@@ -114,7 +114,8 @@ pub fn method(ev: &Value, raw_ics: Option<&str>) -> Method {
     Method::Unknown
 }
 
-/// ISO 8601 duration (PnW / PnDTnHnMnS) in seconds.
+/// ISO 8601 duration (PnW / PnDTnHnMnS) in seconds; None for one that is malformed or does not
+/// fit (an untrusted file can say P999999999999W).
 pub fn duration_secs(d: &str) -> Option<i64> {
     let d = d.strip_prefix('-').unwrap_or(d);
     let rest = d.strip_prefix('P')?;
@@ -125,13 +126,13 @@ pub fn duration_secs(d: &str) -> Option<i64> {
         if c.is_ascii_digit() { num.push(c); continue; }
         let n: i64 = num.parse().ok()?;
         num.clear();
-        total += n * match c { 'W' => 604_800, 'D' => 86_400, _ => return None };
+        total = total.checked_add(n.checked_mul(match c { 'W' => 604_800, 'D' => 86_400, _ => return None })?)?;
     }
     for c in time.chars() {
         if c.is_ascii_digit() { num.push(c); continue; }
         let n: i64 = num.parse().ok()?;
         num.clear();
-        total += n * match c { 'H' => 3600, 'M' => 60, 'S' => 1, _ => return None };
+        total = total.checked_add(n.checked_mul(match c { 'H' => 3600, 'M' => 60, 'S' => 1, _ => return None })?)?;
     }
     Some(total)
 }
@@ -149,11 +150,12 @@ pub fn when(ev: &Value, local_zone: &str) -> String {
     } else if tz.is_empty() || tz == local_zone {
         (start, String::new())
     } else { (start, format!(" ({tz})")) };
-    let e = s + Duration::seconds(dur);
+    // an end past what a date can hold (a hostile file's duration) is no end
+    let Some(e) = Duration::try_seconds(dur).and_then(|d| s.checked_add_signed(d)) else { return fmt_start_only(s, &zone, all_day) };
     let fmt = crate::cal_fmt::DateFmt::current();
     let dash = crate::cal_fmt::DASH;
     if all_day {
-        let last = if dur >= 86_400 { e - Duration::days(1) } else { s };
+        let last = if dur >= 86_400 { e.checked_sub_signed(Duration::days(1)).unwrap_or(s) } else { s };
         let day = fmt.date_with_weekday(s.date());
         return if last.date() > s.date() { format!("{day}{dash}{}", fmt.date_with_weekday(last.date())) } else { format!("{day}, all day") };
     }
@@ -161,6 +163,13 @@ pub fn when(ev: &Value, local_zone: &str) -> String {
     if dur == 0 { return format!("{start}{zone}"); }
     let end = if e.date() == s.date() { fmt.time(e) } else { fmt.stamp(e, e.date().year() != s.date().year(), true) };
     format!("{start}{dash}{end}{zone}")
+}
+
+/// `when` for an event whose end cannot be worked out: its start alone.
+fn fmt_start_only(s: chrono::NaiveDateTime, zone: &str, all_day: bool) -> String {
+    let fmt = crate::cal_fmt::DateFmt::current();
+    if all_day { return format!("{}, all day", fmt.date_with_weekday(s.date())); }
+    format!("{}{zone}", fmt.stamp(s, true, true))
 }
 
 /// The event's place: the first location's name (or its description).
