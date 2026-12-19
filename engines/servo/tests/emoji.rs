@@ -33,15 +33,18 @@ fn spin(api: &abi::Api, limit: Duration, until: impl Fn(&[u32]) -> bool) -> bool
     }
 }
 
-/// Pixels of a BGRA frame inside a rectangle whose channels differ by more than `spread`: text
-/// drawn in one colour (black on white) has none, a colour emoji has many.
-fn colourful(px: &[u8], stride: u32, (x0, y0, x1, y1): (u32, u32, u32, u32), spread: u8) -> usize {
+/// Pixels of a BGRA frame inside a rectangle that sit in a 3 x 3 block of coloured pixels
+/// (channels more than 60 apart). Subpixel antialiasing tints the edges of one-colour text, but
+/// only a pixel or two wide; a colour emoji has whole areas of colour.
+fn colour_areas(px: &[u8], stride: u32, (x0, y0, x1, y1): (u32, u32, u32, u32)) -> usize {
+    let coloured = |x: u32, y: u32| {
+        let p = &px[(y * stride + x * 4) as usize..][..3];
+        p.iter().max().unwrap() - p.iter().min().unwrap() > 60
+    };
     let mut n = 0;
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let p = &px[(y * stride + x * 4) as usize..][..3];
-            let (lo, hi) = (p.iter().min().unwrap(), p.iter().max().unwrap());
-            if hi - lo > spread {
+    for y in y0.max(1)..y1 - 1 {
+        for x in x0.max(1)..x1 - 1 {
+            if (y - 1..=y + 1).all(|y| (x - 1..=x + 1).all(|x| coloured(x, y))) {
                 n += 1;
             }
         }
@@ -88,14 +91,17 @@ html,body{margin:0;background:#fff;color:#000;font:48px/100px sans-serif}div{hei
         std::fs::write(&path, png_from_bgra(&px, frame.width, frame.height, frame.stride)).unwrap();
     }
 
-    let emoji = colourful(&px, frame.stride, (0, 0, w, 100), 60);
-    let text = colourful(&px, frame.stride, (0, 100, w, 200), 60);
+    let emoji = colour_areas(&px, frame.stride, (0, 0, w, 100));
+    let text = colour_areas(&px, frame.stride, (0, 100, w, 200));
     let dark = (0..100u32).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| px[(y * frame.stride + x * 4) as usize + 1] < 200).count();
-    eprintln!("emoji row: {emoji} colourful pixels, {dark} drawn pixels; text row: {text} colourful pixels");
+    eprintln!("emoji row: {emoji} pixels in colour areas, {dark} drawn pixels; text row: {text} pixels in colour areas");
     assert!(dark > 2000, "the emoji row is drawn at all ({dark} drawn pixels)");
     // the colour emoji font is part of Windows; Linux and macOS depend on the installed fonts
     #[cfg(windows)]
-    assert!(emoji > 2000, "Segoe UI Emoji is drawn in colour ({emoji} colourful pixels)");
+    {
+        assert!(emoji > 1000, "Segoe UI Emoji is drawn in colour ({emoji} pixels in colour areas)");
+        assert!(text < 100, "plain text stays one colour ({text} pixels in colour areas)");
+    }
 
     unsafe { (api.view_drop)(view) };
     unsafe { (api.stop)() };
