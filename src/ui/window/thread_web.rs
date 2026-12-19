@@ -1160,13 +1160,26 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    /// A card's attachment `k`: saved through the same dialog as the open message's.
+    /// Whether the links of message `msg` are off (marked as phishing, its links turned off): the
+    /// open message's as the reader has them now, a conversation card's as its page has them.
+    pub(super) fn att_links_off(&self, msg: &str) -> bool {
+        if self.reader.guard.is_open(msg) { return crate::mailview::links_off(); }
+        if let Some(w) = self.rx.cards.webs.iter().find(|w| w.owner.as_deref() == Some(msg)) { return w.web.links_off(); }
+        self.scope_message(msg).is_none_or(|m| crate::ui::actions::links_off_at_open(&m, false))
+    }
+
+    /// A card's attachment `k`, as Settings > Reading > Attachment click action says: saved
+    /// through the same dialog as the open message's, or previewed in the app (else opened).
     pub(super) fn card_att(&mut self, cx: &mut Cx<'_, Msg>, i: usize, k: usize) {
         let Some(id) = self.reader.conv.as_ref().and_then(|c| c.cards.get(i)).map(|c| c.id.clone()) else { return };
         let Some(b) = self.reader.cards.get(&id) else { return };
         let (Some(a), Some(m)) = (b.atts.get(k), b.msg.as_ref()) else { return };
         let Some(v) = crate::tnef::shown_attachments(m).get(a.index).cloned() else { return };
-        self.save_att_value(cx, v);
+        // Settings > Reading > Attachment click action: "Download immediately" saves it; "Preview
+        // when possible" previews it in the app, else opens it in the system's app (as the open
+        // message's attachment does)
+        if settings::str_pref("mailAttachmentAction", "preview") == "download" { return self.save_att_value(cx, v); }
+        if !self.preview_att_value(cx, &id, v.clone()) { self.open_att_value(cx, &id, v); }
     }
 
     // ---------------- loading ----------------
@@ -1799,7 +1812,7 @@ impl Shell {
     /// card's slot (the same pages `place_card_webs` shows after the frame).
     #[cfg(any(windows, feature = "servo-reader"))]
     pub(super) fn put_card_layers(&self, cx: &mut Cx<'_, Msg>, p: &mut mdshared_ui::gfx::Painter) {
-        let on = !self.signing_out && self.reader_shown() && self.view == RailItem::Mail;
+        let on = self.reader_pages_on();
         if !on || self.reader.card_stills { return; }
         for w in self.rx.cards.webs.iter().filter(|w| w.shell && w.web.layered()) {
             let Some(o) = w.owner.as_ref() else { continue };
