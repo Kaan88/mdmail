@@ -678,8 +678,7 @@ fn receive_page_for(tag: u32, reader_gen: u64, b: &str, stamped_links: bool, rev
         }
         else if let Some(r) = b.strip_prefix("riskylink:") {
             if let Some((show, ev)) = page_input(r).and_then(|(show, j)| risky_link(j).map(|ev| (show, ev))) {
-                // a file preview has no question: its link goes the plain way
-                let ev = match ev { WebEvent::RiskyLink(u, _) if tag & FILES_TAG != 0 => WebEvent::Link(u), ev => ev };
+                // with its text: a mail attachment's preview asks about it (`files_web_event`)
                 send_input_for(tag, reader_gen, show, ev);
             }
             None
@@ -865,10 +864,13 @@ mod imp {
         surface: FileSurface,
         url: String,
         navigation: Option<u64>,
+        /// A document's page may fetch http and https subresources (its CSP still decides
+        /// which): a file in Files under the reader's policy. Never a mail attachment's.
+        remote: bool,
     }
 
     impl Default for FileContent {
-        fn default() -> Self { Self { generation: 0, surface: FileSurface::Empty, url: String::new(), navigation: None } }
+        fn default() -> Self { Self { generation: 0, surface: FileSurface::Empty, url: String::new(), navigation: None, remote: false } }
     }
 
     type FileView = Mutex<FileContent>;
@@ -876,6 +878,13 @@ mod imp {
     impl FileContent {
         fn tag(&self) -> u32 { super::file_tag(self.generation) }
         fn document(&self) -> bool { matches!(self.surface, FileSurface::Document) }
+        /// Whether a request for `uri` is served: the preview's own file, or (only for a document
+        /// that may load remote content) an http or https subresource once the page is ready.
+        fn serves(&self, uri: &str, ready: bool) -> bool {
+            let internal = !self.url.is_empty() && uri == self.url;
+            let web_resource = uri.starts_with("http://") || uri.starts_with("https://");
+            internal || (web_resource && self.document() && self.remote && ready)
+        }
         fn allows_navigation(&self, url: &str) -> bool {
             if matches!(self.surface, FileSurface::Failed(_)) { return false; }
             if self.url.is_empty() { url == "about:blank" } else { url == self.url }
@@ -941,7 +950,7 @@ mod imp {
     #[test]
     fn a_pdf_preview_hands_its_links_to_the_app() {
         let url = format!("{FILE_ORIGIN}/4/a.pdf");
-        let mut file = FileContent { generation: 4, surface: FileSurface::Pdf(Arc::new(vec![1])), url: url.clone(), navigation: None };
+        let mut file = FileContent { generation: 4, surface: FileSurface::Pdf(Arc::new(vec![1])), url: url.clone(), navigation: None, remote: false };
         assert!(file.pdf_link("https://example.com/terms"));
         assert!(file.pdf_link("mailto:a@example.com"));
         assert!(!file.pdf_link(&url), "the PDF loads");
@@ -949,6 +958,22 @@ mod imp {
         assert!(!file.pdf_link("about:blank"));
         file.surface = FileSurface::Document;
         assert!(!file.pdf_link("https://example.com/terms"), "a document's links come from its page");
+    }
+
+    /// A document may fetch http and https subresources only when it may load remote content
+    /// (a file in Files under the reader's policy): never a mail attachment's (PR #140).
+    #[test]
+    fn an_attachment_document_serves_no_web_subresource() {
+        let url = format!("{FILE_ORIGIN}/preview-5.html");
+        let mut file = FileContent { generation: 5, surface: FileSurface::Document, url: url.clone(), navigation: None, remote: false };
+        assert!(file.serves(&url, true), "its own page");
+        for uri in ["https://track.example/p.gif", "http://fonts.example/f.woff"] {
+            assert!(!file.serves(uri, true), "{uri}");
+            file.remote = true;
+            assert!(file.serves(uri, true) && !file.serves(uri, false), "{uri}");
+            file.remote = false;
+        }
+        assert!(!file.serves("file:///c:/secret.txt", true));
     }
 
     #[test]
@@ -1001,7 +1026,7 @@ mod imp {
     fn a_layer_page_is_served_the_pdfs_own_bytes() {
         let bytes = Arc::new(b"%PDF-1.7 x".to_vec());
         let url = format!("{FILE_ORIGIN}/preview-4.pdf");
-        let file: FileView = Mutex::new(FileContent { generation: 4, surface: FileSurface::Pdf(bytes.clone()), url: url.clone(), navigation: None });
+        let file: FileView = Mutex::new(FileContent { generation: 4, surface: FileSurface::Pdf(bytes.clone()), url: url.clone(), navigation: None, remote: false });
         let reply = file_reply(&file, "GET", &url);
         assert_eq!(reply.status, 200);
         assert!(matches!(&reply.body, win_layer::Body::Shared(b) if Arc::ptr_eq(b, &bytes)), "shared, not copied");
@@ -1251,11 +1276,7 @@ mod imp {
                 let mut uri = PWSTR::null();
                 args.Request()?.Uri(&mut uri)?;
                 let uri = take_pwstr(uri);
-                let file = content(&resource_file);
-                let internal = !file.url.is_empty() && uri == file.url;
-                let web_resource = uri.starts_with("http://") || uri.starts_with("https://");
-                let allowed = internal || web_resource && file.document() && ready.get();
-                drop(file);
+                let allowed = content(&resource_file).serves(&uri, ready.get());
                 if !allowed {
                     let response = environment.CreateWebResourceResponse(None, 403, w!("Forbidden"), w!("Content-Length: 0"))?;
                     args.SetResponse(&response)?;
@@ -1782,7 +1803,9 @@ mod imp {
             self.file.as_ref().is_some_and(|file| content(file).expire_clear(now))
         }
 
-        pub fn show_file(&mut self, generation: u64, html: Option<&str>, pdf: Option<Vec<u8>>) -> Result<(), String> {
+        /// `remote`: a document's page may fetch http and https subresources (its CSP still
+        /// decides which); false for a mail attachment's preview.
+        pub fn show_file(&mut self, generation: u64, html: Option<&str>, pdf: Option<Vec<u8>>, remote: bool) -> Result<(), String> {
             let Some(file) = &self.file else { return Err("Missing Files view.".into()) };
             let document = html.is_some();
             if !self.file_visible() || !self.file_clear_ready() { return Err("The Files view is not ready.".into()); }
@@ -1797,7 +1820,7 @@ mod imp {
             let surface = if document { FileSurface::Document } else {
                 FileSurface::Pdf(Arc::new(pdf.ok_or("There is no PDF data.")?))
             };
-            *content(file) = FileContent { generation, surface, url: url.clone(), navigation: None };
+            *content(file) = FileContent { generation, surface, url: url.clone(), navigation: None, remote };
             self.pending.clear();
             self.locked.set(false);
             self.engine.navigate(&url)?;
@@ -2195,7 +2218,7 @@ impl MailWeb {
     pub fn file_clear_ready(&self) -> bool { false }
     pub fn file_failure(&self) -> Option<FileFailure> { None }
     pub fn expire_file_clear(&self, _now: std::time::Instant) -> bool { false }
-    pub fn show_file(&mut self, _generation: u64, _html: Option<&str>, _pdf: Option<Vec<u8>>) -> Result<(), String> { Err("no HTML view".into()) }
+    pub fn show_file(&mut self, _generation: u64, _html: Option<&str>, _pdf: Option<Vec<u8>>, _remote: bool) -> Result<(), String> { Err("no HTML view".into()) }
     pub fn shell_loaded(&mut self) {}
     pub fn conv(&mut self, _on: bool) {}
     pub fn set_links_off(&self, _on: bool) {}

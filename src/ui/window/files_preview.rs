@@ -1,4 +1,6 @@
-//! Files' dark preview surface and its account-scoped thumbnail and preview workers.
+//! Files' dark preview surface and its account-scoped thumbnail and preview workers. The same
+//! surface previews a mail attachment over the reader (`preview_att_value`): the same kinds, caps
+//! and safety, with Download and "Open in another app" acting on the attachment.
 
 use super::*;
 use crate::files_view::{self as model, Kind, Shown};
@@ -9,7 +11,7 @@ use mdshared_ui::gfx::Wrap;
 use mdshared_ui::theme::Palette;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Control { Close, Previous, Next, Download, Details, Fit, Actual, ZoomIn, ZoomOut, Rotate, More, MarkdownWidth, Image(usize) }
+enum Control { Close, Previous, Next, Download, Open, Details, Fit, Actual, ZoomIn, ZoomOut, Rotate, More, MarkdownWidth, Image(usize) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewAction { Details, Rotate }
@@ -73,7 +75,16 @@ struct TextLayout {
     lines: Vec<(std::ops::Range<usize>, f32, f32)>,
 }
 
+/// A mail attachment the preview shows (opened from the reader): the message it is in and the
+/// attachment as that message lists it (Download and Open act on it).
+#[derive(Clone)]
+pub(super) struct AttSource { msg: String, value: Value }
+
 pub(super) struct FilePreview {
+    /// The view the preview belongs to: Files, or Mail for an attachment's (it closes when the
+    /// window shows another).
+    home: RailItem,
+    att: Option<AttSource>,
     login: String,
     key: String,
     name: String,
@@ -125,6 +136,7 @@ fn repeated_link(last: &mut Option<(String, std::time::Instant)>, url: &str, now
 impl FilePreview {
     fn new(login: String, key: String, name: String, sub: String, order: Vec<String>, seq: u64) -> Self {
         FilePreview {
+            home: RailItem::Files, att: None,
             login, key, name, sub, order, seq, shown: None, slot: Rect::default(), use_web: false, start_web: false, navigation_posted: false, shell_presented: false,
             web_error: None, still: None, covered_still: None, cover_capture: None, text_layout: TextLayout::default(),
             fallback_text: None, text_draw_us: 0, md: None, shot: None,
@@ -251,7 +263,7 @@ impl FilePreview {
         Some(format!("{:.0}%", zoom * 100.0))
     }
 
-    fn draw(&mut self, p: &mut Painter, f: &Frame, pointer: (f32, f32), page: &mut Page, notice_height: f32, pal: &Palette) {
+    fn draw(&mut self, p: &mut Painter, f: &Frame, pointer: (f32, f32), mut page: Option<&mut Page>, notice_height: f32, pal: &Palette) {
         self.hits.clear();
         self.text_extent = None;
         let window = Rect::new(0.0, 0.0, f.content.right(), f.content.bottom());
@@ -277,7 +289,7 @@ impl FilePreview {
         }
         p.icon(icons::IMAGE, 16.0, r.x + 26.0, head.cy(), pal.text);
         let pos = self.order.iter().position(|key| key == &self.key).map_or(1, |i| i + 1);
-        let position = format!("{pos} of {} · {}", self.order.len(), self.sub);
+        let position = if self.att.is_some() { self.sub.clone() } else { format!("{pos} of {} · {}", self.order.len(), self.sub) };
         let compact = self.image() && compact_image_toolbar(r.w);
         let mut right = r.right() - 12.0;
         for (id, label, icon, w) in [
@@ -285,13 +297,16 @@ impl FilePreview {
             (Control::More, "More actions", icons::MORE, 32.0),
             (Control::Details, "Details", icons::INFO, 32.0),
             (Control::Download, "Download", icons::DOWNLOAD, 32.0),
+            (Control::Open, "Open in another app", icons::EXTERNAL, 32.0),
             (Control::Rotate, "Rotate", icons::RELOAD, 32.0),
             (Control::ZoomIn, "Zoom in", icons::PLUS, 32.0),
             (Control::ZoomOut, "Zoom out", "M3 8h10", 32.0),
             (Control::Actual, "100%", "", 52.0),
             (Control::Fit, "Fit", "", 42.0),
         ] {
-            if !self.image() && !matches!(id, Control::Close | Control::Details | Control::Download) { continue; }
+            if !self.image() && !matches!(id, Control::Close | Control::Details | Control::Download | Control::Open) { continue; }
+            // an attachment can also open in the system's app (a file in Files downloads)
+            if id == Control::Open && self.att.is_none() { continue; }
             if (id == Control::More && !compact) || (compact && matches!(id, Control::Rotate | Control::Details)) { continue; }
             right -= w;
             self.button(p, pal, id, Rect::new(right, head.y + 12.0, w, 32.0), label, icon, pointer);
@@ -413,7 +428,7 @@ impl FilePreview {
                 let tile = Rect::new(x + (i - start) as f32 * 70.0, stage.bottom() - 66.0, 64.0, 48.0);
                 let same = self.order[i] == self.key;
                 p.frame(tile, 5.0, pal.pane, if same { pal.accent } else { pal.line });
-                let image = files::node(&self.order[i]).and_then(|n| model::thumb_key(&n)).and_then(|key| page.thumbs.get(&key)).flatten();
+                let image = page.as_mut().and_then(|page| files::node(&self.order[i]).and_then(|n| model::thumb_key(&n)).and_then(|key| page.thumbs.get(&key)).flatten());
                 if let Some(image) = image {
                     files_page::draw_thumb_raster(p, &image, tile.inset(2.0));
                 } else { p.icon(icons::IMAGE, 20.0, tile.cx(), tile.cy(), pal.muted); }
@@ -730,6 +745,67 @@ mod tests {
         assert_eq!(preview.md.as_ref().unwrap().left, 243.0);
     }
 
+    fn att_preview(shown: Shown) -> FilePreview {
+        let mut p = FilePreview::new("me".into(), "attachment:m1:b1".into(), "q3.pdf".into(), "180 KB · PDF file".into(), vec!["attachment:m1:b1".into()], 1);
+        p.home = RailItem::Mail;
+        p.att = Some(AttSource { msg: "m1".into(), value: json!({"name": "q3.pdf", "blobId": "b1"}) });
+        p.shown = Some(shown);
+        p
+    }
+
+    #[test]
+    fn an_attachment_preview_draws_without_files_and_offers_open_and_download() {
+        for shown in [Shown::Text("hello".into(), false), Shown::Image(Arc::new(image::RgbaImage::new(640, 480)))] {
+            let mut preview = att_preview(shown);
+            let mut bmp = mdshared_text::Bitmap::new(900, 600);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let (side, list) = crate::ui::layout::splitters(&Metrics::DEFAULT);
+            let frame = crate::ui::layout::frame(900.0, 600.0, &Metrics::DEFAULT, &side, &list, None);
+            preview.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &frame, (0.0, 0.0), None, 0.0, &mdshared_ui::theme::DARK);
+            let has = |c: Control| preview.hits.iter().any(|(id, _)| *id == c);
+            assert!(has(Control::Close) && has(Control::Download) && has(Control::Open));
+            // one file: no gallery, no stepping
+            assert!(!has(Control::Previous) && !has(Control::Next) && !preview.hits.iter().any(|(id, _)| matches!(id, Control::Image(_))));
+            assert_eq!(preview.gallery_height(), 0.0);
+        }
+        // a file in Files downloads; it has no Open button
+        let mut file = pdf_preview(1);
+        file.shown = Some(Shown::Text("x".into(), false));
+        file.use_web = false;
+        let mut bmp = mdshared_text::Bitmap::new(900, 600);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let (side, list) = crate::ui::layout::splitters(&Metrics::DEFAULT);
+        let frame = crate::ui::layout::frame(900.0, 600.0, &Metrics::DEFAULT, &side, &list, None);
+        file.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &frame, (0.0, 0.0), Some(&mut Page::new(false)), 0.0, &mdshared_ui::theme::DARK);
+        assert!(!file.hits.iter().any(|(id, _)| *id == Control::Open));
+    }
+
+    #[test]
+    fn attachments_preview_what_files_previews_within_its_caps() {
+        let att = |name: &str, ty: &str, size: u64| json!({"name": name, "type": ty, "size": size, "blobId": "b1"});
+        for yes in [att("q3.pdf", "application/octet-stream", 10), att("a.jpg", "image/jpeg", 10), att("t.csv", "text/csv", 10),
+            att("c.vcf", "text/vcard", 10), att("i.ics", "text/calendar", 10), att("m.eml", "message/rfc822", 10), att("main.rs", "", 10),
+            att("README.md", "", 10), att("page.html", "text/html", 10)] {
+            assert!(att_can_preview(&yes), "{yes}");
+        }
+        for no in [att("a.docx", "", 10), att("a.xlsx", "", 10), att("v.mp4", "video/mp4", 10), att("logo.svg", "image/svg+xml", 10),
+            att("invoice.pdf.hta", "application/octet-stream", 10), att("big.pdf", "application/pdf", model::MAX_IMAGE_BYTES + 1),
+            json!({"name": "a.pdf", "type": "application/pdf", "size": 10})] {
+            assert!(!att_can_preview(&no), "{no}");
+        }
+        // a file inside a winmail.dat is decoded again, but a message in one cannot go to the server's parser
+        assert!(att_can_preview(&json!({"name": "a.pdf", "size": 10, "tnef": {"parent": "p", "index": 0}})));
+        assert!(!att_can_preview(&json!({"name": "a.eml", "size": 10, "tnef": {"parent": "p", "index": 0}})));
+    }
+
+    #[test]
+    fn the_demo_previews_its_attachments() {
+        assert!(matches!(load_att_preview(None, &json!({"blobId": "demo-pdf-1"}), "Q3-agenda-draft.pdf", "application/pdf", Kind::Pdf), Shown::Pdf(b) if b.starts_with(b"%PDF-")));
+        assert!(matches!(load_att_preview(None, &json!({"blobId": "demo-blob-0"}), "lake-house.jpg", "image/jpeg", Kind::Image), Shown::Image(_)));
+        assert!(matches!(load_att_preview(None, &json!({"blobId": "demo-blob-1"}), "notes.txt", "text/plain", Kind::Text), Shown::Text(t, false) if t.contains("notes.txt")));
+        assert!(matches!(load_att_preview(None, &json!({"blobId": "demo-ics-1"}), "invite.ics", "text/calendar", Kind::Calendar), Shown::Markdown(md, false) if md.contains("Design review")));
+    }
+
     #[test]
     fn pr68_8_custom_scale_is_visible_at_600_pixels() {
         let mut preview = pdf_preview(1);
@@ -740,7 +816,7 @@ mod tests {
         let (side, list) = crate::ui::layout::splitters(&Metrics::DEFAULT);
         let frame = crate::ui::layout::frame(600.0, 550.0, &Metrics::DEFAULT, &side, &list, None);
         preview.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &frame, (0.0, 0.0),
-            &mut Page::new(false), 0.0, &mdshared_ui::theme::LIGHT);
+            Some(&mut Page::new(false)), 0.0, &mdshared_ui::theme::LIGHT);
         assert_eq!(preview.scale_label(preview.slot, 1.0).as_deref(), Some("37%"));
         assert!(preview.hits.iter().any(|(id, _)| *id == Control::More));
         assert!(!preview.hits.iter().any(|(id, _)| matches!(id, Control::Details | Control::Rotate)));
@@ -762,7 +838,7 @@ mod tests {
             let (side, list) = crate::ui::layout::splitters(&Metrics::DEFAULT);
             let frame = crate::ui::layout::frame(width as f32, 480.0, &Metrics::DEFAULT, &side, &list, None);
             preview.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &frame, (0.0, 0.0),
-                &mut Page::new(false), 0.0, &mdshared_ui::theme::LIGHT);
+                Some(&mut Page::new(false)), 0.0, &mdshared_ui::theme::LIGHT);
             let pane = (width as f32 * 0.32).min(280.0) as usize;
             bmp.pixels.chunks_exact(width * 4).skip(124)
                 .flat_map(|line| line[(width - pane + 12) * 4..].to_vec()).collect::<Vec<_>>()
@@ -811,7 +887,7 @@ mod tests {
         let (side, list) = crate::ui::layout::splitters(&Metrics::DEFAULT);
         let frame = crate::ui::layout::frame(520.0, 480.0, &Metrics::DEFAULT, &side, &list, None);
         preview.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &frame, (0.0, 0.0),
-            &mut Page::new(false), 0.0, &mdshared_ui::theme::LIGHT);
+            Some(&mut Page::new(false)), 0.0, &mdshared_ui::theme::LIGHT);
         assert!(preview.slot.w >= 320.0, "image has only {} px", preview.slot.w);
         assert!(!preview.hits.iter().any(|(id, _)| matches!(id, Control::Previous | Control::Next)));
     }
@@ -1131,7 +1207,7 @@ impl Shell {
             let c = client.clone();
             let account = files::acc_of(&node);
             std::thread::spawn(move || {
-                let shown = model::load_preview(&c, &account, &blob, &mime, kind);
+                let shown = guarded_load(|| model::load_preview(&c, &account, &blob, &mime, kind));
                 post::hop(move |sh, cx| { if sh.is_live(&c) { sh.files_preview_landed(cx, seq, shown); } });
             });
         } else {
@@ -1170,7 +1246,7 @@ impl Shell {
     }
 
     fn files_preview_landed(&mut self, cx: &mut Cx<'_, Msg>, seq: u64, shown: Shown) {
-        if self.view != RailItem::Files || self.files.preview.as_ref().is_none_or(|p| p.seq != seq) { return; }
+        if self.files.preview.as_ref().is_none_or(|p| p.seq != seq || p.home != self.view) { return; }
         let wants_web = matches!(shown, Shown::Doc { .. } | Shown::Pdf(_));
         let mut error = None;
         if wants_web {
@@ -1216,8 +1292,10 @@ impl Shell {
         if self.files.preview_web_place != Place::Shown || !web.file_visible()
             || (!cx.focused() && !crate::automation::enabled()) { return; }
         preview.start_web = false;
+        // a mail attachment's page fetches nothing from the web, whatever its CSP says
+        let remote = preview.att.is_none();
         let Some((page, pdf)) = preview.start_input() else { return };
-        let result = web.show_file(seq, page, pdf);
+        let result = web.show_file(seq, page, pdf, remote);
         if let Err(error) = result {
             self.files_web_event(cx, webview::file_tag(seq), WebEvent::FileNavigationFailed(error));
         } else {
@@ -1228,9 +1306,21 @@ impl Shell {
     pub(crate) fn files_web_event(&mut self, cx: &mut Cx<'_, Msg>, tag: u32, event: WebEvent) {
         if event.is_user_input() && self.ai_cancel_link_check() { cx.request_redraw_all(); }
         if self.page_event_in_switch(cx, &event) { return; }
-        if self.view != RailItem::Files || self.files.preview.as_ref().is_none_or(|p| crate::ui::webview::file_tag(p.seq) != tag) { return; }
+        if self.files.preview.as_ref().is_none_or(|p| crate::ui::webview::file_tag(p.seq) != tag || p.home != self.view) { return; }
         if matches!(event, WebEvent::Input) && self.page_took_pointer(cx) { return; }
-        if matches!(event, WebEvent::Link(_)) && (self.popups().any() || (webview::layers_active() && self.modal_open())) { return; }
+        if matches!(event, WebEvent::Link(_) | WebEvent::RiskyLink(..)) && (self.popups().any() || (webview::layers_active() && self.modal_open())) { return; }
+        // a key from the page while a dialog or menu is over it (the "Open anyway?" question) is the
+        // dialog's: Escape closes the question, not the preview behind it
+        if let WebEvent::Key { name, mods, repeat } = &event {
+            let (name, mods, repeat) = (name.clone(), *mods, *repeat);
+            if self.popups().any() || self.modal_open() {
+                if let Some(web) = self.files.preview_web.as_ref() { web.focus(false); }
+                let press = crate::ui::window::reading::replay_web_key_press(name, mods, repeat);
+                self.run_with_web_key_replay(|sh| sh.event(cx, Event::Key(press)));
+                cx.request_redraw_all();
+                return;
+            }
+        }
         match event {
             WebEvent::Key { name, mods, repeat: false }
                 if webview::preview_undo_key(&name, mods) && self.preview_undo_is_latest(self.files_undo_at()) => { self.undo_last(cx); }
@@ -1244,6 +1334,12 @@ impl Shell {
             // loading it in the preview)
             WebEvent::Link(url) if self.files.preview.as_ref().is_some_and(|p| matches!(p.shown, Some(Shown::Doc { .. } | Shown::Pdf(_)))) => {
                 self.files_preview_link(cx, &url, "");
+            }
+            // a link whose text names another address: an attachment's asks first ("Open this
+            // link?"), as the reader's does; a file in Files keeps the plain way
+            WebEvent::RiskyLink(url, text) if self.files.preview.as_ref().is_some_and(|p| matches!(p.shown, Some(Shown::Doc { .. }))) => {
+                let text = if self.files.preview.as_ref().is_some_and(|p| p.att.is_some()) { text } else { String::new() };
+                self.files_preview_link(cx, &url, &text);
             }
             WebEvent::Preview(seq, result) => {
                 let Some(preview) = self.files.preview.as_mut() else { return; };
@@ -1286,10 +1382,25 @@ impl Shell {
         if let Some(p) = self.files.preview.as_mut() {
             if repeated_link(&mut p.last_link, url, std::time::Instant::now()) { return; }
         }
-        match webview::link_action(url, false) {
-            LinkAct::Browser(u) if crate::automation::enabled() => self.status = format!("Automation: browser open requested for {u}").into(),
+        // an attachment's links are off when its message's are (marked as phishing, links
+        // turned off); a file in Files has no message
+        let off = self.files.preview.as_ref().and_then(|p| p.att.as_ref()).is_some_and(|a| self.att_links_off(&a.msg));
+        match webview::link_action(url, off) {
+            // (automation opens no browser; a link that asks first still asks)
+            LinkAct::Browser(u) if crate::automation::enabled() && webview::link_warning(url, text).is_none() => {
+                self.status = format!("Automation: browser open requested for {u}").into();
+            }
             LinkAct::Compose(_) => { self.files_close_preview(cx); self.follow_link_with(cx, url, false); }
-            _ => self.follow_checked_link(cx, url, text, false),
+            _ => self.follow_checked_link(cx, url, text, off),
+        }
+        self.files_blur_for_question();
+    }
+
+    /// A question ("Open anyway?", "Open this link?") came up over the preview: its page lets go
+    /// of the keyboard, so the keys go to the question.
+    fn files_blur_for_question(&self) {
+        if self.rx.risky.is_some() {
+            if let Some(web) = self.files.preview_web.as_ref() { web.focus(false); }
         }
     }
 
@@ -1297,7 +1408,8 @@ impl Shell {
         self.files_clear_web(cx);
         if let Some(preview) = self.files.preview.take() {
             if let Some((_, _, reply)) = preview.shot { let _ = reply.send("error Files preview closed before capture".into()); }
-            self.focus.focus(Fid::Files);
+            // an attachment's preview never took the focus from the reader
+            if preview.home == RailItem::Files { self.focus.focus(Fid::Files); }
             cx.request_redraw_all();
         }
     }
@@ -1314,8 +1426,9 @@ impl Shell {
         if let Some(preview) = self.files.preview.as_mut() { preview.still = None; }
     }
 
+    /// The preview is up in the view on screen (Files', or an attachment's over the reader).
     pub(in crate::ui::window) fn files_has_preview(&self) -> bool {
-        self.view == RailItem::Files && self.files.preview.is_some()
+        self.files.preview.as_ref().is_some_and(|p| p.home == self.view)
     }
 
     /// A popup meets the preview's slot (or one that closed still fades over it: `web_before_draw`
@@ -1343,7 +1456,13 @@ impl Shell {
     }
 
     pub(in crate::ui::window) fn files_before_draw(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.view != RailItem::Files || self.signed_out() {
+        // the preview goes with its view; an attachment's also with its message (another one
+        // opened, the reader closed or covered by the composer)
+        let gone = self.signed_out() || match self.files.preview.as_ref() {
+            Some(p) => p.home != self.view || p.att.as_ref().is_some_and(|a| !self.att_preview_wanted(&a.msg)),
+            None => self.view != RailItem::Files,
+        };
+        if gone {
             self.files_close_preview(cx);
             return;
         }
@@ -1380,7 +1499,7 @@ impl Shell {
     /// slot meets `r`: a fade from the last frame's pixels there would start from the placeholder
     /// under the page, not from the page (v32-flicker).
     pub(in crate::ui::window) fn live_files_page_meets(&self, r: Rect) -> bool {
-        self.view == RailItem::Files && self.files.preview_web_place == Place::Shown
+        self.files_has_preview() && self.files.preview_web_place == Place::Shown
             && self.files.preview.as_ref().is_some_and(|p| p.slot.x < r.right() && r.x < p.slot.right() && p.slot.y < r.bottom() && r.y < p.slot.bottom())
     }
 
@@ -1399,7 +1518,7 @@ impl Shell {
 
     /// The file the Files preview shows now (its preview's number), while it is up.
     pub(in crate::ui::window) fn files_preview_shown_seq(&self) -> Option<u64> {
-        self.files.preview.as_ref().filter(|_| self.view == RailItem::Files).map(|p| p.seq)
+        self.files.preview.as_ref().filter(|p| p.home == self.view).map(|p| p.seq)
     }
 
     /// Layers were turned off (a layer failed, a screen reader started): a layered preview page
@@ -1524,11 +1643,13 @@ impl Shell {
     }
 
     pub(super) fn draw_files_preview(&mut self, p: &mut Painter, f: &Frame, toast_height: f32) {
+        let files_home = self.files.preview.as_ref().is_some_and(|p| p.home == RailItem::Files);
         let notice_height = if toast_height > 0.0 { self.files_toast_offset() + toast_height }
-            else if self.files_can_undo() { FILES_STATUS_INSET + 8.0 } else { 0.0 };
-        if let (Some(preview), Some(page)) = (self.files.preview.as_mut(), self.files.page.as_mut()) {
-            preview.draw(p, f, self.pointer, page, notice_height, &self.col.pal);
-        }
+            else if files_home && self.files_can_undo() { FILES_STATUS_INSET + 8.0 } else { 0.0 };
+        let Some(preview) = self.files.preview.as_mut() else { return };
+        // a file's preview draws its gallery's thumbnails from the Files page; an attachment has none
+        let page = if files_home { let Some(page) = self.files.page.as_mut() else { return }; Some(page) } else { None };
+        preview.draw(p, f, self.pointer, page, notice_height, &self.col.pal);
     }
 
     pub(super) fn files_preview_command(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> String {
@@ -1540,6 +1661,16 @@ impl Shell {
             let vk = match key { "escape" => 0x1B, "left" => 0x25, "right" => 0x27, "f5" => 0x74, "f12" => 0x7B, "ctrl-p" => 0x50, "ctrl-s" => 0x53, "ctrl-z" => 0x5A, _ => return "error unknown key".into() };
             let Some((name, mods)) = webview::file_accel_key(vk, key.starts_with("ctrl-"), false, false, self.preview_undo_is_latest(self.files_undo_at())) else { return "error key not handled".into() };
             self.files_web_event(cx, webview::file_tag(p.seq), WebEvent::Key { name, mods, repeat: false });
+            return "ok".into();
+        }
+        // `web-link URL [TEXT]`: a link clicked in the preview's page, as the page reports it (with
+        // the text it shows: one the page found worth a question)
+        if let Some(rest) = name.strip_prefix("web-link ").filter(|_| self.demo && crate::automation::enabled()) {
+            let Some(p) = self.files.preview.as_ref() else { return "error no preview".into(); };
+            let tag = webview::file_tag(p.seq);
+            let (url, text) = rest.trim().split_once(' ').map_or((rest.trim(), ""), |(u, t)| (u, t.trim()));
+            let event = if text.is_empty() { WebEvent::Link(url.into()) } else { WebEvent::RiskyLink(url.into(), text.into()) };
+            self.files_web_event(cx, tag, event);
             return "ok".into();
         }
         if matches!(name, "fixture-link" | "fixture-submit") && self.demo && crate::automation::enabled() {
@@ -1561,7 +1692,7 @@ impl Shell {
                 "placement": format!("{:?}", self.files.preview_web_place),
             }).to_string(),
             "state" => return self.files.preview.as_ref().map(|p| json!({
-                "key": p.key, "name": p.name, "web": p.use_web, "web_error": p.web_error,
+                "key": p.key, "name": p.name, "web": p.use_web, "web_error": p.web_error, "attachment": p.att.is_some(),
                 "web_started": p.use_web && !p.start_web, "views": self.files.preview_web_starts,
                 "scroll": p.scroll, "scroll_limit": p.scroll_limit, "text_draw_us": p.text_draw_us,
                 "placement": format!("{:?}", self.files.preview_web_place),
@@ -1592,17 +1723,10 @@ impl Shell {
         self.files_close_preview(cx);
         self.files.preview_seq = self.files.preview_seq.wrapping_add(1);
         let seq = self.files.preview_seq;
-        self.files.preview = Some(FilePreview {
-            login: self.rec_account(),
-            key: "automation-fixture".into(), name: label, sub: crate::human_size(meta.len()),
-            order: vec!["automation-fixture".into()], seq, shown: None, slot: Rect::default(),
-            use_web: false, start_web: false, navigation_posted: false, shell_presented: false, web_error: None,
-            still: None, covered_still: None, cover_capture: None, text_layout: TextLayout::default(), fallback_text: None,
-            text_draw_us: 0, md: None, shot: None, scroll: 0.0, scroll_limit: 0.0, text_bar: kit::scroll::Scroll::new("files-preview-bar"), text_extent: None, image_view: ImageView::default(), details: false,
-            hits: vec![], pressed: None, last_link: None,
-        });
+        self.files.preview = Some(FilePreview::new(self.rec_account(), "automation-fixture".into(), label,
+            crate::human_size(meta.len()), vec!["automation-fixture".into()], seq));
         std::thread::spawn(move || {
-            let limit = if matches!(kind, Kind::Text | Kind::Markdown) { model::TEXT_SHOW_BYTES as u64 + 1 } else { model::MAX_IMAGE_BYTES };
+            let limit = if matches!(kind, Kind::Text | Kind::Markdown | Kind::Csv | Kind::Calendar) { model::TEXT_SHOW_BYTES as u64 + 1 } else { model::MAX_IMAGE_BYTES };
             let mut bytes = Vec::new();
             let shown = match std::fs::File::open(path).and_then(|f| f.take(limit).read_to_end(&mut bytes)) {
                 Ok(_) if kind == Kind::Eml => {
@@ -1708,7 +1832,7 @@ impl Shell {
     }
 
     pub(in crate::ui::window) fn files_preview_bar_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
-        let blocked = self.popups().any() || self.modal_open() || self.view != RailItem::Files;
+        let blocked = self.popups().any() || self.modal_open() || !self.files_has_preview();
         let Some(preview) = self.files.preview.as_mut() else { return };
         if blocked { preview.text_bar.block(cx); return; }
         let Some(mut extent) = preview.text_extent else { return };
@@ -1724,6 +1848,15 @@ impl Shell {
             Control::Previous | Control::Next | Control::Image(_) => {
                 let next = if let Control::Image(i) = action { preview.order.get(i).cloned() } else { preview.neighbour(action == Control::Next) };
                 if let Some(id) = next.filter(|id| id != &preview.key) { self.files_preview(cx, &id); }
+            }
+            Control::Download if preview.att.is_some() => {
+                let Some(att) = preview.att.clone() else { return };
+                self.save_att_value(cx, att.value);
+            }
+            Control::Open => {
+                let Some(att) = preview.att.clone() else { return };
+                self.open_att_value(cx, &att.msg, att.value);
+                self.files_blur_for_question();
             }
             Control::Download => {
                 if self.files.page.as_ref().is_some_and(|p| p.busy.is_some()) { return; }
@@ -1762,4 +1895,106 @@ impl Shell {
         });
         cx.request_redraw_all();
     }
+
+    /// Message `msg`'s attachment `a` (the open message's, or a conversation card's) in the
+    /// preview, over the reader. False when it has no preview here (a kind left to another app, too
+    /// large, or its account not connected): the caller opens or saves it as before.
+    pub(in crate::ui::window) fn preview_att_value(&mut self, cx: &mut Cx<'_, Msg>, msg: &str, a: Value) -> bool {
+        let name = crate::attachments::save_name(&a);
+        let mime = a["type"].as_str().unwrap_or("").to_string();
+        let size = a["size"].as_u64().unwrap_or(0);
+        let Some(kind) = att_preview_kind(&name, &mime, size, &a) else { return false };
+        if self.view != RailItem::Mail { return false; }
+        // through the message's own login and account (the demo reads its own files)
+        let client = match &self.session {
+            Session::Live { .. } => match self.row_client(msg) { Some(c) => Some(c), None => return false },
+            _ if self.demo => None,
+            _ => return false,
+        };
+        self.files_close_preview(cx);
+        self.files.preview_seq = self.files.preview_seq.wrapping_add(1);
+        let seq = self.files.preview_seq;
+        let key = format!("attachment:{msg}:{}", a["blobId"].as_str().unwrap_or(""));
+        let mut preview = FilePreview::new(self.rec_account(), key.clone(), name.clone(), model::preview_sub(&name, &mime, size), vec![key], seq);
+        preview.home = RailItem::Mail;
+        preview.att = Some(AttSource { msg: msg.to_string(), value: a.clone() });
+        self.files.preview = Some(preview);
+        self.rx.last = format!("preview {name}");
+        match client {
+            Some(c) => {
+                std::thread::spawn(move || {
+                    let shown = guarded_load(|| load_att_preview(Some(c.as_ref()), &a, &name, &mime, kind));
+                    post::hop(move |sh, cx| sh.files_preview_landed(cx, seq, shown));
+                });
+            }
+            None => {
+                let shown = guarded_load(|| load_att_preview(None, &a, &name, &mime, kind));
+                self.files_preview_landed(cx, seq, shown);
+            }
+        }
+        cx.request_redraw_all();
+        true
+    }
+
+    /// An attachment's preview stays while its message is on screen: the open message, or a card
+    /// of its conversation, in a reader the composer does not cover.
+    fn att_preview_wanted(&self, msg: &str) -> bool {
+        self.reader_shown() && (self.reader.guard.is_open(msg) || self.card_is_here(msg))
+    }
+}
+
+/// Whether attachment `a` previews in the app.
+pub(in crate::ui::window) fn att_can_preview(a: &Value) -> bool {
+    att_preview_kind(&crate::attachments::save_name(a), a["type"].as_str().unwrap_or(""), a["size"].as_u64().unwrap_or(0), a).is_some()
+}
+
+/// The kind attachment `a` previews as: the Files preview's, within its caps. None when it is left
+/// to another app, too large, has nothing to download, or is a message inside a winmail.dat (the
+/// server parses a message only from a blob of its own).
+fn att_preview_kind(name: &str, mime: &str, size: u64, a: &Value) -> Option<Kind> {
+    let kind = model::preview_start(name, mime, size).ok()?;
+    let tnef = a.get("tnef").is_some();
+    let blob = a["blobId"].as_str().is_some_and(|b| !b.is_empty());
+    if (kind == Kind::Eml && tnef) || (!blob && !tnef) { return None; }
+    Some(kind)
+}
+
+/// Loads an attachment's preview (blocking: a worker). A file inside a winmail.dat is decoded
+/// from it again (`tnef::fetch`, the parent capped); anything else goes through the Files
+/// preview's capped download, or the server's parser for a message or a calendar. The demo
+/// (`c` None) shows its own made-up files. Its page never loads remote content: an attachment is
+/// untrusted, whatever the reader's policy for message bodies.
+fn load_att_preview(c: Option<&jmap::Client>, a: &Value, name: &str, mime: &str, kind: Kind) -> Shown {
+    let blob = a["blobId"].as_str().unwrap_or("");
+    match c {
+        Some(c) if a.get("tnef").is_some() => match crate::tnef::fetch(c, a) {
+            Ok(bytes) => model::preview_bytes_with(&bytes, mime, kind, false),
+            Err(e) => Shown::Error(e),
+        },
+        Some(c) => model::load_preview_with(c, &c.account, blob, mime, kind, false),
+        None => match kind {
+            Kind::Image => demo::files_picture(name).map(Shown::Image)
+                .unwrap_or_else(|| model::preview_bytes_with(&demo_file_bytes(blob, name), mime, kind, false)),
+            Kind::Eml => model::eml_preview_with(&json!({
+                "subject": "Offsite travel arrangements",
+                "from": [{"name": "Robin Ashgrove", "email": "robin@example.com"}],
+                "to": [{"name": "Travel Team", "email": "travel@example.com"}],
+                "htmlBody": [{"partId": "1", "type": "text/html"}],
+                "bodyValues": {"1": {"value": "<p>The travel plan is attached.</p>"}}
+            }), false),
+            Kind::Calendar => model::calendar_preview(&[json!({
+                "@type": "Event", "title": "Design review", "start": "2026-12-17T10:00:00", "duration": "PT1H",
+                "locations": {"l1": {"name": "Room 3.14"}},
+                "description": "Let's go through the new reader together. Bring your notes."
+            })]),
+            _ => model::preview_bytes_with(&demo_file_bytes(blob, name), mime, kind, false),
+        },
+    }
+}
+
+/// A preview's load on its worker, a panic in a decoder or parser (an untrusted file) included:
+/// that shows as an error instead of leaving the preview loading.
+fn guarded_load(load: impl FnOnce() -> Shown) -> Shown {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
+        .unwrap_or_else(|_| Shown::Error("This file could not be read for a preview. Download it to open it.".into()))
 }
