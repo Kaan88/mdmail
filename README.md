@@ -1,8 +1,29 @@
-# mdmail
+# mdmail: a desktop email client for Stalwart
 
-A fast desktop client for mail, calendar, contacts, tasks and files on your own
-[Stalwart](https://stalw.art) server. Written in Rust with its own UI toolkit, it runs on
-Windows, macOS and Linux.
+mdmail is a fast, native desktop client for your own [Stalwart](https://stalw.art) mail server.
+Mail, calendar, contacts, tasks and files are in one app for **Windows, macOS and Linux**. It talks
+to Stalwart over JMAP and is written in Rust with its own UI toolkit, so it isn't a web page in a
+window.
+
+[**Download the latest release**](https://github.com/Kaan88/mdmail/releases/latest) ·
+[What's new](CHANGELOG.md) · [What the AI assistant can do](docs/AI-AGENT.md)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/mail-dark.png">
+  <img src="docs/screenshots/mail-light.png" alt="mdmail showing a Stalwart inbox: folders and tags, the message list, and an open conversation">
+</picture>
+
+## Why a client just for Stalwart
+
+Most mail apps use IMAP for mail, with CalDAV and CardDAV as separate connections for calendars and
+contacts. mdmail signs in once and uses what Stalwart itself offers:
+
+- **One sign-in for everything:** mail, calendars, address books, tasks and Stalwart's file storage.
+- **Changes show up right away:** the server tells mdmail about new mail, so it doesn't have to keep
+  asking.
+- **Your Stalwart account settings:** password, app passwords, two-step sign-in, encryption at rest,
+  masked addresses, filters and out of office, without opening the web interface.
+- **Several accounts:** a unified inbox across all your Stalwart logins.
 
 ## What's in it
 
@@ -21,6 +42,14 @@ Windows, macOS and Linux.
 - **AI assistant:** optional, and works with the AI service you choose (see below).
 - **Settings:** your Stalwart account, passwords and app passwords, out of office, and more, in
   one place.
+
+| Calendar | Contacts |
+| --- | --- |
+| ![mdmail's calendar in week view, with several Stalwart calendars](docs/screenshots/calendar.png) | ![mdmail's contacts, with a contact's details open](docs/screenshots/contacts.png) |
+| **Files** | **AI assistant** |
+| ![mdmail showing files stored on a Stalwart server](docs/screenshots/files.png) | ![mdmail's AI assistant asking before it sends an email](docs/screenshots/assistant.png) |
+
+The screenshots show made-up demo data.
 
 ## AI assistant
 
@@ -66,6 +95,24 @@ On Windows, install and update mdmail with [Hub](https://github.com/Kaan88/mdhub
 the installer from [Releases](https://github.com/Kaan88/mdmail/releases). The same page has the
 macOS app (Apple silicon) and, for Linux x86-64, an AppImage and a `.deb`. The macOS app and the
 AppImage update themselves; install a newer `.deb` by hand.
+
+The macOS app isn't notarized by Apple. If macOS blocks it the first time, allow it in **System
+Settings > Privacy & Security > Open Anyway**.
+
+Then add your account with your Stalwart server's address. You can sign in through your browser, with
+your password (and an authenticator code if you use one), or with an app password.
+
+## Questions
+
+**Which Stalwart versions work?** Use Stalwart 1.0 or later. Templates and syncing settings between
+your computers need it, and server-side mail rules need 1.2 or later.
+
+**Does it work with Gmail, Outlook or other mail servers?** No. mdmail is made for Stalwart and
+connects over JMAP, not IMAP. Other JMAP servers aren't tested.
+
+**Is there a phone or web version?** No, mdmail is for desktop computers only.
+
+**Is it made by Stalwart Labs?** No. mdmail is an independent project, not affiliated with them.
 
 ## Build
 
