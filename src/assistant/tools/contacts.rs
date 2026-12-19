@@ -15,6 +15,29 @@ const GET: &str = "ContactCard/get";
 const SET: &str = "ContactCard/set";
 /// The most duplicate groups and imported names one answer or card lists.
 const MAX_LISTED: usize = 50;
+/// The most contacts one import may create: every one is listed on the approval card.
+const MAX_IMPORT: usize = 200;
+/// The longest note export_contacts hands over whole.
+const EXPORT_NOTE: usize = 300;
+
+/// Refuse text that hides what it says: bidi and zero-width format characters (the reader's
+/// link check uses the same list), other control characters, and a line break outside a note.
+fn plain<'a>(name: &str, s: &'a str, multiline: bool) -> Result<&'a str, String> {
+    if hidden(s, multiline) {
+        return Err(format!("{name} has hidden or control characters{}. Give it as plain text.", if multiline { "" } else { " or a line break" }));
+    }
+    Ok(s)
+}
+
+fn hidden(s: &str, multiline: bool) -> bool {
+    s.chars().any(|c| crate::ui::body_menu::is_format_char(c) || (c.is_control() && !(multiline && matches!(c, '\n' | '\r' | '\t'))))
+}
+
+/// " on account X" when more than one account has contacts, so a card names where it acts.
+fn on_account(ctx: &Ctx, t: &Target) -> String {
+    if records::targets(ctx, CAP).len() < 2 { return String::new(); }
+    format!(" on account {}", super::mail::account_name(&t.client, &t.account))
+}
 
 fn entry_schemas() -> Map<String, Value> {
     let ctx_type = || str_("personal, work or other. Leave out to keep an entry's type (and its own label).");
@@ -116,13 +139,15 @@ pub(super) fn tools() -> Vec<Tool> {
         },
         Tool {
             details: Some(|a| a["_details"].as_str().map(str::to_owned)),
+            // a file of many contacts is written in several requests
+            timeout_ms: Some(120_000),
             ..change("import_vcard", "Import the contacts in a vCard (.vcf) file attached to a message. The user is always asked first and sees how many.",
                 obj(json!({"message": super::mail::ref_schema(), "attachment": str_("Attachment file name, or its part name."),
                     "addressBook": str_("Address book name or id, optional."),
                     "skipDuplicates": bool_("Leave out contacts already in your address books (default true).")}), &["message", "attachment"]),
                 describe_import, import)
         },
-        read("export_contacts", "Contacts as vCard text, for the user to copy or for a message. Give contact ids or an address book. Photos are left out.",
+        read("export_contacts", "Contacts as vCard text, for the user to copy or for a message. Give contact ids or an address book. Photos are left out and long notes are cut.",
             obj(json!({"ids": str_list("Contact ids."), "addressBook": str_("Address book name or id: all its contacts.")}), &[]), export),
         Tool {
             risk: Risk::Confirm, describe: Some(describe_delete),
@@ -317,21 +342,22 @@ const SECTIONS: [Section; 5] = [
     Section { arg: "dates", section: "date", value: "date", noun: "date" },
 ];
 
-fn site(url: &str) -> String {
-    let u = url.trim().to_lowercase();
-    let u = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")).unwrap_or(&u).to_string();
-    u.trim_end_matches('/').to_string()
+/// A website as the editor stores it: https:// added when it has no scheme, nothing else changed.
+fn web(url: &str) -> String {
+    let u = url.trim();
+    if u.contains("://") || u.starts_with("mailto:") { u.to_owned() } else { format!("https://{u}") }
 }
 
 /// Whether an existing row holds the value an item names (no key given).
 fn same_value(s: &Section, f: &Field, value: &str, kind: Option<i32>) -> bool {
     match s.section {
         "email" => f.a.trim().eq_ignore_ascii_case(value),
-        "phone" => {
-            let key = crate::contact_merge::phone_key(value);
-            if key.is_empty() { f.a.trim() == value } else { crate::contact_merge::phone_key(&f.a) == key }
-        }
-        "url" => site(&f.a) == site(value),
+        // the whole dial string, as merging compares it, never only its last digits
+        "phone" => match (crate::contact_merge::normalized_phone(value), crate::contact_merge::normalized_phone(&f.a)) {
+            (Some(a), Some(b)) => a == b,
+            _ => f.a.trim() == value,
+        },
+        "url" => web(&f.a) == web(value),
         // a birthday or a date of death is one per card; other dates match on kind and day
         "date" => match kind {
             Some(k @ (0 | 2)) => f.kind == k,
@@ -345,7 +371,7 @@ fn same_value(s: &Section, f: &Field, value: &str, kind: Option<i32>) -> bool {
 fn item_text<'a>(item: &'a Value, name: &str) -> Result<Option<&'a str>, String> {
     match item.get(name) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.trim())),
+        Some(Value::String(s)) => Ok(Some(plain(name, s, false)?.trim())),
         Some(_) => Err(format!("Give {name} as text.")),
     }
 }
@@ -378,7 +404,9 @@ fn apply_section(s: &Section, items: &[Value], fields: &mut Vec<Field>, create: 
         if remove {
             let at = at.ok_or_else(|| format!("Give the key or the value of the {} to remove.", s.noun))?;
             let f = fields.remove(at);
-            removed.push(format!("{} {}", s.noun, if f.a.is_empty() { f.b } else { f.a }));
+            let parts: Vec<&str> = [&f.a, &f.b, &f.c, &f.d, &f.e].into_iter().map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+            let shown = if parts.is_empty() { f.key.clone().unwrap_or_default() } else { parts.join(", ") };
+            removed.push(format!("{} {shown}", s.noun));
             continue;
         }
         let mut f = at.map(|i| fields[i].clone()).unwrap_or_else(|| Field {
@@ -411,13 +439,18 @@ fn apply_section(s: &Section, items: &[Value], fields: &mut Vec<Field>, create: 
 }
 
 fn read_string<'a>(a: &'a Value, name: &str) -> Result<&'a str, String> {
-    a[name].as_str().ok_or_else(|| format!("Give {name} as text."))
+    plain(name, a[name].as_str().ok_or_else(|| format!("Give {name} as text."))?, false)
+}
+
+fn read_note<'a>(a: &'a Value, name: &str) -> Result<&'a str, String> {
+    plain(name, a[name].as_str().ok_or_else(|| format!("Give {name} as text."))?, true)
 }
 
 fn read_list<'a>(a: &'a Value, name: &str) -> Result<Vec<&'a str>, String> {
     let Some(values) = a.get(name) else { return Ok(vec![]); };
-    values.as_array().and_then(|v| v.iter().map(Value::as_str).collect())
-        .ok_or_else(|| format!("Give {name} as a list of strings."))
+    let list: Vec<&str> = values.as_array().and_then(|v| v.iter().map(Value::as_str).collect())
+        .ok_or_else(|| format!("Give {name} as a list of strings."))?;
+    list.into_iter().map(|s| plain(name, s, false)).collect()
 }
 
 /// The call's arguments applied to the editor's form and rows; the entries removed.
@@ -434,7 +467,7 @@ fn apply_args(a: &Value, form: &mut Form, fields: &mut Vec<Field>, create: bool)
         ("lastName", &mut form.surname), ("suffix", &mut form.suffix), ("nickname", &mut form.nickname),
         ("organization", &mut form.org), ("department", &mut form.dept), ("title", &mut form.job_title),
         ("role", &mut form.role), ("note", &mut form.notes)] {
-        if a.get(arg).is_some() { *slot = read_string(a, arg)?.trim().to_owned(); }
+        if a.get(arg).is_some() { *slot = if arg == "note" { read_note(a, arg)? } else { read_string(a, arg)? }.trim().to_owned(); }
     }
     for (arg, on) in [("addCategories", true), ("removeCategories", false)] {
         for name in read_list(a, arg)?.into_iter().map(str::trim).filter(|n| !n.is_empty()) {
@@ -517,7 +550,7 @@ fn prepare_photo(a: &mut Value, ctx: &Ctx) -> Result<Option<String>, String> {
     use base64::Engine;
     let Some(spec) = a.get("photo").filter(|p| !p.is_null()).cloned() else { return Ok(None) };
     let (t, att) = attachment(ctx, &spec)?;
-    let name = att["name"].as_str().unwrap_or("picture").to_owned();
+    let name = plain("The attachment's name", att["name"].as_str().unwrap_or("picture"), false)?.to_owned();
     let mime = att["type"].as_str().unwrap_or("");
     if !mime.to_ascii_lowercase().starts_with("image/") { return Err(format!("{name} is not a picture.")); }
     let blob = str_arg(&att, "blobId");
@@ -527,12 +560,21 @@ fn prepare_photo(a: &mut Value, ctx: &Ctx) -> Result<Option<String>, String> {
     Ok(Some(name))
 }
 
-fn photo_key(card: &Value) -> Option<String> {
-    card["media"].as_object()?.iter().find(|(_, m)| m["kind"] == "photo").map(|(k, _)| k.clone())
-}
-
-fn free_media_key(card: &Value) -> String {
-    (0..).map(|i| format!("m{i}")).find(|k| card["media"].get(k).is_none()).unwrap()
+/// The card's media with the photo replaced (`Some`) or taken out (`None`), as a patch through
+/// the editor's own differ: a card with no media gets the whole `media` map, never a path under a
+/// parent the server does not have (RFC 8620 5.3 refuses that as invalidPatch).
+fn media_patch(media: &Value, photo: Option<Value>) -> Map<String, Value> {
+    let mut map = media.as_object().cloned().unwrap_or_default();
+    let key = map.iter().find(|(_, m)| m["kind"] == "photo").map(|(k, _)| k.clone());
+    map.retain(|_, m| m["kind"] != "photo");
+    if let Some(photo) = photo {
+        let key = key.unwrap_or_else(|| (0..).map(|i| format!("m{i}")).find(|k| !map.contains_key(k)).unwrap());
+        map.insert(key, photo);
+    }
+    let mut card = Map::new();
+    card.insert("media".into(), if map.is_empty() { Value::Null } else { Value::Object(map) });
+    cx::patch_contact(&json!({"media": media}), &mut card);
+    card
 }
 
 /// The photo entry to write: a blob where the server takes one, else the picture inline.
@@ -570,7 +612,7 @@ fn get(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     if crate::contacts::is_favourite(&v) { summary["favourite"] = json!(true); }
     if cx::photo_entry(&v).is_some() { summary["photo"] = json!(true); }
     summary["entries"] = entry_details(&v);
-    Ok(Outcome::ok(format!("{}\n\nvCard:\n{}", pretty(&summary), crate::vcard::generate(&[v]))))
+    Ok(Outcome::ok(format!("{}\n\nvCard (photo left out):\n{}", pretty(&summary), crate::vcard::generate(&[without_photo_data(&v)]))))
 }
 
 fn describe_create(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
@@ -595,6 +637,8 @@ fn describe_create(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let email = values(&card, "emails", "address").first().map(|e| format!(" <{e}>")).unwrap_or_default();
     let photo = photo.map(|p| format!(", photo from {p}")).unwrap_or_default();
     let account = super::mail::account_name(&t.client, &t.account);
+    // an address or number from a message is how a fake colleague would get into autocomplete
+    if card.get("emails").is_some() || card.get("phones").is_some() { a["_alwaysAsk"] = json!(true); }
     let description = format!("Add contact {shown}{email} to {} on account {account} ({}){photo}", str_arg(&book, "name"), t.client.username);
     a["_target"] = records::pin(&t);
     a["_book"] = book["name"].clone();
@@ -616,28 +660,43 @@ fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let (t, v, state) = lookup(ctx, str_arg(a, "id"))?;
     let book = editable(&t, ctx, &v)?;
     let (mut form, mut fields) = cx::editor_of(Some(&v));
-    let removed = apply_args(a, &mut form, &mut fields, false)?;
+    let mut removed = apply_args(a, &mut form, &mut fields, false)?;
+    let remove_photo = match a.get("removePhoto") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or("Give removePhoto as true or false.")?,
+    };
+    if remove_photo && a.get("photo").is_some_and(|p| !p.is_null()) {
+        return Err("Give either photo or removePhoto, not both.".into());
+    }
     let mut patch = cx::build_card(Some(&v), &form, &fields)?;
     apply_favourite(a, &v, &mut patch)?;
     cx::patch_contact(&v, &mut patch);
-    if a["removePhoto"] == true {
-        for (key, _) in v["media"].as_object().into_iter().flatten().filter(|(_, m)| m["kind"] == "photo") {
-            patch.insert(format!("media/{}", key.replace('~', "~0").replace('/', "~1")), Value::Null);
-        }
+    if remove_photo {
+        if cx::photo_entry(&v).is_none() { return Err("This contact has no photo to remove.".into()); }
+        patch.extend(media_patch(&v["media"], None));
+        removed.push("photo".into());
     }
     let photo = prepare_photo(a, ctx)?;
-    let mut changed: Vec<&str> = vec![];
+    let mut changed: Vec<String> = vec![];
     for path in patch.keys() {
-        let label = property_label(path);
+        let label = property_label(path).to_owned();
         if !changed.contains(&label) { changed.push(label); }
     }
-    if photo.is_some() && !changed.contains(&"photo") { changed.push("photo"); }
+    if let Some(name) = &photo {
+        changed.retain(|c| c != "photo");
+        changed.push(format!("photo from {name}"));
+    }
     if changed.is_empty() { return Err("Nothing would change: the contact already has these details.".into()); }
+    let after = patched(&v, &patch);
+    let filled = |k: &str| after[k].as_object().is_some_and(|m| !m.is_empty()) || (k == "name" && !after[k].is_null());
+    if !["name", "organizations", "emails"].into_iter().any(filled) {
+        return Err("A contact needs a name, an organization or an email address; this would leave it with none.".into());
+    }
     let id = str_arg(&v, "id").to_owned();
     let mut set = json!({"update": {&id: patch}});
     if !state.is_null() { set["ifInState"] = state; }
     if !removed.is_empty() { a["_alwaysAsk"] = json!(true); }
-    a["_photoKey"] = json!(photo_key(&v).unwrap_or_else(|| free_media_key(&v)));
+    a["_media"] = v["media"].clone();
     a["_set"] = set;
     a["_target"] = records::pin(&t);
     a["_id"] = v["id"].clone();
@@ -684,8 +743,9 @@ fn create(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
 
 fn update(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let id = str_arg(a, "_id").to_owned();
-    let key = format!("media/{}", str_arg(a, "_photoKey").replace('~', "~0").replace('/', "~1"));
-    let r = set_with_photo(a, ctx, |request, photo| request["update"][&id][&key] = photo)?;
+    let r = set_with_photo(a, ctx, |request, photo| {
+        for (path, value) in media_patch(&a["_media"], Some(photo)) { request["update"][&id][&path] = value; }
+    })?;
     check_set(&r, &[id.clone()], false)?;
     Ok(Outcome::ok("Contact updated."))
 }
@@ -723,7 +783,7 @@ fn describe_move(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     a["_target"] = records::pin(&t);
     a["_id"] = v["id"].clone();
     a["_book"] = dest["name"].clone();
-    Ok(format!("Move contact {} from {} to {}", crate::contacts::display_name(&v), names.join(", "), str_arg(&dest, "name")))
+    Ok(format!("Move contact {} from {} to {}{}", crate::contacts::display_name(&v), names.join(", "), str_arg(&dest, "name"), on_account(ctx, &t)))
 }
 
 fn moved(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
@@ -736,7 +796,7 @@ fn moved(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
 fn duplicates(_: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let redactor = ctx.settings.provider_redactor();
     let mut out = vec![];
-    for t in records::targets(ctx, CAP) {
+    'accounts: for t in records::targets(ctx, CAP) {
         let books = books(&t, ctx)?;
         let cards: Vec<Value> = cards(&t, ctx)?.into_iter().filter(|c| !group(c)).collect();
         for found in crate::contact_merge::find_groups(&cards) {
@@ -748,7 +808,7 @@ fn duplicates(_: &Value, ctx: &Ctx) -> Result<Outcome, String> {
                 "shared": shared,
                 "namesDiffer": crate::contact_merge::conflicting_names(&members),
             }));
-            if out.len() == MAX_LISTED { break; }
+            if out.len() == MAX_LISTED { break 'accounts; }
         }
     }
     Ok(Outcome::ok(if out.is_empty() { "No duplicate contacts found.".into() } else { pretty(&json!(out)) }))
@@ -785,6 +845,25 @@ fn without_photo_data(card: &Value) -> Value {
     card
 }
 
+/// Every card of the account, checked complete: each id the query gave came back from get (the
+/// Duplicates view's merge inventory check), so no reference to a merged card is missed.
+fn inventory(t: &Target, ctx: &Ctx) -> Result<Vec<Value>, String> {
+    let mut ids: Vec<Value> = vec![];
+    loop {
+        let page = t.request(ctx, "ContactCard/query", json!({"position": ids.len(), "calculateTotal": true, "limit": t.client.max_get()}))?;
+        let got = page["ids"].as_array().ok_or("Could not verify contact references.")?;
+        if got.is_empty() { break; }
+        let before = ids.len();
+        for id in got { if !ids.contains(id) { ids.push(id.clone()); } }
+        if ids.len() == before { return Err("Could not verify contact references.".into()); }
+        if page["total"].as_u64().is_some_and(|total| ids.len() as u64 >= total) { break; }
+    }
+    let mut out = vec![];
+    for chunk in ids.chunks(t.client.max_get()) { out.extend(t.get(ctx, GET, json!({"ids": chunk}))?); }
+    if ids.iter().any(|id| !out.iter().any(|c| c["id"] == *id)) { return Err("Could not verify contact references.".into()); }
+    Ok(out)
+}
+
 fn describe_merge(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let ids = read_list(a, "ids")?;
     let mut unique: Vec<&str> = vec![];
@@ -812,6 +891,8 @@ fn describe_merge(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     // the cards first, under one state, then everything that may refer to them
     let reply = t.request(ctx, GET, json!({"ids": raw}))?;
     let state = reply["state"].clone();
+    // without the state every change is unguarded: refuse, as the Duplicates view does
+    if !state.is_string() { return Err("Could not verify contact references.".into()); }
     let fresh: Vec<Value> = raw.iter().map(|id| reply["list"].as_array().and_then(|l| l.iter().find(|c| c["id"] == *id && !group(c))).cloned()
         .ok_or_else(|| cx::CONTACT_CHANGED.to_owned())).collect::<Result<_, _>>()?;
     let all = books(&t, ctx)?;
@@ -820,8 +901,15 @@ fn describe_merge(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
             return Err(format!("{} is in an address book that cannot take changes.", crate::contacts::display_name(card)));
         }
     }
-    let inventory = cards(&t, ctx)?;
+    let inventory = inventory(&t, ctx)?;
     let plan = cx::merge_with_references(&fresh, &inventory, name_from.as_deref())?;
+    // a card that only refers to the merged ones is changed too: it must be in a writable book
+    for id in plan.update.keys() {
+        let card = inventory.iter().find(|c| c["id"] == id.as_str()).ok_or("Could not verify contact references.")?;
+        if !all.iter().any(|b| belongs(card, b) && !read_only(&t, b)) {
+            return Err(format!("{} refers to these contacts but is in an address book that cannot take changes.", crate::contacts::display_name(card)));
+        }
+    }
     if plan.destroy.len() > t.client.max_set() { return Err("Too many cards to delete in one request. Merge fewer contacts.".into()); }
     let keep = &fresh[plan.keep];
     let keep_id = str_arg(keep, "id");
@@ -837,14 +925,12 @@ fn describe_merge(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     details.push_str("\nThe merged card:\n");
     details.push_str(&crate::vcard::generate(&[without_photo_data(&result)]));
     a["_details"] = json!(details);
-    let mut update = json!({"update": plan.update});
-    if !state.is_null() { update["ifInState"] = state; }
-    a["_update"] = update;
+    a["_update"] = json!({"update": plan.update, "ifInState": state});
     let deleted = plan.destroy.len();
     a["_destroy"] = json!(plan.destroy);
     a["_target"] = records::pin(&t);
-    Ok(format!("Merge {} contacts into {kept_name} in {}: keeps one card with every detail and deletes {deleted}",
-        fresh.len(), book_name(&all, keep)))
+    Ok(format!("Merge {} contacts into {kept_name} in {}{}: keeps one card with every detail and deletes {deleted}",
+        fresh.len(), book_name(&all, keep), on_account(ctx, &t)))
 }
 
 fn merge(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
@@ -853,16 +939,14 @@ fn merge(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let updates: Vec<(String, Value)> = a["_update"]["update"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())).collect();
     // every reference is saved before any old card is deleted (the Duplicates view's order)
     for chunk in updates.chunks(t.client.max_set()) {
-        let mut request = json!({"update": chunk.iter().cloned().collect::<Map<_, _>>()});
-        if !state.is_null() { request["ifInState"] = state.clone(); }
-        let r = t.request(ctx, SET, request)?;
+        let r = t.request(ctx, SET, json!({"update": chunk.iter().cloned().collect::<Map<_, _>>(), "ifInState": state}))?;
         check_set(&r, &chunk.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), false)?;
         state = r["newState"].clone();
+        if !state.is_string() { return Err("Could not verify the saved contact state; the duplicates were not deleted.".into()); }
     }
     let destroy: Vec<String> = a["_destroy"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect();
-    let mut request = json!({"destroy": destroy});
-    if !state.is_null() { request["ifInState"] = state; }
-    check_set(&t.request(ctx, SET, request)?, &destroy, true)?;
+    if !state.is_string() { return Err("Could not verify contact references.".into()); }
+    check_set(&t.request(ctx, SET, json!({"destroy": destroy, "ifInState": state}))?, &destroy, true)?;
     Ok(Outcome::ok(format!("Merged; {} duplicate card{} deleted.", destroy.len(), if destroy.len() == 1 { "" } else { "s" })))
 }
 
@@ -872,7 +956,7 @@ fn describe_import(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let destination = destination(a)?;
     let skip = a.get("skipDuplicates").map(|v| v.as_bool().ok_or("Give skipDuplicates as true or false.")).transpose()?.unwrap_or(true);
     let (mail, att) = attachment(ctx, a)?;
-    let name = att["name"].as_str().unwrap_or("the attachment").to_owned();
+    let name = plain("The attachment's name", att["name"].as_str().unwrap_or("the attachment"), false)?.to_owned();
     let mime = att["type"].as_str().unwrap_or("text/vcard");
     let blob = str_arg(&att, "blobId");
     let bytes = mail.send(ctx, false, || mail.client.download_capped(&mail.account, blob, "text/vcard", crate::vcard::MAX_FILE_CHARS * 4))
@@ -886,27 +970,70 @@ fn describe_import(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
         let note = report.note();
         return Err(if note.is_empty() { format!("No contacts found in {name}. It must be a vCard (.vcf) file.") } else { note });
     }
+    for card in &cards { check_card_text(card)?; }
     let (t, book) = book_choice(ctx, destination)?;
     let existing: Vec<Value> = self::cards(&t, ctx)?.into_iter().filter(|c| !group(c)).collect();
     let dupes = crate::vcard::detect_duplicates(&existing, &cards);
     let batch = cx::import_batch(&cards, &dupes, skip, str_arg(&book, "id"));
     if batch.is_empty() { return Err(format!("Every contact in {name} is already in your address books.")); }
     let n = batch.len();
-    let mut description = format!("Import {n} contact{} from {name} into {}", if n == 1 { "" } else { "s" }, str_arg(&book, "name"));
+    if n > MAX_IMPORT {
+        return Err(format!("{name} has {n} contacts to import; the assistant imports at most {MAX_IMPORT} at a time so each one can be shown first. Use Import vCard in Contacts for this file."));
+    }
+    let account = super::mail::account_name(&t.client, &t.account);
+    let mut description = format!("Import {n} contact{} from {name} into {} on account {account} ({})",
+        if n == 1 { "" } else { "s" }, str_arg(&book, "name"), t.client.username);
     if !dupes.is_empty() {
         let what = if skip { "left out" } else { "imported again" };
         description.push_str(&format!(" ({} already there, {what})", dupes.len()));
     }
     let note = report.note();
     if !note.is_empty() { description.push_str(&format!(". {note}")); }
-    let mut names: Vec<String> = batch.iter().take(MAX_LISTED).map(crate::contacts::display_name).collect();
-    if n > MAX_LISTED { names.push(format!("… and {} more", n - MAX_LISTED)); }
-    a["_details"] = json!(names.join("\n"));
+    let mut details: Vec<String> = batch.iter().map(import_line).collect();
+    if skip && !dupes.is_empty() {
+        details.push(String::new());
+        details.push("Left out, already in your address books:".into());
+        details.extend(dupes.iter().filter_map(|&i| cards.get(i)).map(import_line));
+    }
+    a["_details"] = json!(details.join("\n"));
     a["_cards"] = json!(batch);
     a["_book"] = book["name"].clone();
     a["_target"] = records::pin(&t);
     a["_alwaysAsk"] = json!(true);
     Ok(description)
+}
+
+/// One imported contact as the card lists it: name, then its addresses, numbers and organization.
+fn import_line(card: &Value) -> String {
+    let mut parts = vec![crate::contacts::display_name(card)];
+    for (map, field) in [("emails", "address"), ("phones", "number"), ("organizations", "name")] {
+        let list = values(card, map, field);
+        if !list.is_empty() { parts.push(list.join(", ")); }
+    }
+    parts.join(" · ")
+}
+
+/// A card read from a file: no hidden characters anywhere, and no line break in what the card
+/// shows on one line (names, addresses, numbers, organizations, websites).
+fn check_card_text(card: &Value) -> Result<(), String> {
+    fn walk(v: &Value) -> bool {
+        match v {
+            Value::String(s) => hidden(s, true),
+            Value::Array(a) => a.iter().any(walk),
+            Value::Object(o) => o.iter().any(|(k, v)| hidden(k, false) || walk(v)),
+            _ => false,
+        }
+    }
+    let name = crate::contacts::display_name(card);
+    let one_line = std::iter::once(name.as_str()).chain(card["name"]["components"].as_array().into_iter().flatten().filter_map(|c| c["value"].as_str()))
+        .chain([("emails", "address"), ("phones", "number"), ("organizations", "name"), ("links", "uri"), ("nicknames", "name"), ("titles", "name")]
+            .into_iter().flat_map(|(m, f)| values(card, m, f)))
+        .any(|s| hidden(s, false));
+    if walk(card) || one_line {
+        return Err(format!("The contact \"{}\" in this file has hidden or control characters or a line break in its details; it was not imported.",
+            name.chars().filter(|c| !crate::ui::body_menu::is_format_char(*c) && !c.is_control()).collect::<String>()));
+    }
+    Ok(())
 }
 
 fn import(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
@@ -929,22 +1056,36 @@ fn import(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
 fn export(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let ids = read_list(a, "ids")?;
     let book = a.get("addressBook").map(|_| read_string(a, "addressBook")).transpose()?.map(str::trim).filter(|b| !b.is_empty());
-    let mut chosen = vec![];
+    // (login, account, card): the same id in two accounts is two contacts
+    let mut chosen: Vec<(String, String, Value)> = vec![];
     if let Some(spec) = book {
         let (t, book) = book_choice_in(ctx, Some(spec), false)?;
-        chosen.extend(cards(&t, ctx)?.into_iter().filter(|c| !group(c) && belongs(c, &book)));
+        chosen.extend(cards(&t, ctx)?.into_iter().filter(|c| !group(c) && belongs(c, &book)).map(|c| (t.login.clone(), t.account.clone(), c)));
     }
     for id in ids.iter().map(|i| i.trim()).filter(|i| !i.is_empty()) {
-        let (_, v, _) = lookup(ctx, id)?;
-        if !chosen.iter().any(|c| c["id"] == v["id"] && c["uid"] == v["uid"]) { chosen.push(v); }
+        let (t, v, _) = lookup(ctx, id)?;
+        if !chosen.iter().any(|(l, acc, c)| *l == t.login && *acc == t.account && c["id"] == v["id"]) { chosen.push((t.login.clone(), t.account.clone(), v)); }
     }
     if chosen.is_empty() {
         return Ok(Outcome::error(if book.is_some() || !ids.is_empty() { "No contacts to export." } else { "Give contact ids or an address book." }));
     }
-    let photos = chosen.iter().filter(|c| cx::photo_entry(c).is_some()).count();
-    let cards: Vec<Value> = chosen.iter().map(without_photo_data).collect();
+    let photos = chosen.iter().filter(|(_, _, c)| cx::photo_entry(c).is_some()).count();
+    let mut cut = 0;
+    let cards: Vec<Value> = chosen.iter().map(|(_, _, c)| {
+        let mut c = without_photo_data(c);
+        // notes are cut as in search results: a whole book's notes are not handed over at once
+        for note in c["notes"].as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
+            let text = note["note"].as_str().unwrap_or_default();
+            if text.chars().count() > EXPORT_NOTE {
+                note["note"] = json!(format!("{}…", super::super::redact::safe_prefix(text, EXPORT_NOTE)));
+                cut += 1;
+            }
+        }
+        c
+    }).collect();
     let n = cards.len();
     let mut head = format!("{n} contact{} as vCard", if n == 1 { "" } else { "s" });
     if photos > 0 { head.push_str(&format!(" ({photos} photo{} left out)", if photos == 1 { "" } else { "s" })); }
+    if cut > 0 { head.push_str(&format!(" ({cut} long note{} cut to {EXPORT_NOTE} characters)", if cut == 1 { "" } else { "s" })); }
     Ok(Outcome::ok(format!("{head}:\n{}", crate::vcard::generate(&cards))))
 }

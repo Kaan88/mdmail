@@ -182,7 +182,7 @@ fn get_contact_lists_entry_keys_and_custom_labels() {
     let s = fuller();
     let (c, _) = context(&s, Actions::Ask, true);
     let text = call(&c, "get_contact", json!({"id": "l1/a/c3"}));
-    let json_part: Value = serde_json::from_str(text.split("\n\nvCard:").next().unwrap()).unwrap();
+    let json_part: Value = serde_json::from_str(text.split("\n\nvCard").next().unwrap()).unwrap();
     assert_eq!(json_part["entries"]["emails"][1], json!({"key": "e1", "address": "robin@home.test", "type": "Cabin"}));
     assert_eq!(json_part["entries"]["phones"][0]["type"], "mobile");
     assert_eq!(json_part["entries"]["phones"][0]["context"], "personal");
@@ -245,19 +245,141 @@ fn create_contact_takes_typed_lists_and_every_editor_field() {
 }
 
 #[test]
-fn photo_comes_from_a_message_attachment_and_is_kept_inline_when_no_blob_is_taken() {
+fn photo_comes_from_a_message_attachment_as_a_whole_media_map_on_a_card_without_media() {
     let s = fuller();
-    let (c, h) = context(&s, Actions::Ask, true);
+    let (c, h) = context(&s, Actions::Auto, true);
     assert_eq!(call(&c, "update_contact", json!({"id": "l1/a/c2", "photo": {"message": fake::message("M9"), "attachment": "face.png"}})), "Contact updated.");
-    assert!(h.asked()[0].description.contains("photo"));
+    assert_eq!(h.asked()[0].description, "Update contact Avery Jones in Personal: photo from face.png");
+    // c2 has no media: the parent goes as a whole (a media/m0 path would be an invalidPatch)
+    let sent = &s.calls("ContactCard/set")[0]["update"]["c2"];
+    assert!(sent["media"]["m0"]["blobId"].is_string() && sent.get("media/m0").is_none(), "{sent}");
     let photo = &card(&s, "c2")["media"]["m0"];
-    assert_eq!(photo["kind"], "photo");
-    assert!(photo["uri"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
-    let check = ToolCall { id: "t".into(), name: "update_contact".into(),
-        args: json!({"id": "l1/a/c2", "photo": {"message": fake::message("M9"), "attachment": "readme.txt"}}), invalid: false };
-    assert!(run_tool(&check, &c).unwrap_err().contains("not a picture"));
+    assert_eq!((photo["kind"].as_str(), photo["mediaType"].as_str()), (Some("photo"), Some("image/jpeg")));
+    // a second photo replaces the first under its key
+    call(&c, "update_contact", json!({"id": "l1/a/c2", "photo": {"message": fake::message("M9"), "attachment": "face.png"}}));
+    assert!(s.calls("ContactCard/set")[1]["update"]["c2"]["media/m0/blobId"].is_string());
+    let check = |args: Value| run_tool(&ToolCall { id: "t".into(), name: "update_contact".into(), args, invalid: false }, &c);
+    assert!(check(json!({"id": "l1/a/c2", "photo": {"message": fake::message("M9"), "attachment": "readme.txt"}})).unwrap_err().contains("not a picture"));
+    assert!(check(json!({"id": "l1/a/c2", "removePhoto": true, "photo": {"message": fake::message("M9"), "attachment": "face.png"}}))
+        .unwrap_err().contains("not both"));
+    // removing the photo is a removal: asked even in automatic mode, and named
     assert_eq!(call(&c, "update_contact", json!({"id": "l1/a/c2", "removePhoto": true})), "Contact updated.");
+    let asked = h.asked().pop().unwrap();
+    assert!(asked.always && asked.description.ends_with("(removes photo)"), "{asked:?}");
     assert!(card(&s, "c2")["media"].as_object().is_none_or(|m| m.is_empty()));
+    assert!(check(json!({"id": "l1/a/c2", "removePhoto": true})).unwrap_err().contains("no photo"));
+}
+
+#[test]
+fn a_server_that_refuses_blob_photos_gets_the_photo_inline() {
+    let s = fuller();
+    s.override_call(|calls| {
+        let call = &calls[0];
+        let blob = call[0] == "ContactCard/set" && call[1]["update"]["c2"]["media"]["m0"]["blobId"].is_string();
+        blob.then(|| Ok(vec![json!(["ContactCard/set", {"accountId": "a", "newState": "s1",
+            "notUpdated": {"c2": {"type": "invalidProperties", "properties": ["media/m0/blobId"]}}}, "m"])]))
+    });
+    let (c, _) = context(&s, Actions::Ask, true);
+    assert_eq!(call(&c, "update_contact", json!({"id": "l1/a/c2", "photo": {"message": fake::message("M9"), "attachment": "face.png"}})), "Contact updated.");
+    let photo = &card(&s, "c2")["media"]["m0"];
+    assert!(photo["uri"].as_str().unwrap().starts_with("data:image/jpeg;base64,"), "{photo}");
+    assert!(photo["blobId"].is_null());
+}
+
+#[test]
+fn hidden_and_control_characters_are_refused_in_every_text() {
+    let s = fuller();
+    let (c, _) = context(&s, Actions::Ask, true);
+    let check = |name: &str, args: Value| run_tool(&ToolCall { id: "t".into(), name: name.into(), args, invalid: false }, &c);
+    for args in [
+        json!({"name": "Bob\u{202E}evil"}),
+        json!({"name": "Ann", "emails": ["ann\u{200B}@example.test"]}),
+        json!({"name": "Ann", "phones": [{"number": "+47\u{2066}555"}]}),
+        json!({"name": "Ann", "websites": ["https://example.test/\u{FEFF}"]}),
+        json!({"name": "Ann", "organization": "Acme\r\nBcc: x"}),
+        json!({"name": "Ann", "addresses": [{"street": "1 Road\u{061C}"}]}),
+        json!({"name": "Ann", "addCategories": ["VIP\u{200E}"]}),
+        json!({"name": "Ann", "note": "fine\nbut \u{202A}not this"}),
+    ] {
+        assert!(check("create_contact", args.clone()).unwrap_err().contains("hidden or control characters"), "{args}");
+    }
+    assert!(check("update_contact", json!({"id": "l1/a/c3", "lastName": "Hale\u{2060}"})).unwrap_err().contains("hidden"));
+    // a note keeps its line breaks
+    assert_eq!(call(&c, "create_contact", json!({"name": "Ann", "note": "line one\nline two"})), "Added to Personal.");
+    assert_eq!(s.calls("ContactCard/set").len(), 1);
+}
+
+#[test]
+fn values_match_whole_phone_numbers_and_exact_websites() {
+    let s = fuller();
+    let (c, _) = context(&s, Actions::Ask, true);
+    // the same last eight digits behind another country code is another number
+    call(&c, "update_contact", json!({"id": "l1/a/c3", "phones": [{"number": "+46 555 01 234", "type": "fax"}]}));
+    let phones = card(&s, "c3")["phones"].clone();
+    assert_eq!(phones.as_object().unwrap().len(), 2, "{phones}");
+    assert_eq!(phones["p0"]["features"], json!({"mobile": true}));
+    // the same number written differently is the same row
+    call(&c, "update_contact", json!({"id": "l1/a/c3", "phones": [{"number": "+4755501234", "type": "fax"}]}));
+    assert_eq!(card(&s, "c3")["phones"]["p0"]["features"], json!({"fax": true}));
+    call(&c, "update_contact", json!({"id": "l1/a/c3", "websites": ["https://robin.example.test/Page"]}));
+    call(&c, "update_contact", json!({"id": "l1/a/c3", "websites": ["http://robin.example.test/Page", "https://robin.example.test/page"]}));
+    assert_eq!(card(&s, "c3")["links"].as_object().unwrap().len(), 3);
+}
+
+#[test]
+fn an_update_may_not_leave_a_card_without_name_organization_or_email() {
+    let s = store().object("a", "ContactCard", json!({"id": "c9", "uid": "u9", "addressBookIds": {"personal": true},
+        "emails": {"e0": {"address": "only@example.test"}}}));
+    let (c, _) = context(&s, Actions::Ask, true);
+    let check = ToolCall { id: "t".into(), name: "update_contact".into(),
+        args: json!({"id": "l1/a/c9", "emails": [{"key": "e0", "remove": true}]}), invalid: false };
+    assert!(run_tool(&check, &c).unwrap_err().contains("needs a name"));
+    assert!(s.calls("ContactCard/set").is_empty());
+}
+
+#[test]
+fn creating_a_contact_with_an_address_or_number_always_asks() {
+    for (args, asks) in [
+        (json!({"name": "Ann", "emails": ["ann@example.test"]}), true),
+        (json!({"name": "Ann", "phone": "+47 555 00 000"}), true),
+        (json!({"name": "Ann", "organization": "Acme"}), false),
+    ] {
+        let s = fuller();
+        let (c, h) = context(&s, Actions::Auto, true);
+        assert_eq!(call(&c, "create_contact", args.clone()), "Added to Personal.");
+        assert_eq!(h.asked()[0].always, asks, "{args}");
+    }
+}
+
+#[test]
+fn a_merge_without_a_confirmed_state_deletes_nothing() {
+    let s = fuller();
+    s.override_call(|calls| {
+        let call = &calls[0];
+        (call[0] == "ContactCard/set" && call[1]["update"].is_object()).then(|| {
+            let updated: serde_json::Map<String, Value> = call[1]["update"].as_object().unwrap().keys().map(|k| (k.clone(), Value::Null)).collect();
+            Ok(vec![json!(["ContactCard/set", {"accountId": "a", "updated": updated}, "m"])])
+        })
+    });
+    let (c, _) = context(&s, Actions::Ask, true);
+    let merge = ToolCall { id: "t".into(), name: "merge_contacts".into(), args: json!({"ids": ["l1/a/c4", "l1/a/c5"]}), invalid: false };
+    let error = run_tool(&merge, &c).unwrap_err();
+    assert!(error.contains("Could not verify the saved contact state"), "{error}");
+    assert!(s.calls("ContactCard/set").iter().all(|set| set["destroy"].is_null() && set["ifInState"] == "s1"));
+    assert_eq!(s.objects("a", "ContactCard").iter().filter(|c| c["name"]["full"] == "Sam Lee").count(), 2);
+}
+
+#[test]
+fn moves_and_merges_name_the_account_when_there_are_several() {
+    let s = fuller().account("b", "Bo Second").object("b", "AddressBook", json!({"id": "home", "name": "Home", "isDefault": true, "myRights": {"mayWrite": true}}));
+    let h = Arc::new(fake::TestHost::new(true));
+    let mail = fake::TestMail::new(vec![
+        crate::assistant::tools::mail::Login::with_id("l1", s.client("a")),
+        crate::assistant::tools::mail::Login::with_id("l2", s.client("b")),
+    ], vec![]);
+    let c = Ctx::new(&Settings::default(), h.clone(), Arc::new(mail), Cancel::new());
+    call(&c, "move_contact", json!({"id": "l1/a/c3", "addressBook": "l1/a/work"}));
+    assert!(h.asked()[0].description.ends_with("to Work on account Ann Example"), "{:?}", h.asked());
 }
 
 #[test]
@@ -308,8 +430,8 @@ fn vcard_import_from_an_attachment_asks_with_the_count_and_export_round_trips_un
         "Imported 1 contact into Work.");
     let asked = h.asked().pop().unwrap();
     assert!(asked.always, "an import asks even in automatic mode");
-    assert_eq!(asked.description, "Import 1 contact from people.vcf into Work (1 already there, left out)");
-    assert_eq!(asked.details.as_deref(), Some("Nora Berg"));
+    assert_eq!(asked.description, "Import 1 contact from people.vcf into Work on account Ann Example (ann@example.test) (1 already there, left out)");
+    assert_eq!(asked.details.as_deref(), Some("Nora Berg · nora@example.test\n\nLeft out, already in your address books:\nTaylor Quinn · taylor@example.test"));
     let nora = s.objects("a", "ContactCard").into_iter().find(|c| c["name"]["full"] == "Nora Berg").unwrap();
     assert_eq!(nora["addressBookIds"], json!({"work": true}));
     let exported = call(&c, "export_contacts", json!({"ids": [format!("l1/a/{}", nora["id"].as_str().unwrap())]}));
@@ -323,4 +445,24 @@ fn vcard_import_from_an_attachment_asks_with_the_count_and_export_round_trips_un
     let check = ToolCall { id: "t".into(), name: "import_vcard".into(),
         args: json!({"message": fake::message("M9"), "attachment": "readme.txt"}), invalid: false };
     assert!(run_tool(&check, &c).unwrap_err().contains("No contacts found in readme.txt"));
+}
+
+#[test]
+fn imports_refuse_hidden_characters_and_files_too_long_to_list() {
+    let hidden = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Pay\u{202E}lapyap\r\nEMAIL:pay@example.test\r\nEND:VCARD\r\n";
+    let many: String = (0..201).map(|i| format!("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Person {i}\r\nEMAIL:p{i}@example.test\r\nEND:VCARD\r\n")).collect();
+    let s = fuller()
+        .email("a", fake::email("M10", "inbox", "x <x@example.test>", "me@example.test", "Cards", "2026-11-27T09:00:00Z", "",
+            &[json!({"partId": "2", "blobId": "vcf2", "name": "hidden.vcf", "type": "text/vcard", "size": 90}),
+              json!({"partId": "3", "blobId": "vcf3", "name": "many.vcf", "type": "text/vcard", "size": 9000}),
+              json!({"partId": "4", "blobId": "vcf1", "name": "odd\u{202E}fcv.png", "type": "text/vcard", "size": 90})]))
+        .blob("vcf2", hidden)
+        .blob("vcf3", &many);
+    let (c, h) = context(&s, Actions::Ask, true);
+    let check = |attachment: &str| run_tool(&ToolCall { id: "t".into(), name: "import_vcard".into(),
+        args: json!({"message": fake::message("M10"), "attachment": attachment}), invalid: false }, &c).unwrap_err();
+    assert!(check("hidden.vcf").contains("hidden or control characters"));
+    assert!(check("many.vcf").contains("at most 200"));
+    assert!(check("4").contains("hidden or control characters"));
+    assert!(h.asked().is_empty() && s.calls("ContactCard/set").is_empty());
 }

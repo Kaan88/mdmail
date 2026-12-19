@@ -1985,7 +1985,7 @@ impl Client {
         #[cfg(test)]
         if let Some(f) = &self.fake {
             let len = data.len();
-            let text = String::from_utf8(data).map_err(e)?;
+            let text = String::from_utf8_lossy(&data).into_owned();
             let r = f(&json!([["blob/upload", {"accountId": account, "type": mime, "text": text}, "u"]]))?;
             let blob = r.first().and_then(|x| x[1]["blobId"].as_str()).ok_or("Upload failed")?;
             return Ok((blob.to_string(), len));
