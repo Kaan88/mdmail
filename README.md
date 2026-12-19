@@ -3,7 +3,8 @@
 mdmail is a fast, native desktop client for your own [Stalwart](https://stalw.art) mail server.
 Mail, calendar, contacts, tasks and files are in one app for **Windows, macOS and Linux**. It talks
 to Stalwart over JMAP and is written in Rust with its own UI toolkit, so it isn't a web page in a
-window.
+window. It can even draw your messages with **[Servo](#your-mail-drawn-by-servo)**, the web engine
+written in Rust, which showed the first message twice as fast in our Windows tests.
 
 [**Download the latest release**](https://github.com/Kaan88/mdmail/releases/latest) ·
 [What's new](CHANGELOG.md) · [What the AI assistant can do](docs/AI-AGENT.md)
@@ -12,6 +13,30 @@ window.
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/mail-dark.png">
   <img src="docs/screenshots/mail-light.png" alt="mdmail showing a Stalwart inbox: folders and tags, the message list, and an open conversation">
 </picture>
+
+## Your mail, drawn by Servo
+
+mdmail has [Servo](https://servo.org) built in: the independent, memory-safe web engine written in
+Rust. Your messages can be drawn without Edge, Chromium or WebKit, on Windows, macOS and Linux, with
+nothing extra to install.
+
+Turn it on in **Settings > Reading > Message engine > Servo (experimental)** and restart mdmail.
+If you don't see it, switch on **Show advanced settings** first.
+
+- **Quicker first message.** In our tests on Windows the first HTML message showed in about
+  0.26 s, against 0.56 s with the system engine.
+- **Half the memory in use.** Reading a long conversation took about 350 MB of RAM with Servo,
+  against about 780 MB with the system engine. Servo runs inside mdmail rather than in a
+  dozen helper processes.
+- **The same safety.** Remote images and other outside content stay blocked until you allow
+  them, scripts in mail never run, and risky links are flagged.
+- **Nothing to lose.** If Servo can't start or stops, mdmail switches back to the system engine
+  by itself and tells you.
+
+Servo is still new, so the odd message may look a little different. The system engine (Microsoft
+Edge WebView2 on Windows) stays the default, and on Windows mdmail uses it automatically while a
+screen reader is running. The measurements are from mdmail 0.16 on our own Windows desktop: the
+median of three runs on the same demo mailbox.
 
 ## Why a client just for Stalwart
 
@@ -65,29 +90,6 @@ before it emails anyone, or deletes mail, events, contacts or files. **Off** mea
 
 [docs/AI-AGENT.md](docs/AI-AGENT.md) lists everything it can do, what always asks first, and what
 it can't do.
-
-## Draw mail with Servo
-
-mdmail can draw your messages with [Servo](https://servo.org), the independent, memory-safe web
-engine written in Rust. It's built in on Windows, macOS and Linux, with nothing extra to install.
-
-Turn it on in **Settings > Reading > Message engine > Servo (experimental)** and restart mdmail.
-If you don't see it, switch on **Show advanced settings** first.
-
-- **Quicker first message.** In our tests on Windows the first HTML message showed in about
-  0.26 s, against 0.56 s with the system engine.
-- **Half the memory in use.** Reading a long conversation took about 350 MB of RAM with Servo,
-  against about 780 MB with the system engine. Servo runs inside mdmail rather than in a
-  dozen helper processes.
-- **The same safety.** Remote images and other outside content stay blocked until you allow
-  them, scripts in mail never run, and risky links are flagged.
-- **Nothing to lose.** If Servo can't start or stops, mdmail switches back to the system engine
-  by itself and tells you.
-
-Servo is still new, so the odd message may look a little different. The system engine (Microsoft
-Edge WebView2 on Windows) stays the default, and on Windows mdmail uses it automatically while a
-screen reader is running. The measurements are from mdmail 0.16 on our own Windows desktop: the
-median of three runs on the same demo mailbox.
 
 ## Install
 
