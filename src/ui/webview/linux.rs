@@ -412,11 +412,13 @@ impl WebKitView {
         false
     }
 
+    /// `_remote` is not needed here: the document's CSP decides what it may load.
     pub fn show_file(
         &mut self,
         generation: u64,
         html: Option<&str>,
         pdf: Option<Vec<u8>>,
+        _remote: bool,
     ) -> Result<(), String> {
         let file = self
             .file
@@ -720,12 +722,12 @@ impl MailWeb {
         }
     }
 
-    pub fn show_file(&mut self, generation: u64, html: Option<&str>, pdf: Option<Vec<u8>>) -> Result<(), String> {
+    pub fn show_file(&mut self, generation: u64, html: Option<&str>, pdf: Option<Vec<u8>>, remote: bool) -> Result<(), String> {
         match &mut self.engine {
             #[cfg(feature = "linux-web")]
-            Engine::WebKit(w) => w.show_file(generation, html, pdf),
+            Engine::WebKit(w) => w.show_file(generation, html, pdf, remote),
             #[cfg(feature = "servo-reader")]
-            Engine::Servo(_) => { let _ = (generation, html, pdf); Err("This web view is not a file preview.".into()) }
+            Engine::Servo(_) => { let _ = (generation, html, pdf, remote); Err("This web view is not a file preview.".into()) }
         }
     }
 

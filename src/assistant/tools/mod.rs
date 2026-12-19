@@ -698,7 +698,7 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
                 || (tool.name == "mark_messages" && args["junk"] == true)
                 || (tool.name == "update_contact" && (args.get("emails").is_some() || args.get("phones").is_some())),
             name: tool.name,
-            account: matches!(tool.name, "send_message" | "save_draft" | "open_compose" | "trust_sender")
+            account: matches!(tool.name, "send_message" | "save_draft" | "open_compose" | "trust_sender" | "unsubscribe")
                 .then(|| args["_prepared"]["approvalAccount"].as_str())
                 .flatten()
                 .filter(|s| !s.trim().is_empty())
