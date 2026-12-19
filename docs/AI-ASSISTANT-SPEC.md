@@ -1911,7 +1911,7 @@ those); `otherReminders` counts alerts in another form (a set time, email, after
 task's start). `create_event`, `create_task` and `update_calendar_item` take `reminders` (minutes;
 `[]` none); on an update it sets the item's minute reminders, keeps the id of one that stays, and keeps alerts in another form (`otherReminders`) under their ids, as the editors keep what their rows can't show.
 Task reminders are relative to `due` (`relativeTo: end`, `-PT{n}M`, as the task editor writes
-them), so a task without a due date refuses one, and clearing `due` removes them.
+them), so a task without a due date refuses one, and clearing `due` removes the due-relative ones (classified on the task before the change; others stay).
 
 mdmail additions for tasks (the task editor's fields): rows also carry `status` (not started, in
 progress, completed, cancelled), `priority` (high/normal/low; absent for none), `repeat` (the

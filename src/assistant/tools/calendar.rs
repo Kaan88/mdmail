@@ -502,15 +502,26 @@ fn new_alert(minutes: i64, task: bool) -> Value {
 /// from a task's start) stays as it is, as the editors keep what their rows can't show. New ones
 /// get ids that are not in `reserved` (the default-alert ids of its calendars: Stalwart drops
 /// alerts under those), and an item that used its calendar's defaults leaves them, as in the editors.
-fn alerts_patch(e: Option<&Value>, minutes: &[i64], task: bool, reserved: &[String]) -> (Map<String, Value>, usize) {
-    let own = e.and_then(|e| e["alerts"].as_object()).cloned().unwrap_or_default();
-    let uses_defaults = e.is_some_and(|e| e["useDefaultAlerts"] == true);
-    let mut kept: Map<String, Value> = own.iter().filter(|(_, a)| e.is_some_and(|e| reminder_minutes(a, e).is_none()))
-        .map(|(id, a)| (id.clone(), a.clone())).collect();
+fn alerts_patch(item: Option<(&Value, &Value)>, calendar: Option<&Value>, minutes: &[i64], task: bool, reserved: &[String]) -> (Map<String, Value>, usize) {
+    // `item`: the item before the change, and as it will be after it (its new dates)
+    let before = item.map(|(b, _)| b);
+    let uses_defaults = before.is_some_and(|e| e["useDefaultAlerts"] == true);
+    // an event on its calendar's defaults fires those: they are the reminders it has
+    let own = match before {
+        Some(e) if uses_defaults && !task => crate::reminders::effective_alerts(e, calendar),
+        Some(e) => Some(e["alerts"].clone()),
+        None => None,
+    }.and_then(|a| a.as_object().cloned()).unwrap_or_default();
+    // what is a minute reminder is decided on the item as it is now, so a new due date or start
+    // never turns one into an "other" reminder that [] can't take off
+    let minute = |a: &Value| before.and_then(|e| reminder_minutes(a, e));
+    let mut kept: Map<String, Value> = own.iter().filter(|(_, a)| minute(*a).is_none()).map(|(id, a)| (id.clone(), a.clone())).collect();
     let others = kept.len();
     let mut added = vec![];
     for &m in minutes {
-        let same = own.iter().find(|(id, a)| !kept.contains_key(id.as_str()) && e.is_some_and(|e| reminder_minutes(a, e) == Some(m)));
+        // an alert keeps its id only when it still says the same after the change
+        let same = own.iter().find(|(id, a)| !kept.contains_key(id.as_str()) && minute(*a).is_some()
+            && item.is_some_and(|(_, after)| reminder_minutes(a, after) == Some(m)));
         match same {
             Some((id, a)) => { kept.insert(id.clone(), a.clone()); }
             None => added.push(new_alert(m, task)),
@@ -526,20 +537,20 @@ fn alerts_patch(e: Option<&Value>, minutes: &[i64], task: bool, reserved: &[Stri
         m
     };
     let mut patch = Map::new();
-    if e.is_none() || uses_defaults { patch.insert("useDefaultAlerts".into(), json!(false)); }
+    if item.is_none() || uses_defaults { patch.insert("useDefaultAlerts".into(), json!(false)); }
     if !alerts.is_empty() { patch.insert("alerts".into(), Value::Object(alerts)); }
-    else if e.is_some() { patch.insert("alerts".into(), Value::Null); }
+    else if item.is_some() { patch.insert("alerts".into(), Value::Null); }
     (patch, others)
 }
 
 /// What a `reminders` change does, for the card: the minute reminders it sets, and the others kept.
-fn reminders_change(minutes: &[i64], task: bool, others: usize) -> String {
+fn reminders_change(minutes: &[i64], task: bool, others: usize, why: &str) -> String {
     let kept = match others {
         0 => String::new(),
         1 => " (keeps 1 other reminder, at a set time, by email or in another form)".into(),
         n => format!(" (keeps {n} other reminders, at a set time, by email or in another form)"),
     };
-    format!("reminders → {}{kept}", reminders_text(minutes, task))
+    format!("reminders → {}{why}{kept}", reminders_text(minutes, task))
 }
 
 fn in_calendar(e: &Value, c: &Value) -> bool { e["calendarIds"][str_arg(c, "id")] == true }
@@ -749,7 +760,7 @@ fn describe_new(a: &mut Value, ctx: &Ctx, task: bool) -> Result<String, String> 
     };
     if let Some(minutes) = reminders {
         let reserved = crate::cal_editor::reserved_alert_ids(std::slice::from_ref(&c), str_arg(&c, "id"), None);
-        if let Some(fields) = e.as_object_mut() { fields.extend(alerts_patch(None, &minutes, task, &reserved).0); }
+        if let Some(fields) = e.as_object_mut() { fields.extend(alerts_patch(None, None, &minutes, task, &reserved).0); }
         desc.push_str(&format!(", reminders: {}", reminders_text(&minutes, task)));
     }
     if let Some(fields) = e.as_object_mut() { fields.retain(|_, v| !v.is_null()); }
@@ -780,8 +791,12 @@ struct Edit {
     notes: Vec<String>,
     /// A status change that ticks off or reopens one occurrence of a repeating task.
     tick: bool,
-    /// Reminders in another form that a `reminders` change keeps.
+    /// Reminders in another form that a `reminders` change (or a cleared due date) keeps.
     others: usize,
+    /// A cleared due date took the task's minute reminders off.
+    due_reminders_off: bool,
+    /// The start as written, when the task's due date gives it another form than the one asked.
+    start_text: Option<String>,
 }
 
 /// Refuse values of the wrong type, so the card never shows a value the write would skip.
@@ -797,9 +812,10 @@ fn check_types(a: &Value) -> Result<(), String> {
 
 fn is_date(s: &str) -> bool { NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").is_ok() }
 
-fn edit_fields(a: &Value, e: &Value, reserved: &[String], user: Tz) -> Result<Edit, String> {
+fn edit_fields(a: &Value, e: &Value, calendar: &Value, reserved: &[String], user: Tz) -> Result<Edit, String> {
     let mut patch = Map::new();
     let mut notes = vec![];
+    let mut start_text = None;
     for key in ["title", "description"] {
         if let Some(text) = given(a, key) {
             let text = text.as_str().ok_or_else(|| format!("Give {key} as text."))?;
@@ -837,7 +853,9 @@ fn edit_fields(a: &Value, e: &Value, reserved: &[String], user: Tz) -> Result<Ed
                 // a task shows its times as its due date does: only one without a due date takes
                 // the all-day or timed form (and zone) from its start
                 let all_day = if keeps_due { patch.get("showWithoutTime").unwrap_or(&e["showWithoutTime"]) == &json!(true) } else { is_date(s) };
-                patch.insert("start".into(), json!(recur::fmt_local(requested_time(s, user, zone, all_day)?)));
+                let written = recur::fmt_local(requested_time(s, user, zone, all_day)?);
+                if all_day && !is_date(s) { start_text = Some(format!("{} (a date, as the task's due date has no time)", &written[..10])); }
+                patch.insert("start".into(), json!(written));
                 if !keeps_due {
                     patch.insert("showWithoutTime".into(), json!(all_day));
                     patch.insert("timeZone".into(), if all_day { Value::Null } else { json!(zone.name()) });
@@ -873,6 +891,9 @@ fn edit_fields(a: &Value, e: &Value, reserved: &[String], user: Tz) -> Result<Ed
     if task {
         let mut extra = Map::new();
         let note = task_extras(a, Some(e), &after, &mut extra)?;
+        if extra.contains_key("start") && patch.get("start").is_some_and(Value::is_null) {
+            return Err("A repeating task repeats from its start or due date: leave start out to start it on its due date.".into());
+        }
         if extra.contains_key("start") && !patch.contains_key("start") {
             notes.push(format!("starts with its due date ({}) so it can repeat", str_arg(&after, "due").trim_end_matches("T00:00:00")));
         }
@@ -881,24 +902,30 @@ fn edit_fields(a: &Value, e: &Value, reserved: &[String], user: Tz) -> Result<Ed
         patch.extend(extra);
     }
     let mut others = 0;
+    let mut due_reminders_off = false;
     match requested_reminders(a)? {
         Some(minutes) => {
             if task && !minutes.is_empty() && !after["due"].is_string() { return Err(TASK_NEEDS_DUE.into()); }
-            let (alerts, kept) = alerts_patch(Some(&after), &minutes, task, reserved);
+            let (alerts, kept) = alerts_patch(Some((e, &after)), Some(calendar), &minutes, task, reserved);
             others = kept;
             patch.extend(alerts);
         }
-        // the task editor takes a task's reminders off with its due date: nothing to fire from
-        None if task && patch.get("due").is_some_and(Value::is_null) && has_own_alerts(e) => {
-            patch.insert("alerts".into(), Value::Null);
-            if e["useDefaultAlerts"] == true { patch.insert("useDefaultAlerts".into(), json!(false)); }
+        // a cleared due date takes the reminders before it off, as `reminders: []` would: nothing
+        // to fire from (the others, at a set time or by email, stay)
+        None if task && patch.get("due").is_some_and(Value::is_null) && has_minute_alerts(e) => {
+            let (alerts, kept) = alerts_patch(Some((e, &after)), Some(calendar), &[], task, reserved);
+            others = kept;
+            due_reminders_off = true;
+            patch.extend(alerts);
         }
         None => {}
     }
-    Ok(Edit { patch, notes, tick, others })
+    Ok(Edit { patch, notes, tick, others, due_reminders_off, start_text })
 }
 
-fn has_own_alerts(e: &Value) -> bool { e["alerts"].as_object().is_some_and(|m| !m.is_empty()) }
+fn has_minute_alerts(e: &Value) -> bool {
+    e["alerts"].as_object().is_some_and(|m| m.values().any(|a| reminder_minutes(a, e).is_some()))
+}
 
 fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let (t, e, c, state) = lookup(ctx, str_arg(a, "id"), str_arg(a, "calendar").trim())?;
@@ -920,17 +947,18 @@ fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     };
     let list = to.clone().unwrap_or_else(|| c.clone());
     let reserved = crate::cal_editor::reserved_alert_ids(&cals, str_arg(&list, "id"), Some(&e));
-    let Edit { mut patch, notes, tick, others } = edit_fields(a, &e, &reserved, crate::vacation::user_tz())?;
+    let Edit { mut patch, notes, tick, others, due_reminders_off, start_text } = edit_fields(a, &e, &c, &reserved, crate::vacation::user_tz())?;
     let redactor = ctx.settings.provider_redactor();
     let shown = |k: &str, v: &Value| match (k, v) {
         ("steps", _) => steps_text(v),
+        (_, Value::String(s)) if s.trim().is_empty() => "none".to_string(),
         (_, Value::String(s)) => super::cap_publication(s, 200, &redactor),
         _ => super::cap_publication(&v.to_string(), 200, &redactor),
     };
     let mut changes: Vec<_> = ["title", "start", "end", "allDay", "due", "location", "description", "completed", "status", "priority", "repeat", "repeatInterval", "steps"].into_iter()
         // a ticked occurrence is said in its own words, below
         .filter(|k| !(tick && matches!(*k, "completed" | "status")))
-        .filter_map(|k| given(a, k).map(|v| format!("{k} → {}", shown(k, v)))).collect();
+        .filter_map(|k| given(a, k).map(|v| format!("{k} → {}", match (k, &start_text) { ("start", Some(text)) => text.clone(), _ => shown(k, v) }))).collect();
     changes.extend(notes);
     if let Some(to) = &to {
         patch.extend(crate::cal_editor::calendar_move_patch(str_arg(&c, "id"), str_arg(to, "id")));
@@ -947,9 +975,9 @@ fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
         changes.push(format!("subtask of → {text}"));
     }
     if let Some(minutes) = requested_reminders(a)? {
-        changes.push(reminders_change(&minutes, task, others));
-    } else if task && patch.contains_key("alerts") {
-        changes.push("reminders → none, all of them (they need a due date)".into());
+        changes.push(reminders_change(&minutes, task, others, ""));
+    } else if due_reminders_off {
+        changes.push(reminders_change(&[], task, others, ", as they need a due date"));
     }
     if patch.is_empty() { return Err("Give at least one field to change.".into()); }
     let series_wide = ["title", "start", "end", "allDay", "due", "location", "description", "priority", "repeat", "repeatInterval",

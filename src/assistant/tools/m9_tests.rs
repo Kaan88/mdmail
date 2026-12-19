@@ -178,9 +178,12 @@ fn task_reminders_need_a_due_date() {
     assert_eq!(task_row(&c, "someday")["reminders"], json!([30]));
     // clearing the due date takes the reminders off, as the task editor does
     assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/rent", "due": ""})).starts_with("Updated:"));
-    assert!(h.asked().last().unwrap().description.contains("reminders → none, all of them (they need a due date)"));
+    assert!(h.asked().last().unwrap().description.ends_with(
+        "reminders → none, as they need a due date (keeps 1 other reminder, at a set time, by email or in another form)"));
     let patch = s.calls("CalendarEvent/set").last().unwrap()["update"]["rent"].clone();
-    assert!(patch["due"].is_null() && patch["alerts"].is_null());
+    // the reminder before the due date goes; the one at a set time stays
+    assert!(patch["due"].is_null());
+    assert_eq!(patch["alerts"].as_object().unwrap().keys().collect::<Vec<_>>(), ["set"]);
 }
 
 #[test]
@@ -402,6 +405,7 @@ fn task_dates_keep_the_due_dates_form_and_a_series_start_follows_its_due() {
     assert!(task_row(&c, "call")["due"].as_str().unwrap().contains('T'));
     // a timed start on an all-day task stays a date
     call(&c, "update_calendar_item", json!({"id": "l1/a/trip", "start": "2026-12-11T09:30"}));
+    assert!(h.asked().last().unwrap().description.ends_with("start → 2026-12-11 (a date, as the task's due date has no time)"));
     assert_eq!(s.calls("CalendarEvent/set")[1]["update"]["trip"], json!({"start": "2026-12-11T00:00:00"}));
     // a repeating task whose start is its due date moves both
     call(&c, "update_calendar_item", json!({"id": "l1/a/milk", "start": "2026-12-02"}));
@@ -443,6 +447,56 @@ fn move_to_keeps_other_calendars_and_new_reminders_avoid_both_calendars_default_
     assert_eq!(p["alerts"].as_object().unwrap().keys().collect::<Vec<_>>(), ["alert3"]);
     let back: Value = serde_json::from_str(out.trim_start_matches("Updated: ")).unwrap();
     assert_eq!(back["calendarName"], "Club");
+}
+
+#[test]
+fn reminders_are_classified_on_the_task_as_it_was() {
+    let alert = |offset: &str| json!({"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": offset, "relativeTo": "end"}, "action": "display"});
+    let s = reminder_store()
+        .object("a", "CalendarEvent", json!({"id": "plain", "@type": "Task", "calendarIds": {"tasks": true}, "title": "Plain",
+            "progress": "needs-action", "due": "2026-12-06T10:00:00", "timeZone": "UTC", "alerts": {"a1": alert("-PT30M")}}))
+        // an alert without relativeTo on a task without a start fires from its due date (implicit)
+        .object("a", "CalendarEvent", json!({"id": "imp", "@type": "Task", "calendarIds": {"tasks": true}, "title": "Implicit",
+            "progress": "needs-action", "due": "2026-12-07T10:00:00", "timeZone": "UTC",
+            "alerts": {"imp1": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": "-PT15M"}, "action": "display"}}}));
+    let (c, h) = context(&s, Actions::Ask, true);
+    // clearing the due date and the reminders together takes the ones before the due date off
+    assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/rent", "due": "", "reminders": []})).starts_with("Updated:"));
+    assert!(h.asked().last().unwrap().description.ends_with("reminders → none (keeps 1 other reminder, at a set time, by email or in another form)"));
+    assert_eq!(s.calls("CalendarEvent/set")[0]["update"]["rent"]["alerts"].as_object().unwrap().keys().collect::<Vec<_>>(), ["set"]);
+    assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/plain", "due": "", "reminders": []})).starts_with("Updated:"));
+    assert!(h.asked().last().unwrap().description.ends_with("reminders → none"));
+    assert!(s.calls("CalendarEvent/set")[1]["update"]["plain"]["alerts"].is_null());
+    assert!(task_row(&c, "plain").get("otherReminders").is_none());
+    // a start given with reminders: the implicit alert was a minute reminder, so it is replaced
+    // (not kept as an "other" one because the new start would make it fire from the start)
+    assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/imp", "start": "2026-12-01", "reminders": [15]})).starts_with("Updated:"));
+    assert!(h.asked().last().unwrap().description.ends_with("reminders → 15 minutes before"));
+    let alerts = s.calls("CalendarEvent/set")[2]["update"]["imp"]["alerts"].clone();
+    assert_eq!(alerts, json!({"alert1": alert("-PT15M")}));
+    assert_eq!(task_row(&c, "imp")["reminders"], json!([15]));
+    // a start can't be cleared while the task starts repeating from it
+    assert!(fail(&c, "update_calendar_item", json!({"id": "l1/a/plain", "due": "2026-12-08", "start": "", "repeat": "weekly"})).starts_with("A repeating task repeats from its start"));
+}
+
+#[test]
+fn an_event_on_its_calendars_defaults_keeps_their_other_reminders() {
+    let s = store()
+        .object("a", "Calendar", json!({"id": "work", "name": "Work", "sortOrder": 9, "defaultAlertsWithTime": {
+            "d1": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": "-PT10M"}, "action": "display"},
+            "d2": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": "-PT1H"}, "action": "email"}}}))
+        .object("a", "CalendarEvent", json!({"id": "standup", "@type": "Event", "calendarIds": {"work": true}, "title": "Standup",
+            "timeZone": "UTC", "start": "2026-11-26T09:00:00", "duration": "PT15M", "useDefaultAlerts": true}));
+    let (c, h) = context(&s, Actions::Ask, true);
+    assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/standup", "reminders": [5]})).starts_with("Updated:"));
+    assert!(h.asked().last().unwrap().description.ends_with("reminders → 5 minutes before (keeps 1 other reminder, at a set time, by email or in another form)"));
+    let p = s.calls("CalendarEvent/set")[0]["update"]["standup"].clone();
+    assert_eq!(p["useDefaultAlerts"], false);
+    let alerts = p["alerts"].as_object().unwrap();
+    assert_eq!(alerts.len(), 2);
+    assert!(alerts.keys().all(|k| k != "d1" && k != "d2"));
+    assert!(alerts.values().any(|a| a["action"] == "email" && a["trigger"]["offset"] == "-PT1H"));
+    assert!(alerts.values().any(|a| a["trigger"]["offset"] == "-PT5M"));
 }
 
 #[test]
