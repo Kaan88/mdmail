@@ -51,8 +51,8 @@ workflow builds it from the tag and signs it when the Authenticode secrets are s
   `dontcreatekey`, so setup creates nothing there; only the uninstaller acts on them.
 - A silent install (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`) shows nothing, starts nothing and
   exits 0. Interactive installs offer "Start mdmail" at the end.
-- A license page appears only when the repository has a `LICENSE` (or `LICENSE.txt`) file at its
-  root; there is none today, so there is no page. Choosing a license is the owner's decision.
+- The license page shows the repository's `LICENSE` (AGPL-3.0-only), which is also installed next to
+  the program. A silent install, as Hub runs it, shows no page.
 
 ## What it does not do
 

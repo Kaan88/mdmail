@@ -64,7 +64,7 @@
 #endif
 ; the exe before the rename (see the header)
 #define OldExe "barbican.exe"
-; Only when the repository has a license file. None is chosen here: that is the owner's decision.
+; The license page and the installed copy: the repository's LICENSE (AGPL-3.0-only).
 #define LicenseSource ""
 #if FileExists(SourcePath + "..\..\LICENSE")
   #define LicenseSource "..\..\LICENSE"

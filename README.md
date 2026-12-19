@@ -130,3 +130,8 @@ To build with Servo, add `--features servo-reader` and build the engine library 
 - [CHANGELOG.md](CHANGELOG.md): what changed in each release.
 - [docs/AI-AGENT.md](docs/AI-AGENT.md): what the AI assistant can and can't do.
 - [ROADMAP.md](ROADMAP.md) and [GAPS.md](GAPS.md): what's planned and what's still missing.
+
+## License
+
+[AGPL-3.0-only](LICENSE). Parts are derived from [Bulwark Webmail](https://github.com/bulwarkmail/webmail);
+see [NOTICE.md](NOTICE.md).
