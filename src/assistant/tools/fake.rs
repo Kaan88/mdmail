@@ -117,25 +117,18 @@ fn pointer(path: &str) -> Vec<String> {
 
 fn patch(e: &mut Value, path: &str, value: &Value) {
     let parts = pointer(path);
-    match parts.as_slice() {
-        [a] => {
-            if value.is_null() {
-                e.as_object_mut().unwrap().remove(a);
-            } else {
-                e[a] = value.clone();
-            }
+    let (last, parents) = parts.split_last().expect("fake: an empty patch path");
+    let mut at = e;
+    for part in parents {
+        if at[part].is_null() {
+            at[part] = Value::Object(Map::new());
         }
-        [a, b] => {
-            if e[a].is_null() {
-                e[a] = Value::Object(Map::new());
-            }
-            if value.is_null() {
-                e[a].as_object_mut().unwrap().remove(b);
-            } else {
-                e[a][b] = value.clone();
-            }
-        }
-        other => panic!("fake: a patch path of {} parts", other.len()),
+        at = &mut at[part];
+    }
+    if value.is_null() {
+        at.as_object_mut().unwrap().remove(last);
+    } else {
+        at[last] = value.clone();
     }
 }
 
@@ -157,10 +150,23 @@ fn create_rows(rows: &mut Vec<Value>, args: &Value, prefix: &str) -> Map<String,
 fn set_rows(rows: &mut Vec<Value>, args: &Value, prefix: &str) -> Value {
     let created = create_rows(rows, args, prefix);
     let mut updated = Map::new();
+    let mut not_updated = Map::new();
     let mut destroyed = Vec::new();
     for (key, fields) in args["update"].as_object().into_iter().flatten() {
         if let Some(row) = rows.iter_mut().find(|r| r["id"] == key.as_str()) {
-            for (path, value) in fields.as_object().into_iter().flatten() { patch(row, path, value); }
+            // RFC 8620 5.3: a path whose parent the record does not have is an invalidPatch. Only
+            // contact cards are held to it here; mailbox metadata paths rely on Stalwart's leniency.
+            let fields = fields.as_object().cloned().unwrap_or_default();
+            let orphan = fields.keys().filter(|_| prefix == "ct").find(|path| {
+                let parts = pointer(path);
+                let mut at = &*row;
+                parts[..parts.len() - 1].iter().any(|part| { at = &at[part.as_str()]; !at.is_object() })
+            });
+            if let Some(path) = orphan {
+                not_updated.insert(key.clone(), json!({"type": "invalidPatch", "properties": [path]}));
+                continue;
+            }
+            for (path, value) in &fields { patch(row, path, value); }
             updated.insert(key.clone(), Value::Null);
         }
     }
@@ -169,7 +175,8 @@ fn set_rows(rows: &mut Vec<Value>, args: &Value, prefix: &str) -> Value {
         rows.retain(|row| row["id"] != *key);
         if before != rows.len() { destroyed.push(key.clone()); }
     }
-    json!({"accountId": args["accountId"], "created": created, "updated": updated, "destroyed": destroyed})
+    json!({"accountId": args["accountId"], "created": created, "updated": updated, "notUpdated": not_updated,
+        "destroyed": destroyed, "newState": "s1"})
 }
 
 impl Store {
@@ -283,6 +290,12 @@ impl Store {
 
     pub fn email_of(&self, account: &str, id: &str) -> Value {
         self.emails(account).into_iter().find(|e| e["id"] == id).unwrap_or(Value::Null)
+    }
+
+    /// The stored objects of one kind (`ContactCard`, `CalendarEvent`, ...).
+    pub fn objects(&self, account: &str, kind: &str) -> Vec<Value> {
+        self.inner.lock().unwrap().accounts.iter().find(|a| a.id == account)
+            .and_then(|a| a.objects.get(kind).cloned()).unwrap_or_default()
     }
 
     pub fn mailboxes(&self, account: &str) -> Vec<Value> {
@@ -584,10 +597,11 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
                 let ids: Vec<_> = rows.iter().skip(position).take(limit).map(|r| &r["id"]).collect();
                 json!([name, {"accountId": account, "position": position, "total": rows.len(), "ids": ids}, id])
             }
-            "ContactCard/set" | "CalendarEvent/set" => {
+            "ContactCard/set" | "CalendarEvent/set" | "Calendar/set" => {
                 let kind = name.split_once('/').unwrap().0;
                 let rows = state.account_mut(&account).objects.entry(kind.into()).or_default();
-                json!([name, set_rows(rows, args, if kind == "ContactCard" { "ct" } else { "ev" }), id])
+                let prefix = match kind { "ContactCard" => "ct", "Calendar" => "cal", _ => "ev" };
+                json!([name, set_rows(rows, args, prefix), id])
             }
             "blob/download" => {
                 let blob = state.blobs.get(args["blobId"].as_str().unwrap_or("")).cloned();
