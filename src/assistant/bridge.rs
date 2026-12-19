@@ -278,7 +278,7 @@ mod tests {
         let lines: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "mdmail");
         assert_eq!(lines[0]["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 49);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), tools::tools_for(&settings).len());
         assert_eq!(lines[2]["id"], 2);
         assert!(lines[2]["result"]["content"][0]["text"].as_str().unwrap().contains("skipped"));
         assert_eq!(lines[3]["error"]["code"], -32601);
