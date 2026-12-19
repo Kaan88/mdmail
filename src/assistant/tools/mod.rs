@@ -704,6 +704,7 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
                 // an outsider's bytes go into the user's Files
                 || tool.name == "save_attachment_to_files"
                 // a calendar change that emails other people (invitations, answers) or changes guests
+                // a tool's `describe` can ask for this (removing contact entries, an import)
                 || args["_alwaysAsk"] == true,
             name: tool.name,
             account: matches!(tool.name, "send_message" | "save_draft" | "open_compose" | "trust_sender" | "unsubscribe")
