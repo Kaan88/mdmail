@@ -843,6 +843,8 @@ pub fn add_attendees(have: &mut Vec<Person>, people: Vec<Person>, organizer: Opt
 pub fn parse_person(t: &str) -> Option<Person> {
     let t = t.trim();
     if let (Some(l), Some(r)) = (t.rfind('<'), t.rfind('>')) {
+        // "a>b<c": the brackets are the wrong way round, so there is no address between them
+        if r < l { return None; }
         let email = t[l + 1..r].trim();
         return EMAIL_OK(email).then(|| Person { name: t[..l].trim().trim_matches('"').to_string(), email: email.to_string() });
     }

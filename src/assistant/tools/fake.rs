@@ -31,7 +31,7 @@ pub struct State {
 
 impl State {
     fn account_mut(&mut self, id: &str) -> &mut Account {
-        self.accounts.iter_mut().find(|a| a.id == id).unwrap_or_else(|| panic!("fake: no account {id}"))
+        self.accounts.iter_mut().find(|a| a.id == id).expect("fake: the test names an account the store does not have")
     }
 }
 
@@ -99,6 +99,8 @@ fn matches(e: &Value, f: &Value) -> bool {
             "after" => date_of(e) >= lower(v),
             "before" => date_of(e) < lower(v),
             "hasAttachment" => e["attachments"].as_array().map(|a| !a.is_empty()).unwrap_or(false) == v.as_bool().unwrap_or(true),
+            // only the Message-ID lookups of the send journal
+            "header" => lower(&v[0]) == "message-id" && e["messageId"].as_array().is_some_and(|ids| ids.iter().any(|id| *id == v[1])),
             other => panic!("fake: the filter {other} is not implemented"),
         };
         if !ok {
@@ -115,25 +117,18 @@ fn pointer(path: &str) -> Vec<String> {
 
 fn patch(e: &mut Value, path: &str, value: &Value) {
     let parts = pointer(path);
-    match parts.as_slice() {
-        [a] => {
-            if value.is_null() {
-                e.as_object_mut().unwrap().remove(a);
-            } else {
-                e[a] = value.clone();
-            }
+    let (last, parents) = parts.split_last().expect("fake: an empty patch path");
+    let mut at = e;
+    for part in parents {
+        if at[part].is_null() {
+            at[part] = Value::Object(Map::new());
         }
-        [a, b] => {
-            if e[a].is_null() {
-                e[a] = Value::Object(Map::new());
-            }
-            if value.is_null() {
-                e[a].as_object_mut().unwrap().remove(b);
-            } else {
-                e[a][b] = value.clone();
-            }
-        }
-        other => panic!("fake: a patch path of {} parts", other.len()),
+        at = &mut at[part];
+    }
+    if value.is_null() {
+        at.as_object_mut().unwrap().remove(last);
+    } else {
+        at[last] = value.clone();
     }
 }
 
@@ -155,10 +150,23 @@ fn create_rows(rows: &mut Vec<Value>, args: &Value, prefix: &str) -> Map<String,
 fn set_rows(rows: &mut Vec<Value>, args: &Value, prefix: &str) -> Value {
     let created = create_rows(rows, args, prefix);
     let mut updated = Map::new();
+    let mut not_updated = Map::new();
     let mut destroyed = Vec::new();
     for (key, fields) in args["update"].as_object().into_iter().flatten() {
         if let Some(row) = rows.iter_mut().find(|r| r["id"] == key.as_str()) {
-            for (path, value) in fields.as_object().into_iter().flatten() { patch(row, path, value); }
+            // RFC 8620 5.3: a path whose parent the record does not have is an invalidPatch. Only
+            // contact cards are held to it here; mailbox metadata paths rely on Stalwart's leniency.
+            let fields = fields.as_object().cloned().unwrap_or_default();
+            let orphan = fields.keys().filter(|_| prefix == "ct").find(|path| {
+                let parts = pointer(path);
+                let mut at = &*row;
+                parts[..parts.len() - 1].iter().any(|part| { at = &at[part.as_str()]; !at.is_object() })
+            });
+            if let Some(path) = orphan {
+                not_updated.insert(key.clone(), json!({"type": "invalidPatch", "properties": [path]}));
+                continue;
+            }
+            for (path, value) in &fields { patch(row, path, value); }
             updated.insert(key.clone(), Value::Null);
         }
     }
@@ -167,7 +175,8 @@ fn set_rows(rows: &mut Vec<Value>, args: &Value, prefix: &str) -> Value {
         rows.retain(|row| row["id"] != *key);
         if before != rows.len() { destroyed.push(key.clone()); }
     }
-    json!({"accountId": args["accountId"], "created": created, "updated": updated, "destroyed": destroyed})
+    json!({"accountId": args["accountId"], "created": created, "updated": updated, "notUpdated": not_updated,
+        "destroyed": destroyed, "newState": "s1"})
 }
 
 impl Store {
@@ -193,6 +202,12 @@ impl Store {
     pub fn identity(self, account: &str, i: Value) -> Store {
         self.inner.lock().unwrap().account_mut(account).identities.push(i);
         self
+    }
+
+    /// The user edits identity `id` (its name, its Bcc) while the store is in use.
+    pub fn edit_identity(&self, account: &str, id: &str, edit: impl FnOnce(&mut Value)) {
+        let mut state = self.inner.lock().unwrap();
+        if let Some(identity) = state.account_mut(account).identities.iter_mut().find(|i| i["id"] == id) { edit(identity); }
     }
 
     pub fn object(self, account: &str, kind: &str, value: Value) -> Store {
@@ -241,6 +256,7 @@ impl Store {
                 ("AddressBook", "urn:ietf:params:jmap:contacts"),
                 ("Calendar", "urn:ietf:params:jmap:calendars"),
                 ("x:MaskedEmail", "urn:stalwart:jmap"),
+                ("FileNode", "urn:ietf:params:jmap:filenode"),
             ] {
                 if a.objects.contains_key(kind) {
                     caps[cap] = json!({});
@@ -274,6 +290,12 @@ impl Store {
 
     pub fn email_of(&self, account: &str, id: &str) -> Value {
         self.emails(account).into_iter().find(|e| e["id"] == id).unwrap_or(Value::Null)
+    }
+
+    /// The stored objects of one kind (`ContactCard`, `CalendarEvent`, ...).
+    pub fn objects(&self, account: &str, kind: &str) -> Vec<Value> {
+        self.inner.lock().unwrap().accounts.iter().find(|a| a.id == account)
+            .and_then(|a| a.objects.get(kind).cloned()).unwrap_or_default()
     }
 
     pub fn mailboxes(&self, account: &str) -> Vec<Value> {
@@ -361,6 +383,37 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
                     list.sort_by(|a, b| lower(&a["name"]).cmp(&lower(&b["name"])));
                 }
                 let missing: Vec<_> = wanted.iter().flatten().filter(|i| !list.iter().any(|m| m["id"] == **i)).collect();
+                // a message the tools created lists its blob parts as a server would
+                for entry in list.iter_mut().filter(|e| kind == "Email" && e.get("attachments").is_none() && e["bodyStructure"].is_object()) {
+                    let mut found = Vec::new();
+                    let mut queue = vec![entry["bodyStructure"].clone()];
+                    while let Some(part) = queue.pop() {
+                        if let Some(children) = part["subParts"].as_array() { queue.extend(children.iter().rev().cloned()); }
+                        if part["blobId"].is_string() { found.push(part); }
+                    }
+                    entry["attachments"] = json!(found);
+                }
+                // headers the tools set as `header:Name:asText` read back as raw headers
+                for entry in list.iter_mut().filter(|e| kind == "Email" && e["headers"].is_null()) {
+                    let headers: Vec<Value> = entry.as_object().unwrap().iter().filter_map(|(key, value)| {
+                        let name = key.strip_prefix("header:")?.split(':').next()?;
+                        Some(json!({"name": name, "value": value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string())}))
+                    }).collect();
+                    entry["headers"] = json!(headers);
+                }
+                for entry in list.iter_mut().filter(|e| kind == "Email" && e["textBody"].is_null() && e["bodyStructure"].is_object()) {
+                    let mut text = Vec::new();
+                    let mut html = Vec::new();
+                    let mut queue = vec![entry["bodyStructure"].clone()];
+                    while let Some(part) = queue.pop() {
+                        if let Some(children) = part["subParts"].as_array() { queue.extend(children.iter().rev().cloned()); }
+                        if part["partId"].is_string() {
+                            if part["type"] == "text/html" { html.push(part) } else { text.push(part) }
+                        }
+                    }
+                    entry["htmlBody"] = json!(if html.is_empty() { text.clone() } else { html });
+                    entry["textBody"] = json!(text);
+                }
                 if let Some(properties) = args["properties"].as_array() {
                     for entry in &mut list {
                         entry.as_object_mut().unwrap().retain(|k, _| k == "id" || properties.iter().any(|p| p == k.as_str()));
@@ -424,7 +477,7 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
                         }
                     }
                 }
-                json!([name, {"accountId": account, "created": created, "updated": updated, "destroyed": destroyed, "notUpdated": not_updated, "notDestroyed": not_destroyed}, id])
+                json!([name, {"accountId": account, "created": created, "updated": updated, "destroyed": destroyed, "notUpdated": not_updated, "notDestroyed": not_destroyed, "newState": "s1"}, id])
             }
             "Mailbox/set" => {
                 let acc = state.account_mut(&account);
@@ -450,7 +503,85 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
                 let rows = state.account_mut(&account).objects.entry("x:MaskedEmail".into()).or_default();
                 json!([name, set_rows(rows, args, "masked"), id])
             }
-            "EmailSubmission/set" => json!([name, {"accountId": account, "created": {"s": {"id": "submission1"}}}, id]),
+            "EmailSubmission/set" => {
+                // A held submission (HOLDFOR) stays pending; any other is final at once. The
+                // message moves as `onSuccessUpdateEmail` says, as on a server.
+                let earlier = out.clone();
+                let acc = state.account_mut(&account);
+                let mut created = Map::new();
+                let mut moves = Vec::new();
+                for (key, item) in args["create"].as_object().into_iter().flatten() {
+                    let mut row = item.clone();
+                    if let Some(reference) = row["emailId"].as_str().and_then(|r| r.strip_prefix('#')) {
+                        row["emailId"] = earlier.iter().find_map(|r: &Value| r[1]["created"][reference]["id"].as_str().map(|s| json!(s))).unwrap_or(Value::Null);
+                    }
+                    let subs = acc.objects.entry("EmailSubmission".into()).or_default();
+                    let sid = format!("submission{}", subs.len() + 1);
+                    let hold = row["envelope"]["mailFrom"]["parameters"]["HOLDFOR"].as_str().and_then(|s| s.parse::<i64>().ok());
+                    row["id"] = json!(sid);
+                    row["undoStatus"] = json!(if hold.is_some() { "pending" } else { "final" });
+                    row["sendAt"] = json!(chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp() + hold.unwrap_or(0), 0).unwrap().to_rfc3339());
+                    if let Some(patch) = args["onSuccessUpdateEmail"].get(format!("#{key}")) { moves.push((row["emailId"].clone(), patch.clone())); }
+                    subs.push(row);
+                    created.insert(key.clone(), json!({"id": sid}));
+                }
+                let mut updated = Map::new();
+                let mut not_updated = Map::new();
+                for (sid, fields) in args["update"].as_object().into_iter().flatten() {
+                    let subs = acc.objects.entry("EmailSubmission".into()).or_default();
+                    match subs.iter_mut().find(|s| s["id"] == sid.as_str()) {
+                        Some(s) if s["undoStatus"] == "pending" => {
+                            for (path, value) in fields.as_object().into_iter().flatten() { patch(s, path, value); }
+                            updated.insert(sid.clone(), Value::Null);
+                        }
+                        Some(_) => { not_updated.insert(sid.clone(), json!({"type": "cannotUnsend"})); }
+                        None => { not_updated.insert(sid.clone(), json!({"type": "notFound"})); }
+                    }
+                }
+                let gone: Vec<Value> = args["destroy"].as_array().cloned().unwrap_or_default();
+                acc.objects.entry("EmailSubmission".into()).or_default().retain(|s| !gone.contains(&s["id"]));
+                for (email, fields) in moves {
+                    if let Some(e) = acc.emails.iter_mut().find(|e| e["id"] == email) {
+                        for (path, value) in fields.as_object().into_iter().flatten() { patch(e, path, value); }
+                    }
+                }
+                json!([name, {"accountId": account, "created": created, "updated": updated, "notUpdated": not_updated,
+                    "destroyed": gone, "newState": "ss1"}, id])
+            }
+            "EmailSubmission/get" | "EmailSubmission/query" => {
+                let subs = state.account_mut(&account).objects.entry("EmailSubmission".into()).or_default().clone();
+                let ids: Option<Vec<Value>> = match args.get("#ids") {
+                    Some(reference) => out.iter().find(|r: &&Value| r[2] == reference["resultOf"]).and_then(|r| r[1]["ids"].as_array().cloned()),
+                    None => args["ids"].as_array().cloned(),
+                };
+                let filter = &args["filter"];
+                let listed: Vec<Value> = subs.into_iter().filter(|s| match &ids {
+                    Some(ids) if name.ends_with("/get") => ids.contains(&s["id"]),
+                    _ => (filter["undoStatus"].is_null() || s["undoStatus"] == filter["undoStatus"])
+                        && filter["emailIds"].as_array().is_none_or(|emails| emails.contains(&s["emailId"])),
+                }).collect();
+                if name.ends_with("/get") {
+                    json!([name, {"accountId": account, "state": "ss1", "list": listed}, id])
+                } else {
+                    let ids: Vec<Value> = listed.iter().map(|s| s["id"].clone()).collect();
+                    json!([name, {"accountId": account, "position": 0, "total": ids.len(), "ids": ids}, id])
+                }
+            }
+            "FileNode/get" => {
+                let rows = state.account_mut(&account).objects.entry("FileNode".into()).or_default();
+                let list: Vec<_> = rows.iter().filter(|v| args["ids"].as_array().is_none_or(|ids| ids.contains(&v["id"]))).cloned().collect();
+                json!([name, {"accountId": account, "state": "f1", "list": list}, id])
+            }
+            "Blob/copy" => {
+                let copied: Map<String, Value> = args["blobIds"].as_array().into_iter().flatten().filter_map(|blob| {
+                    let blob = blob.as_str()?;
+                    let data = state.blobs.get(blob).cloned()?;
+                    let copy = format!("{blob}-copy");
+                    state.blobs.insert(copy.clone(), data);
+                    Some((blob.to_owned(), json!(copy)))
+                }).collect();
+                json!([name, {"fromAccountId": args["fromAccountId"], "accountId": account, "copied": copied}, id])
+            }
             "AddressBook/get" | "ContactCard/get" | "Calendar/get" | "CalendarEvent/get" => {
                 let kind = name.split_once('/').unwrap().0;
                 let acc = state.account_mut(&account);
@@ -466,10 +597,11 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
                 let ids: Vec<_> = rows.iter().skip(position).take(limit).map(|r| &r["id"]).collect();
                 json!([name, {"accountId": account, "position": position, "total": rows.len(), "ids": ids}, id])
             }
-            "ContactCard/set" | "CalendarEvent/set" => {
+            "ContactCard/set" | "CalendarEvent/set" | "Calendar/set" => {
                 let kind = name.split_once('/').unwrap().0;
                 let rows = state.account_mut(&account).objects.entry(kind.into()).or_default();
-                json!([name, set_rows(rows, args, if kind == "ContactCard" { "ct" } else { "ev" }), id])
+                let prefix = match kind { "ContactCard" => "ct", "Calendar" => "cal", _ => "ev" };
+                json!([name, set_rows(rows, args, prefix), id])
             }
             "blob/download" => {
                 let blob = state.blobs.get(args["blobId"].as_str().unwrap_or("")).cloned();

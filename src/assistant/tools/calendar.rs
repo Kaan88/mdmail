@@ -7,6 +7,11 @@ use chrono_tz::Tz;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
+mod events;
+mod manage;
+#[cfg(test)]
+mod tests;
+
 const GET: &str = "CalendarEvent/get";
 const SET: &str = "CalendarEvent/set";
 const LIMIT: usize = 300;
@@ -26,13 +31,17 @@ const TASK_REMINDERS: &str = "Reminders as whole minutes before the due time, fo
 const UPDATE_REMINDERS: &str = "Set the item's reminders to these, as whole minutes before an event's start or a task's due time (0 = at that time, 1440 = a day before); [] removes them; leave out to keep them. Reminders listed under otherReminders (a set time, email) stay. A task needs a due date to have a reminder.";
 const UPDATE_EVENT_REMINDERS: &str = "Set the event's reminders to these, as whole minutes before its start (0 = at the start, 1440 = a day before); [] removes them; leave out to keep them. Reminders listed under otherReminders (a set time, email) stay.";
 
-const LOOKUP_CALENDAR: &str = "Only to find the item: the calendar or task list it is in now. This never moves it; use moveTo for that.";
+const UPDATE_EVENT: &str = "Change an event by id: its fields, reminders, repeat, guests (events you organise) and calendar (moveTo). For a repeating event give occurrence (from list_events) with scope \"this\" to change one occurrence or \"all\" for the whole series; without occurrence the whole series changes. A change to a meeting you organise emails its guests unless notifyGuests is false; the user is then always asked first.";
+const DELETE_EVENT: &str = "Delete an event by id. A repeating event needs scope: \"this\" (one occurrence, give occurrence from list_events), \"following\" (that occurrence and the later ones) or \"all\" (the whole series). Deleting a meeting you organise emails its guests a cancellation. The user is always asked first.";
+const OCCURRENCE: &str = "Events only: one occurrence of a repeating event (the occurrence value from list_events).";
+
+const LOOKUP_CALENDAR: &str ="Only to find the item: the calendar or task list it is in now. This never moves it; use moveTo for that.";
 const MOVE_TO: &str = "Move the item to this calendar or task list (name or id from list_calendars), in the same account.";
 
 fn priority_param() -> Value { json!({"type": "string", "enum": PRIORITIES.map(|(n, _)| n), "description": "Tasks only."}) }
 fn status_param() -> Value { json!({"type": "string", "enum": STATUSES.map(|(n, _)| n), "description": "Tasks only."}) }
-fn repeat_param() -> Value { json!({"type": "string", "enum": REPEATS, "description": "Tasks only: repeat from the due date; never stops repeating. Needs due."}) }
-fn interval_param() -> Value { json!({"type": "integer", "description": "Tasks only, with repeat: every N days, weeks, months or years (default 1)."}) }
+fn repeat_param() -> Value { json!({"type": "string", "enum": REPEATS, "description": "How it repeats. A task repeats from its due date (it needs due) and never stops; an event can also take repeatOn, repeatMonthlyBy, repeatUntil and repeatCount. never stops it repeating."}) }
+fn interval_param() -> Value { json!({"type": "integer", "description": "With repeat: every N days, weeks, months or years (default 1)."}) }
 fn steps_param() -> Value {
     json!({"type": "array", "items": obj(json!({"title": str_(""), "done": bool_("")}), &["title"]),
         "description": "Tasks only: the task's checklist, replacing the steps it has; [] removes them."})
@@ -44,7 +53,7 @@ pub(super) fn describe_event_only(def: &mut crate::assistant::ToolDef) {
     match def.name.as_str() {
         "list_calendars" => def.description = "List event calendars.".into(),
         "update_calendar_item" => {
-            def.description = "Change an event by id, including its reminders. Changes to a recurring event affect the entire series.".into();
+            def.description = UPDATE_EVENT.into();
             if let Some(properties) = def.parameters["properties"].as_object_mut() {
                 for key in TASK_ONLY { properties.remove(key); }
                 properties.insert("reminders".into(), reminders_param(UPDATE_EVENT_REMINDERS));
@@ -54,7 +63,7 @@ pub(super) fn describe_event_only(def: &mut crate::assistant::ToolDef) {
                 for key in EVENT_ONLY { properties.insert(key.into(), if key == "allDay" { bool_("") } else { str_("") }); }
             }
         }
-        "delete_calendar_item" => def.description = "Delete an event by id. A recurring event deletes the whole series. The user is always asked first.".into(),
+        "delete_calendar_item" => def.description = DELETE_EVENT.into(),
         _ => {}
     }
 }
@@ -73,19 +82,33 @@ pub(super) fn tools() -> Vec<Tool> {
         risk, describe: Some(describe), timeout_ms: Some(15_000),
         ..read(name, description, parameters, run)
     };
-    vec![
+    // the event editor's fields, on create_event and update_calendar_item
+    let event_params = |mut params: Value, guests: &[(&str, &str)]| {
+        if let Some(m) = params["properties"].as_object_mut() {
+            m.extend(events::field_params());
+            m.extend(events::repeat_params());
+            m.insert("repeat".into(), repeat_param());
+            m.insert("repeatInterval".into(), interval_param());
+            for (key, text) in guests { m.insert((*key).into(), events::guest_list(text)); }
+            m.insert("notifyGuests".into(), events::notify_param());
+        }
+        params
+    };
+    let mut tools = vec![
         read("list_calendars", "List calendars and whether they take events or tasks.", obj(json!({}), &[]), list),
-        read("list_events", "List calendar events between two ISO 8601 dates or times, defaulting to the next 7 days. Each event lists its reminders as minutes before its start.",
+        read("list_events", "List calendar events between two ISO 8601 dates or times, defaulting to the next 7 days. Each event lists its reminders as minutes before its start; a repeating event lists each occurrence under the series' id with its occurrence value; a meeting lists its organiser, guests and their answers.",
             obj(json!({"from": p(), "to": p(), "calendar": p(), "text": str_("Match title, place or notes.")}), &[]), events),
         read("list_tasks", "List tasks (to-dos) with ids: due date, start, status, priority, repeat, steps, parent task id (for a subtask) and reminders (minutes before the due time). Filter by list, due dates, text or parent task.",
             obj(json!({"includeCompleted": bool_(""), "calendar": str_("Only tasks in this list (name or id)."),
                 "from": str_("Only tasks due at or after this ISO 8601 date or time."), "to": str_("Only tasks due before this ISO 8601 date or time."),
                 "text": str_("Match title, notes or steps."), "parent": str_("Only the subtasks of this task id.")}), &[]), tasks),
         Tool {
-            details: Some(|a| a["description"].as_str().filter(|text| !text.is_empty()).map(str::to_owned)),
-            ..action("create_event", "Add an event using ISO 8601 local times, or dates with allDay true, optionally with reminders.",
-            obj(json!({"title": p(), "start": p(), "end": p(), "allDay": bool_(""), "location": p(),
-                "description": p(), "calendar": p(), "reminders": reminders_param(EVENT_REMINDERS)}), &["title", "start"]), Risk::Change, describe_event, create)
+            details: Some(|a| a["description"].as_str().filter(|text| !text.is_empty()).map(events::details_text)),
+            ..action("create_event", "Add an event using ISO 8601 local times, or dates with allDay true, optionally with reminders, a repeat rule, guests (they are emailed invitations, and the user is always asked first), a time zone, meeting link, show as, privacy and colour.",
+            event_params(obj(json!({"title": p(), "start": p(), "end": p(), "allDay": bool_(""), "location": p(),
+                "description": p(), "calendar": p(), "reminders": reminders_param(EVENT_REMINDERS)}), &["title", "start"]),
+                &[("guests", "Guests to invite by email address, such as [\"ann@example.com\"] or [\"Ann Lee <ann@example.com>\"]; you organise the meeting.")]),
+            Risk::Change, describe_event, create)
         },
         action("create_task", "Add a task, optionally with a due date or time and start in ISO 8601, priority, status, repeat, steps and reminders before it is due, or as a subtask of another task.",
             obj(json!({"title": p(), "due": p(), "start": str_("When work on it starts (ISO 8601)."), "description": p(),
@@ -94,21 +117,29 @@ pub(super) fn tools() -> Vec<Tool> {
                 "parent": str_("Make it a subtask of this task id; it goes in the parent's list."),
                 "reminders": reminders_param(TASK_REMINDERS)}), &["title"]),
             Risk::Change, describe_task, create),
-        action("update_calendar_item", "Change an event or task by id. Fields for one kind only are refused for the other. Changes to a recurring event affect the entire series.",
-            obj(json!({"id": p(), "calendar": str_(LOOKUP_CALENDAR), "moveTo": str_(MOVE_TO), "title": p(),
+        Tool { details: Some(update_details as fn(&Value) -> Option<String>), ..action("update_calendar_item", "Change an event or task by id. Fields for one kind only are refused for the other. For a repeating event give occurrence (from list_events) with scope \"this\" to change one occurrence or \"all\" for the whole series; without occurrence the whole series changes. A change to a meeting you organise emails its guests unless notifyGuests is false; the user is then always asked first.",
+            event_params(obj(json!({"id": p(), "calendar": str_(LOOKUP_CALENDAR), "moveTo": str_(MOVE_TO), "title": p(),
+                "occurrence": str_(OCCURRENCE), "scope": json!({"type": "string", "enum": ["this", "all"], "description": "Events only, with occurrence: change that occurrence only (this) or the whole series (all)."}),
                 "start": str_("New start (ISO 8601); for a task, when work on it starts (empty clears)."),
                 "end": str_("Events only."), "allDay": bool_("Events only."), "location": str_("Events only."),
                 "due": str_("Tasks only (ISO 8601; empty clears)."), "description": p(), "completed": bool_("Tasks only."),
                 "status": status_param(), "priority": priority_param(), "repeat": repeat_param(), "repeatInterval": interval_param(),
                 "steps": steps_param(), "parent": str_("Tasks only: make it a subtask of this task id (in the same list), or \"\" to make it a top-level task."),
                 "reminders": reminders_param(UPDATE_REMINDERS)}), &["id"]),
-            Risk::Change, describe_update, update),
+                &[("addGuests", "Events you organise: invite these people by email address."),
+                    ("removeGuests", "Events you organise: take these guests off (by email address).")]),
+            Risk::Change, describe_update, update) },
         Tool {
             confirm_label: Some(|_| Some("Delete".into())),
-            ..action("delete_calendar_item", "Delete an event or task by id. A recurring event deletes the whole series. The user is always asked first.",
-                obj(json!({"id": p(), "calendar": str_(LOOKUP_CALENDAR)}), &["id"]), Risk::Confirm, describe_delete, delete)
+            ..action("delete_calendar_item", "Delete an event or task by id. A repeating event needs scope: \"this\" (one occurrence, give occurrence from list_events), \"following\" (that occurrence and the later ones) or \"all\" (the whole series); a repeating task is deleted whole. Deleting a meeting you organise emails its guests a cancellation. The user is always asked first.",
+                obj(json!({"id": p(), "calendar": str_(LOOKUP_CALENDAR), "occurrence": str_(OCCURRENCE),
+                    "scope": json!({"type": "string", "enum": ["this", "following", "all"], "description": "Repeating events only: which occurrences go."})}), &["id"]),
+                Risk::Confirm, describe_delete, delete)
         },
-    ]
+    ];
+    tools.extend(events::tools());
+    tools.extend(manage::tools());
+    tools
 }
 
 fn calendars(t: &Target, ctx: &Ctx) -> Result<Vec<Value>, String> {
@@ -138,7 +169,7 @@ fn list(_: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let tasks = ctx.tasks_enabled();
     for t in records::targets(ctx, cal::CAL) {
         list.extend(calendars(&t, ctx)?.into_iter().filter(|c| tasks || supports(c, false)).map(|c| json!({
-            "id": records::id(&t, str_arg(&c, "id")), "name": c["name"], "type": "jmap",
+            "id": records::id(&t, str_arg(&c, "id")), "name": c["name"], "type": "jmap", "color": c["color"], "isDefault": c["isDefault"] == true,
             "readOnly": !writable(&t, &c), "disabled": disabled(&c),
             "supportsEvents": supports(&c, false), "supportsTasks": tasks && supports(&c, true)
         })));
@@ -192,10 +223,11 @@ fn date_value(t: NaiveDateTime, all_day: bool, zone: Tz) -> Value {
     else { json!(utc(t, zone).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)) }
 }
 
+/// A series: rules, or occurrences of its own. A detached occurrence on its own (a recurrenceId
+/// without rules) is one event, deleted and changed as such.
 fn recurring(e: &Value) -> bool {
     !recur::rules(e).is_empty()
         || e["recurrenceOverrides"].as_object().is_some_and(|v| !v.is_empty())
-        || e["recurrenceId"].is_string()
 }
 
 /// A task as the Tasks list shows it: a repeating one as its next open occurrence (that due date
@@ -205,7 +237,7 @@ fn listed(e: &Value) -> Value {
 }
 
 fn item(t: &Target, e: &Value, calendar: &Value, occurrence: Option<&recur::Occurrence>, user: Tz,
-    redactor: &super::super::redact::Redactor) -> Value {
+    redactor: &super::super::redact::Redactor, me: &dyn Fn() -> Vec<String>) -> Value {
     let task = cal::is_task(e);
     let all_day = e["showWithoutTime"] == true;
     let zone = item_tz(e, user);
@@ -246,6 +278,19 @@ fn item(t: &Target, e: &Value, calendar: &Value, occurrence: Option<&recur::Occu
         if !steps.is_empty() { row["steps"] = json!(steps.iter().map(|(t, d)| json!({"title": t, "done": d})).collect::<Vec<_>>()); }
     } else {
         row["allDay"] = json!(all_day);
+        // the occurrence as the editor opens it: its own guests, link, colour
+        let rid = occurrence.and_then(|o| o.rid.as_deref());
+        let view = rid.map_or_else(|| e.clone(), |r| crate::cal_editor::occurrence_event(e, r));
+        if let Some(r) = rid { row["occurrence"] = json!(r); }
+        if let Some(rule) = recur::rules(e).first() { row["repeat"] = json!(recur::Rule::parse(rule).summary()); }
+        if !all_day { if let Some(z) = e["timeZone"].as_str() { row["timeZone"] = json!(z); } }
+        let link = crate::cal_editor::meeting_link_of(&view);
+        if !link.is_empty() { row["meetingLink"] = json!(events::shown(&link)); }
+        if view["freeBusyStatus"] == "free" { row["showAs"] = json!("free"); }
+        if let Some(p) = e["privacy"].as_str().filter(|p| *p != "public") { row["privacy"] = json!(p); }
+        if let Some(c) = view["color"].as_str() { row["color"] = json!(events::color_name(c)); }
+        if view["status"] == "cancelled" { row["cancelled"] = json!(true); }
+        if view["participants"].as_object().is_some_and(|p| !p.is_empty()) { events::guest_fields(&mut row, &view, &me()); }
     }
     let (minutes, other) = reminders_of(e, calendar);
     if !minutes.is_empty() { row["reminders"] = json!(minutes); }
@@ -263,7 +308,7 @@ const PRIORITIES: [(&str, i64); 4] = [("none", 0), ("high", 1), ("normal", 5), (
 const REPEATS: [&str; 5] = ["never", "daily", "weekly", "monthly", "yearly"];
 const MAX_STEPS: usize = 100;
 /// Fields only one kind takes: given for the other, the change is refused, not dropped.
-const TASK_ONLY: [&str; 8] = ["due", "completed", "status", "priority", "repeat", "repeatInterval", "steps", "parent"];
+const TASK_ONLY: [&str; 6] = ["due", "completed", "status", "priority", "steps", "parent"];
 const EVENT_ONLY: [&str; 3] = ["end", "allDay", "location"];
 
 fn status_name(e: &Value) -> &'static str {
@@ -276,7 +321,9 @@ fn given<'a>(a: &'a Value, key: &str) -> Option<&'a Value> { a.get(key).filter(|
 
 /// Refuse fields the item's kind does not have, so the card and the write agree.
 fn refuse_other_kind(a: &Value, task: bool) -> Result<(), String> {
-    let wrong: Vec<&str> = (if task { &EVENT_ONLY[..] } else { &TASK_ONLY[..] }).iter().copied().filter(|k| given(a, k).is_some()).collect();
+    let event_only = EVENT_ONLY.iter().chain(&events::EVENT_EXTRAS).chain(&events::SCOPE_ARGS);
+    let wrong: Vec<&str> = if task { event_only.copied().filter(|k| given(a, k).is_some()).collect() }
+        else { TASK_ONLY.iter().copied().filter(|k| given(a, k).is_some()).collect() };
     if wrong.is_empty() { return Ok(()); }
     let (kind, other) = if task { ("a task", "events") } else { ("an event", "tasks") };
     let (verb, them) = if wrong.len() == 1 { ("applies", "it") } else { ("apply", "them") };
@@ -579,6 +626,9 @@ fn events(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         let calendars: Vec<_> = calendars(&t, ctx)?.into_iter().filter(|c| matches(&t, c, spec)).collect();
         named |= !calendars.is_empty();
         if calendars.iter().all(disabled) { continue; }
+        // the user's addresses are read only for a list with a meeting in it
+        let mine = std::cell::OnceCell::new();
+        let me = || mine.get_or_init(|| events::my_addresses(&t, ctx)).clone();
         for e in items(&t, ctx)?.into_iter().filter(|e| !cal::is_task(e)) {
             ctx.checkpoint()?;
             let Some(c) = calendars.iter().find(|c| !disabled(c) && in_calendar(&e, c)) else { continue; };
@@ -588,7 +638,7 @@ fn events(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
                 (absolute.0.with_timezone(&zone).naive_local(), absolute.1.with_timezone(&zone).naive_local())
             };
             for occ in recur::occurrences(&e, f, end) {
-                let row = item(&t, &e, c, Some(&occ), user, &redactor);
+                let row = item(&t, &e, c, Some(&occ), user, &redactor, &me);
                 if !filter.is_empty() && !["title", "location", "description"].iter().any(|k| str_arg(&row, k).to_lowercase().contains(&filter)) { continue; }
                 let start = if all_day { utc(occ.start, user) } else { utc(occ.start, zone) };
                 out.insert((start, seq), row);
@@ -643,7 +693,7 @@ fn tasks(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
                 let Some(due) = e["due"].as_str().and_then(wall).map(|d| utc(d, if all_day { user } else { item_tz(e, user) })) else { continue };
                 if from.is_some_and(|f| due < f) || to.is_some_and(|t| due >= t) { continue; }
             }
-            let mut row = item(&t, e, c, None, user, &redactor);
+            let mut row = item(&t, e, c, None, user, &redactor, &Vec::<String>::new);
             if !filter.is_empty() {
                 let steps = crate::cal_extra::task_steps(e).into_iter().map(|s| s.0.to_lowercase()).collect::<Vec<_>>();
                 if !["title", "description"].iter().any(|k| str_arg(&row, k).to_lowercase().contains(&filter))
@@ -684,9 +734,9 @@ fn describe_task(a: &mut Value, ctx: &Ctx) -> Result<String, String> { describe_
 fn describe_new(a: &mut Value, ctx: &Ctx, task: bool) -> Result<String, String> {
     require_tasks(ctx, task)?;
     let user = crate::vacation::user_tz();
-    let title = str_arg(a, "title").trim();
-    if title.is_empty() { return Err("Give it a title.".into()); }
     check_types(a)?;
+    let title = events::capped("title", str_arg(a, "title").trim())?;
+    if title.is_empty() { return Err("Give it a title.".into()); }
     refuse_other_kind(a, task)?;
     if task && given(a, "completed").is_some() {
         return Err("create_task takes status, not completed: give status (for example \"completed\") instead.".into());
@@ -709,7 +759,9 @@ fn describe_new(a: &mut Value, ctx: &Ctx, task: bool) -> Result<String, String> 
         let parent = (uid.to_owned(), str_arg(&p, "title").to_owned());
         (t, c, Some(parent))
     };
-    let label = str_arg(&c, "name");
+    // what reaches the card is shown as it is: no hidden, control or bidi characters
+    let label = events::shown(str_arg(&c, "name"));
+    let shown_title = events::shown(title);
     let mut e = json!({"@type": if task { "Task" } else { "Event" }, "title": title, "uid": cal::new_uid(),
         "calendarIds": {str_arg(&c, "id"): true}});
     if let Some(d) = a["description"].as_str() { e["description"] = json!(d); }
@@ -719,10 +771,10 @@ fn describe_new(a: &mut Value, ctx: &Ctx, task: bool) -> Result<String, String> 
     }
     let mut desc = if task {
         e["progress"] = json!("needs-action");
-        let mut parts = vec![format!("Add task “{title}” to {label}")];
+        let mut parts = vec![format!("Add task “{shown_title}” to {label}")];
         if let Some((uid, ptitle)) = &parent {
             e["relatedTo"] = crate::cal_extra::related_with_parent(&Value::Null, "", uid);
-            parts.push(format!("as a subtask of “{ptitle}”"));
+            parts.push(format!("as a subtask of “{}”", events::shown(ptitle)));
         }
         let due = str_arg(a, "due").trim();
         for (key, text) in [("due", due), ("start", str_arg(a, "start").trim())] {
@@ -745,23 +797,43 @@ fn describe_new(a: &mut Value, ctx: &Ctx, task: bool) -> Result<String, String> 
         parts.join(", ")
     } else {
         let all_day = a["allDay"] == true;
-        let start = requested_time(str_arg(a, "start"), user, user, all_day)?;
-        let end = a["end"].as_str().map(|s| requested_time(s, user, user, all_day)).transpose()?;
+        // times are read in the event's own zone when one is given (the editor's clock)
+        let zone = events::requested_zone(a, all_day)?;
+        let read = zone.unwrap_or(user);
+        let start = requested_time(str_arg(a, "start"), read, read, all_day)?;
+        let end = a["end"].as_str().map(|s| requested_time(s, read, read, all_day)).transpose()?;
         let elapsed = duration(start, end, all_day, None)?;
         e["start"] = json!(recur::fmt_local(start));
         e["duration"] = json!(recur::duration_string(elapsed.num_seconds()));
         e["showWithoutTime"] = json!(all_day);
-        if !all_day { e["timeZone"] = json!(user.name()); }
-        let place = str_arg(a, "location");
+        if !all_day { e["timeZone"] = json!(read.name()); }
+        let place = events::capped("location", str_arg(a, "location"))?;
         if !place.is_empty() { e["locations"] = location(place); }
         let end = start.checked_add_signed(elapsed).ok_or("Date range is too large.")?;
-        let place = if place.is_empty() { String::new() } else { format!(" at {place}") };
-        format!("Add event “{title}” in {label} on {start} – {end}{place}")
+        let place = if place.is_empty() { String::new() } else { format!(" at {}", events::shown(place)) };
+        let mut parts = vec![format!("Add event “{shown_title}” in {label} on {start} – {end}{place}")];
+        if let Some(z) = zone { parts.push(format!("time zone {}", z.name())); }
+        let mut extra = Map::new();
+        if let Some(Some(rule)) = events::event_rule(a, start)? {
+            parts.push(format!("repeats: {}", events::rule_patch(Some(rule), None, &mut extra)));
+        }
+        parts.extend(events::editor_fields(a, None, &mut extra)?.into_iter().map(|(k, v)| format!("{k} {v}")));
+        if let Some(fields) = e.as_object_mut() { fields.extend(extra); }
+        parts.join(", ")
     };
     if let Some(minutes) = reminders {
         let reserved = crate::cal_editor::reserved_alert_ids(std::slice::from_ref(&c), str_arg(&c, "id"), None);
         if let Some(fields) = e.as_object_mut() { fields.extend(alerts_patch(None, None, &minutes, task, &reserved).0); }
         desc.push_str(&format!(", reminders: {}", reminders_text(&minutes, task)));
+    }
+    // guests last, so the card ends with who is emailed
+    if !task {
+        if let Some((fields, send, text)) = events::new_guests(a, || events::my_addresses(&t, ctx))? {
+            if let Some(o) = e.as_object_mut() { o.extend(fields); }
+            desc.push_str(&format!(", and {text}"));
+            a["_send"] = json!(send);
+            a["_alwaysAsk"] = json!(true);
+        }
     }
     if let Some(fields) = e.as_object_mut() { fields.retain(|_, v| !v.is_null()); }
     a["_target"] = records::pin(&t);
@@ -801,10 +873,11 @@ struct Edit {
 
 /// Refuse values of the wrong type, so the card never shows a value the write would skip.
 fn check_types(a: &Value) -> Result<(), String> {
-    for key in ["title", "start", "end", "due", "location", "description", "calendar", "moveTo", "parent", "status", "priority", "repeat"] {
+    for key in ["title", "start", "end", "due", "location", "description", "calendar", "moveTo", "parent", "status", "priority", "repeat",
+        "timeZone", "meetingLink", "showAs", "privacy", "color", "repeatMonthlyBy", "repeatUntil", "occurrence", "scope"] {
         if given(a, key).is_some_and(|v| !v.is_string()) { return Err(format!("Give {key} as text.")); }
     }
-    for key in ["allDay", "completed"] {
+    for key in ["allDay", "completed", "notifyGuests"] {
         if given(a, key).is_some_and(|v| !v.is_boolean()) { return Err(format!("Give {key} as true or false.")); }
     }
     Ok(())
@@ -866,15 +939,22 @@ fn edit_fields(a: &Value, e: &Value, calendar: &Value, reserved: &[String], user
         if let Some(s) = a["location"].as_str() {
             patch.insert("locations".into(), location(s));
         }
+        let old_all_day = e["showWithoutTime"] == true;
+        // a new zone: the times given are read in it; without new times the event keeps its
+        // clock time in the new zone, as the editor's Time zone field does
+        let new_zone = events::requested_zone(a, a["allDay"].as_bool().unwrap_or(old_all_day))?;
+        let (read, zone) = new_zone.map_or((user, zone), |z| (z, z));
+        if let Some(z) = new_zone.filter(|z| e["timeZone"].as_str() != Some(z.name())) {
+            patch.insert("timeZone".into(), json!(z.name()));
+        }
         if ["start", "end", "allDay"].iter().any(|key| a.get(key).is_some()) {
-            let old_all_day = e["showWithoutTime"] == true;
             let all_day = a["allDay"].as_bool().unwrap_or(old_all_day);
             let start = match a["start"].as_str() {
-                Some(s) => requested_time(s, user, zone, all_day)?,
+                Some(s) => requested_time(s, read, zone, all_day)?,
                 None => wall(str_arg(e, "start")).ok_or("The event has no valid start.")?,
             };
             let start = if all_day { local_midnight(start.date()) } else { start };
-            let end = a["end"].as_str().map(|s| requested_time(s, user, zone, all_day)).transpose()?;
+            let end = a["end"].as_str().map(|s| requested_time(s, read, zone, all_day)).transpose()?;
             let elapsed = duration(start, end, all_day, Some(recur::event_duration(e)))?;
             patch.insert("start".into(), json!(recur::fmt_local(start)));
             patch.insert("duration".into(), json!(recur::duration_string(elapsed.num_seconds())));
@@ -934,6 +1014,8 @@ fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     if !writable(&t, &c) { return Err("This calendar does not take changes.".into()); }
     check_types(a)?;
     refuse_other_kind(a, task)?;
+    // the card shows a new title and place whole
+    for key in ["title", "location"] { if let Some(v) = given(a, key).and_then(Value::as_str) { events::capped(key, v.trim())?; } }
     // moving is its own argument: `calendar` only finds the item. It is resolved first, so new
     // reminders avoid the default-alert ids of the target as well as of the item's calendars.
     let cals = calendars(&t, ctx)?;
@@ -947,29 +1029,56 @@ fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     };
     let list = to.clone().unwrap_or_else(|| c.clone());
     let reserved = crate::cal_editor::reserved_alert_ids(&cals, str_arg(&list, "id"), Some(&e));
-    let Edit { mut patch, notes, tick, others, due_reminders_off, start_text } = edit_fields(a, &e, &c, &reserved, crate::vacation::user_tz())?;
+    // one occurrence of a series is changed as the editor opens it, then written in its scope
+    let (rid, scope) = if task { (None, None) } else { occurrence_scope(a, &e, false)? };
+    let (base, occ_start) = match &rid {
+        Some(r) => { let (view, start) = events::occurrence_view(&e, r); (view, Some(start)) }
+        None => (e.clone(), None),
+    };
+    let Edit { mut patch, notes, tick, others, due_reminders_off, start_text } = edit_fields(a, &base, &c, &reserved, crate::vacation::user_tz())?;
+    let mut event_changes = vec![];
+    let mut me = vec![];
+    if !task {
+        if let Some(z) = given(a, "timeZone").and_then(Value::as_str) {
+            let keeps = if given(a, "start").is_none() { " (the same clock time, now in that zone)" } else { "" };
+            event_changes.push(format!("time zone → {}{keeps}", z.trim()));
+        }
+        let start = patch.get("start").and_then(Value::as_str).or(base["start"].as_str()).and_then(wall).ok_or("The event has no valid start.")?;
+        // a rule is the series': it starts from the series' start (moved as the occurrence is)
+        let anchor = match occ_start {
+            Some(opened) => wall(str_arg(&e, "start")).and_then(|s| s.checked_add_signed(start - opened)).ok_or("The event has no valid start.")?,
+            None => start,
+        };
+        if let Some(rule) = events::event_rule(a, anchor)? {
+            event_changes.push(format!("repeat → {}", events::rule_patch(rule, Some(&e), &mut patch)));
+        }
+        event_changes.extend(events::editor_fields(a, Some(&base), &mut patch)?.into_iter().map(|(k, v)| format!("{k} → {v}")));
+        me = events::my_addresses(&t, ctx);
+        events::edit_guests(a, &base, &me, &mut patch)?;
+    }
     let redactor = ctx.settings.provider_redactor();
     let shown = |k: &str, v: &Value| match (k, v) {
         ("steps", _) => steps_text(v),
         (_, Value::String(s)) if s.trim().is_empty() => "none".to_string(),
-        (_, Value::String(s)) => super::cap_publication(s, 200, &redactor),
+        (_, Value::String(s)) => super::cap_publication(&events::shown(s), 200, &redactor),
         _ => super::cap_publication(&v.to_string(), 200, &redactor),
     };
     let mut changes: Vec<_> = ["title", "start", "end", "allDay", "due", "location", "description", "completed", "status", "priority", "repeat", "repeatInterval", "steps"].into_iter()
-        // a ticked occurrence is said in its own words, below
-        .filter(|k| !(tick && matches!(*k, "completed" | "status")))
+        // a ticked occurrence is said in its own words, below; an event's repeat as its rule
+        .filter(|k| !(tick && matches!(*k, "completed" | "status")) && (task || !matches!(*k, "repeat" | "repeatInterval")))
         .filter_map(|k| given(a, k).map(|v| format!("{k} → {}", match (k, &start_text) { ("start", Some(text)) => text.clone(), _ => shown(k, v) }))).collect();
     changes.extend(notes);
+    changes.extend(event_changes);
     if let Some(to) = &to {
         patch.extend(crate::cal_editor::calendar_move_patch(str_arg(&c, "id"), str_arg(to, "id")));
-        changes.push(format!("move to {}", str_arg(to, "name")));
+        changes.push(format!("move to {}", events::shown(str_arg(to, "name"))));
     }
     if let Some(spec) = given(a, "parent") {
         let spec = spec.as_str().ok_or("Give parent as a task id, or \"\" for none.")?.trim();
         let old = crate::cal_extra::task_parent_uid(&e);
         let (uid, text) = if spec.is_empty() { (String::new(), "none (a top-level task)".to_string()) } else {
             let p = parent_task(&t, ctx, &e, spec, &list)?;
-            (str_arg(&p, "uid").to_owned(), format!("“{}”", str_arg(&p, "title")))
+            (str_arg(&p, "uid").to_owned(), format!("“{}”", events::shown(str_arg(&p, "title"))))
         };
         if uid != old { patch.insert("relatedTo".into(), crate::cal_extra::related_with_parent(&e["relatedTo"], &old, &uid)); }
         changes.push(format!("subtask of → {text}"));
@@ -980,17 +1089,80 @@ fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
         changes.push(reminders_change(&[], task, others, ", as they need a due date"));
     }
     if patch.is_empty() { return Err("Give at least one field to change.".into()); }
-    let series_wide = ["title", "start", "end", "allDay", "due", "location", "description", "priority", "repeat", "repeatInterval",
-        "steps", "parent", "moveTo", "reminders"].iter().any(|k| given(a, k).is_some()) || !tick;
-    let series = if recurring(&e) && series_wide { " (the whole series)" } else { "" };
-    let desc = format!("Change “{}” in {}{series}: {}", str_arg(&e, "title"), str_arg(&c, "name"), changes.join(", "));
+    const NOTHING: &str = "Nothing would change: the event already has what was asked.";
+    // `written`: the event (or the occurrence) as it is and as the write leaves it, for the guests
+    let mut written = None;
+    let (series, patch) = match (&rid, occ_start) {
+        (Some(r), Some(start)) => {
+            let when = events::occurrence_label(&e, start);
+            if scope == Some("this") {
+                if crate::cal_editor::single_edit_refusal(&base, &patch).is_some() { return Err(events::ONE_OCCURRENCE.into()); }
+                let entry = crate::cal_editor::occurrence_override(&e, r, &patch);
+                let old = recur::override_entry(&e, r).map_or_else(|| json!({}), |(_, v)| v.clone());
+                if entry == old { return Err(NOTHING.into()); }
+                let mut after = base.clone();
+                cal::apply_event_patch(&mut after, &patch);
+                written = Some((base.clone(), after));
+                (format!(" (only its occurrence of {when})"), crate::cal_editor::override_patch(&e, r, entry))
+            } else {
+                let moves = if patch.contains_key("start") { "; every occurrence moves as this one does" } else { "" };
+                (format!(" (the whole series, from its occurrence of {when}{moves})"), crate::cal_editor::scoped_series_update(&e, r, start, &patch, &me))
+            }
+        }
+        _ => {
+            let series_wide = ["title", "start", "end", "allDay", "due", "location", "description", "priority", "repeat", "repeatInterval",
+                "steps", "parent", "moveTo", "reminders"].iter().any(|k| given(a, k).is_some()) || !tick;
+            (if recurring(&e) && series_wide { " (the whole series)".to_string() } else { String::new() }, patch)
+        }
+    };
+    if patch.is_empty() { return Err(NOTHING.into()); }
+    // the guests: of what is written (the series' own after "all"), so the card names exactly
+    // who the server emails
+    if !task {
+        let (before, after) = written.unwrap_or_else(|| {
+            let mut after = e.clone();
+            cal::apply_event_patch(&mut after, &patch);
+            (e.clone(), after)
+        });
+        let series = scope != Some("this") && recurring(&e);
+        let g = events::written_guests(a, &before, &after, series, &me)?;
+        // last, so the card ends with who is emailed
+        changes.extend(g.card);
+        a["_send"] = json!(g.send);
+        if g.ask { a["_alwaysAsk"] = json!(true); }
+    }
+    let desc = format!("Change “{}” in {}{series}: {}", events::shown(str_arg(&e, "title")), events::shown(str_arg(&c, "name")), changes.join(", "));
     let mut set = json!({"update": {str_arg(&e, "id"): patch}});
     if !state.is_null() { set["ifInState"] = state; }
     a["_target"] = records::pin(&t);
     a["_calendar"] = list;
     a["_item"] = e;
     a["_set"] = set;
+    a["_me"] = json!(me);
     Ok(desc)
+}
+
+/// The details box of a change: a new description whole, as it is written (and emailed to the
+/// guests when the card says so), never cut off.
+fn update_details(a: &Value) -> Option<String> {
+    let text = a["description"].as_str()?;
+    let sent = if a["_send"] == true { " (as emailed to the guests)" } else { "" };
+    Some(if text.trim().is_empty() { format!("New description{sent}: none") } else { format!("New description{sent}:\n{}", events::details_text(text)) })
+}
+
+/// The occurrence and scope `a` names for a repeating event. Without an occurrence a change is
+/// to the whole series; a delete of a repeating event must say which (`deleting`).
+fn occurrence_scope(a: &Value, e: &Value, deleting: bool) -> Result<(Option<String>, Option<&'static str>), String> {
+    let scope = events::requested_scope(a)?;
+    let rid = events::requested_occurrence(a, e)?;
+    match (&rid, scope) {
+        (_, Some("following")) if !deleting => Err(events::FOLLOWING_EDIT.into()),
+        (Some(_), None) => Err("Give scope with occurrence: \"this\" for that occurrence only, or \"all\" for the whole series.".into()),
+        (None, Some("this" | "following")) => Err("Give occurrence (the occurrence value from list_events) with that scope.".into()),
+        (None, None) if deleting && recurring(e) => Err(format!("“{}” repeats. Give scope: \"this\" or \"following\" with occurrence (from list_events), or \"all\" for the whole series.", events::shown(str_arg(e, "title")))),
+        (_, Some(_)) if !recurring(e) => Err("This event doesn't repeat: leave scope out.".into()),
+        _ => Ok((rid, scope)),
+    }
 }
 
 /// The calendar or task list `spec` names in the item's own account, that takes this kind.
@@ -1035,12 +1207,46 @@ fn describe_delete(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let (t, e, c, state) = lookup(ctx, str_arg(a, "id"), str_arg(a, "calendar").trim())?;
     require_tasks(ctx, cal::is_task(&e))?;
     if !writable(&t, &c) { return Err("This calendar does not take changes.".into()); }
-    let kind = if cal::is_task(&e) { "task" } else { "event" };
-    let series = if recurring(&e) { " (the whole series)" } else { "" };
-    let start = str_arg(&e, "start");
-    let on = if start.is_empty() { String::new() } else { format!(" on {start}") };
-    let desc = format!("Delete {kind} “{}” from {}{on}{series}", str_arg(&e, "title"), str_arg(&c, "name"));
-    let mut set = json!({"destroy": [e["id"]]});
+    let task = cal::is_task(&e);
+    if task { refuse_other_kind(a, true)?; }
+    let kind = if task { "task" } else { "event" };
+    let title = events::shown(str_arg(&e, "title"));
+    let (rid, scope) = if task { (None, None) } else { occurrence_scope(a, &e, true)? };
+    // the calendar's delete: one occurrence is excluded, "this and following" ends the series
+    // before it, the rest destroys the event (crate::cal_editor::plan_deletion)
+    let label = events::shown(str_arg(&c, "name"));
+    // who a cancellation reaches: the occurrence's own guests (`only`), or the series' and those of
+    // its occurrences that go (`from` on, or all)
+    let (mut desc, mut set, only, from) = match (&rid, scope) {
+        (Some(r), Some(s @ ("this" | "following"))) => {
+            let choice = if s == "this" { 0 } else { 1 };
+            let (view, start) = events::occurrence_view(&e, r);
+            let when = events::occurrence_label(&e, start);
+            let desc = match crate::cal_editor::plan_deletion(&e, Some(r), choice)? {
+                crate::cal_editor::Deletion::Patch(_, patch) => {
+                    let desc = if s == "this" { format!("Delete only the occurrence of {when} of “{title}” from {label} (the rest of the series stays)") }
+                        else { format!("Delete “{title}” from {label} from its occurrence of {when} on (earlier ones stay)") };
+                    let (only, from) = if s == "this" { (Some(view), None) } else { (None, Some(r.clone())) };
+                    (desc, json!({"update": {str_arg(&e, "id"): patch}}), only, from)
+                }
+                // "this and following" from the first occurrence is the whole series
+                crate::cal_editor::Deletion::Remove(_) => (format!("Delete event “{title}” from {label} (the whole series: {when} is its first occurrence)"), json!({"destroy": [e["id"]]}), None, None),
+            };
+            desc
+        }
+        _ => {
+            let series = if recurring(&e) { " (the whole series)" } else { "" };
+            let start = str_arg(&e, "start");
+            let on = if start.is_empty() { String::new() } else { format!(" on {start}") };
+            (format!("Delete {kind} “{title}” from {label}{on}{series}"), json!({"destroy": [e["id"]]}), None, None)
+        }
+    };
+    if !task {
+        let me = events::my_addresses(&t, ctx);
+        let (send, note) = events::delete_guests(&e, only.as_ref(), from.as_deref(), &me);
+        if let Some(note) = note { desc.push_str(&format!("; {note}")); }
+        a["_send"] = json!(send);
+    }
     if !state.is_null() { set["ifInState"] = state; }
     a["_target"] = records::pin(&t);
     a["_calendar"] = c;
@@ -1052,17 +1258,31 @@ fn describe_delete(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
 fn set(a: &Value, ctx: &Ctx) -> Result<(Target, Value), String> {
     require_tasks(ctx, cal::is_task(&a["_item"]) || cal::is_task(&a["_set"]["create"]["n"]))?;
     let t = records::approved(ctx, cal::CAL, &a["_target"])?;
+    if a["_item"].is_object() { unchanged(&t, ctx, &a["_item"])?; }
     let mut request = a["_set"].clone();
-    request["sendSchedulingMessages"] = json!(false);
+    // the server emails guests only when the card said so (`_send`, set by describe)
+    request["sendSchedulingMessages"] = json!(a["_send"] == true);
     let response = t.request(ctx, SET, request)?;
     Ok((t, response))
+}
+
+/// The item as the server holds it now must be the one the card was made from: a change made
+/// meanwhile (another device, a new invitation update) could change what the write means.
+fn unchanged(t: &Target, ctx: &Ctx, pinned: &Value) -> Result<(), String> {
+    let r = t.request(ctx, GET, json!({"ids": [pinned["id"]]}))?;
+    match r["list"].as_array().and_then(|l| l.iter().find(|e| e["id"] == pinned["id"])) {
+        Some(now) if now == pinned => Ok(()),
+        Some(_) => Err(format!("“{}” changed after the card was shown, so nothing was changed. Look it up again before trying again.", str_arg(pinned, "title"))),
+        None => Err(format!("“{}” is gone, so nothing was changed.", str_arg(pinned, "title"))),
+    }
 }
 
 fn create(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let (t, r) = set(a, ctx)?;
     if r["created"]["n"].is_null() && r["notCreated"]["n"].is_null() { return Ok(Outcome::error(UNCONFIRMED)); }
     let id = crate::jmap::created_id(&r, "n")?;
-    Ok(Outcome::ok(format!("Added to {} (id {}).", str_arg(&a["_calendar"], "name"), records::id(&t, &id))))
+    let told = if a["_send"] == true { " The guests are emailed invitations." } else { "" };
+    Ok(Outcome::ok(format!("Added to {} (id {}).{told}", str_arg(&a["_calendar"], "name"), records::id(&t, &id))))
 }
 
 fn update(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
@@ -1072,12 +1292,17 @@ fn update(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     check_set(&r, std::slice::from_ref(&id), false)?;
     // the patch's keys are JSON Pointer paths (recurrenceOverrides/<date>, calendarIds/<id>)
     if let Some(patch) = a["_set"]["update"][&id].as_object() { cal::apply_event_patch(&mut e, patch); }
-    let item = item(&t, &listed(&e), &a["_calendar"], None, crate::vacation::user_tz(), &ctx.settings.provider_redactor());
-    Ok(Outcome::ok(format!("Updated: {}", pretty(&item))))
+    let me: Vec<String> = serde_json::from_value(a["_me"].clone()).unwrap_or_default();
+    let item = item(&t, &listed(&e), &a["_calendar"], None, crate::vacation::user_tz(), &ctx.settings.provider_redactor(), &|| me.clone());
+    let told = if a["_send"] == true { " The guests are emailed the change." } else { "" };
+    Ok(Outcome::ok(format!("Updated:{told} {}", pretty(&item))))
 }
 
 fn delete(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let (_, r) = set(a, ctx)?;
-    check_set(&r, &[str_arg(&a["_item"], "id").to_owned()], true)?;
-    Ok(Outcome::ok(format!("Deleted “{}” from {}.", str_arg(&a["_item"], "title"), str_arg(&a["_calendar"], "name"))))
+    let whole = a["_set"]["destroy"].is_array();
+    check_set(&r, &[str_arg(&a["_item"], "id").to_owned()], whole)?;
+    let what = if whole { "Deleted" } else { "Deleted the chosen occurrences of" };
+    let told = if a["_send"] == true { " The guests are emailed the cancellation." } else { "" };
+    Ok(Outcome::ok(format!("{what} “{}” from {}.{told}", str_arg(&a["_item"], "title"), str_arg(&a["_calendar"], "name"))))
 }

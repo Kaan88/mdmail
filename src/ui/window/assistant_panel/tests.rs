@@ -851,9 +851,9 @@ fn provider_and_every_rendered_row_redact_credentials_from_mail_and_tool_activit
 #[test]
 fn answer_tags_are_restored_as_literal_text() {
     use ai::markdown::{Block, Inline};
-    let blocks = render::blocks(r"<\/text> <\/ATTACHMENT> < \/ all-headers> <b>hello</b>");
+    let blocks = render::blocks(r"<\/text> <\/ATTACHMENT> < \/ all-headers> <\/File> <b>hello</b>");
     let [Block::Paragraph(inlines)] = blocks.as_slice() else { panic!("expected a paragraph"); };
-    assert!(matches!(inlines.as_slice(), [Inline::Text(s)] if s == "</text> </ATTACHMENT> < / all-headers> <b>hello</b>"));
+    assert!(matches!(inlines.as_slice(), [Inline::Text(s)] if s == "</text> </ATTACHMENT> < / all-headers> </File> <b>hello</b>"));
 }
 
 
