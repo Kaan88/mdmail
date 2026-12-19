@@ -1002,7 +1002,9 @@ impl Editor {
         self.delete_selection();
         let mut at = self.sel.focus;
         let kind = self.doc.blocks[at.b].kind.clone();
-        if matches!(kind, Kind::Code) {
+        // a code block or table cell keeps newlines (a cell split in two would be two cells in
+        // one place)
+        if matches!(kind, Kind::Code | Kind::Cell { .. }) {
             at = self.doc.insert_text(at, text, &marks);
         } else {
             for (i, line) in text.split('\n').enumerate() {
@@ -1025,6 +1027,28 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tables_lines_are_kept_and_a_one_cell_tables_text_is_only_text() {
+        let cell = |table, text: &str| Block::with_text(Kind::Cell { table, row: 0, col: 0, header: false }, text, Marks::default());
+        // two tables in a row, and one first: each gets a line above it
+        let mut doc = Doc { blocks: vec![cell(0, "a"), cell(1, "b")] };
+        doc.fix();
+        let kinds: Vec<_> = doc.blocks.iter().map(|b| (b.kind.table(), b.text())).collect();
+        assert_eq!(kinds, [(None, String::new()), (Some(0), "a".into()), (None, String::new()), (Some(1), "b".into()), (None, String::new())]);
+        // selecting all of a one-cell table's text and typing replaces the text, not the table
+        let mut e = Editor::new(doc);
+        e.select(Pos::new(1, 0), Pos::new(1, 1));
+        e.insert_text("x");
+        assert_eq!(e.doc.blocks[1].text(), "x");
+        assert_eq!(e.doc.blocks[1].kind.table(), Some(0));
+        // a plain-text paste of lines into a cell stays in it
+        e.select(Pos::new(1, 1), Pos::new(1, 1));
+        let sel = e.sel;
+        e.edit_text(sel, "1\n2", EditKind::Other);
+        assert_eq!(e.doc.blocks[1].text(), "x1\n2");
+        assert_eq!(e.doc.blocks.iter().filter(|b| b.kind.is_cell()).count(), 2);
+    }
 
     #[test]
     fn structural_edits_rebase_children_and_indent_carries_each_subtree_once() {

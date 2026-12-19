@@ -1139,8 +1139,10 @@ impl Composer {
                 compose::commit_rich_document(to.doc);
                 self.reload_body();
             }
-            let end = self.body.text().len();
-            let selection = to.selection.start.min(end)..to.selection.end.min(end);
+            // the saved selection, on character boundaries of the text shown now
+            let text = self.body.text();
+            let boundary = |at: usize| { let mut at = at.min(text.len()); while !text.is_char_boundary(at) { at -= 1; } at };
+            let selection = boundary(to.selection.start)..boundary(to.selection.end);
             self.body.select_range(selection.clone());
             if let Some(rich) = &mut self.rich_body { rich.select(selection); }
         }
@@ -3623,6 +3625,12 @@ impl Composer {
     /// editing at first: only a Tab or a click reaches Send anyway; the arrows only return to Back to editing), Escape is Back to editing, and nothing else acts (Delete, `e`, the `g`
     /// chords, Ctrl+Enter). Every press and wheel turn is the dialog's; only a click on one of
     /// its own parts does anything.
+    /// Where the window last saw the pointer, for the failed-image list when no pointer move
+    /// reached the dialog since it opened.
+    pub fn seed_warn_pointer(&mut self, at: (f32, f32)) {
+        if self.image_review.pointer.is_none() { self.image_review.pointer = Some(at); }
+    }
+
     pub fn warn_event(&mut self, event: &mdshared_ui::host::Event) -> WarnDo {
         use mdshared_ui::host::{Button, Event};
         use mdshared_ui::keys::KeyName;
@@ -5501,6 +5509,15 @@ mod tests {
         assert_eq!(c.warn_event(&notch), WarnDo::Take(true));
         assert_eq!(c.image_review.first, first + 1);
         assert!(c.rect(Part::WarnImagePrevious).is_some());
+        // a pointer that rested over the list as the dialog opened (no move since): the window's
+        // last pointer place is used; a move the dialog saw wins over it
+        let (at, first) = ((list.cx(), list.cy()), c.image_review.first);
+        c.image_review.pointer = None;
+        c.seed_warn_pointer(at);
+        assert_eq!(c.warn_event(&mdshared_ui::host::Event::Wheel { dx: 0.0, dy: 48.0, precise: false }), WarnDo::Take(true));
+        assert_eq!(c.image_review.first, first - 1);
+        c.seed_warn_pointer((send.x, send.cy()));
+        assert_eq!(c.image_review.pointer, Some(at));
     }
 
     #[test]
@@ -6732,6 +6749,43 @@ mod tests {
             let doc = &c.rich_body.as_ref().unwrap().editor.doc;
             assert!(!doc.blocks.iter().any(|b| b.kind.is_cell()), "{html}: {doc:?}");
         }
+    }
+
+    #[test]
+    fn a_saved_draft_with_a_pasted_table_reopens_in_the_formatted_editor_unchanged() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("ada@example.com", "", "Order"));
+        type_at(&mut c, 0, "Order:");
+        let at = c.rich_body.as_ref().unwrap().text().len();
+        type_at(&mut c, at, "\n");
+        assert!(c.rich_body.as_mut().unwrap().paste_html(EXCEL_FRAGMENT));
+        // a header row, a cell of two lines, one ending in a break
+        let rich = c.rich_body.as_mut().unwrap();
+        let first = rich.editor.doc.blocks.iter().position(|b| b.kind.is_cell()).unwrap();
+        rich.editor.select(crate::rte::model::Pos::new(first, 0), crate::rte::model::Pos::new(first, 0));
+        assert!(rich.editor.table_op("header"));
+        rich.editor.select(crate::rte::model::Pos::new(first + 8, 4), crate::rte::model::Pos::new(first + 8, 4));
+        assert_eq!(rich.paste_plain("\nsoft\n"), mdshared_ui::textarea::Outcome::Edited);
+        c.sync_rich_preview();
+        c.body_dirty = true;
+        c.sync_body();
+        let saved = crate::rte::doc();
+        let cells = |doc: &crate::rte::model::Doc| doc.blocks.iter().filter(|b| b.kind.is_cell()).cloned().collect::<Vec<_>>();
+        // the table as it is sent (export leaves out where each piece of text came from)
+        let table = |doc: &crate::rte::model::Doc| crate::rte::html::export(&crate::rte::model::Doc { blocks: cells(doc) });
+        let before = cells(&saved);
+        assert!(matches!(before[0].kind, crate::rte::model::Kind::Cell { header: true, .. }), "{before:?}");
+        assert_eq!(before[4].align, crate::rte::model::Align::Right);
+        assert_eq!(before[8].text(), "ripe\nsoft\n");
+        let html = compose::outgoing(&c.saved_form()).html.unwrap();
+        let draft = serde_json::json!({"id":"saved","htmlBody":[{"partId":"h","type":"text/html"}],"bodyValues":{"h":{"value":html}}});
+        // it opens directly in the formatted editor: no copy of the draft, no text editor
+        assert!(compose::composer_draft(&draft), "{html}");
+        let (opening, _) = compose::start_draft(&draft);
+        let reopened = Composer::new("Draft", "", &opening);
+        assert!(reopened.rich_body_active());
+        assert_eq!(table(&reopened.rich_body.as_ref().unwrap().editor.doc), table(&saved));
+        assert_eq!(compose::outgoing(&reopened.saved_form()).html.unwrap(), html);
     }
 
     #[test]

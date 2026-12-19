@@ -306,7 +306,9 @@ pub(crate) fn rich_surface_supported(doc: &Doc) -> bool {
 fn rich_blocks_supported(doc: &Doc, signatures: bool) -> bool {
     !doc.blocks.is_empty() && doc.blocks.iter().all(|block| {
         (matches!(block.kind, Kind::Para | Kind::Heading(1..=3) | Kind::Bullet | Kind::Ordered | Kind::Quote | Kind::Code | Kind::Quoted { .. })
-            || matches!(&block.kind, Kind::Image(image) if image.cid.is_some()))
+            || matches!(&block.kind, Kind::Image(image) if image.cid.is_some())
+            // a table's cells (the formatted editor draws and edits them), never in a signature
+            || (block.kind.is_cell() && !block.signature))
             && (signatures || !block.signature)
             && block.runs.iter().all(|run| !run.text.chars().any(|ch| {
                 matches!(ch, '\u{2028}' | '\u{2029}') || (ch.is_control() && !matches!(ch, '\n' | '\t'))
@@ -338,6 +340,20 @@ impl Doc {
         if self.blocks.is_empty() { self.blocks.push(Block::new(Kind::Para)); }
         if self.blocks.last().is_some_and(|b| b.kind.is_atomic() || b.kind.is_cell()) {
             self.blocks.push(Block::new(Kind::Para));
+        }
+        // a line to type on above a table that starts the message or follows another table, and
+        // below one a signature follows
+        let mut i = 0;
+        while i < self.blocks.len() {
+            let Some(t) = self.blocks[i].kind.table() else { i += 1; continue; };
+            if i == 0 || self.blocks[i - 1].kind.table().is_some_and(|other| other != t) {
+                self.blocks.insert(i, Block::new(Kind::Para));
+                i += 1;
+            }
+            while i < self.blocks.len() && self.blocks[i].kind.table() == Some(t) { i += 1; }
+            if self.blocks.get(i).is_some_and(|b| b.signature) {
+                self.blocks.insert(i, Block::new(Kind::Para));
+            }
         }
         for b in &mut self.blocks {
             if b.kind.is_atomic() { b.runs.clear(); }
@@ -408,7 +424,8 @@ impl Doc {
         while i <= b.b.min(self.blocks.len() - 1) {
             let Some(r) = self.table_range(i) else { i += 1; continue; };
             let last = r.end - 1;
-            if a <= Pos::new(r.start, 0) && b >= Pos::new(last, self.blocks[last].len()) {
+            // (the text of a one-cell table alone is that cell's text, not the table)
+            if a.b != b.b && a <= Pos::new(r.start, 0) && b >= Pos::new(last, self.blocks[last].len()) {
                 let n = r.len();
                 self.blocks.drain(r.clone());
                 let moved = |p: Pos| if p.b >= r.end { Pos::new(p.b - n, p.o) } else if p.b >= r.start { Pos::new(r.start, 0) } else { p };
@@ -502,7 +519,6 @@ impl Doc {
         for b in &mut frag {
             if let Kind::Cell { table, .. } = &mut b.kind { *table += tables_base; }
         }
-        let n = frag.len();
         let blk = &self.blocks[p.b];
         let at = if blk.is_empty() && !blk.kind.is_atomic() && !blk.signature {
             self.blocks.remove(p.b);
@@ -510,6 +526,9 @@ impl Doc {
         } else if blk.kind.is_atomic() || p.o >= blk.len() { p.b + 1 }
         else if p.o == 0 { p.b }
         else { self.split(p).b };
+        // a table that would start the message or follow a table keeps a line above it (see `fix`)
+        if frag[0].kind.is_cell() && (at == 0 || self.blocks[at - 1].kind.is_cell()) { frag.insert(0, Block::new(Kind::Para)); }
+        let n = frag.len();
         self.blocks.splice(at..at, frag);
         let last = at + n - 1;
         let end = if self.blocks[last].kind.is_atomic() || self.blocks[last].kind.is_cell() { Pos::new(last + 1, 0) } else { Pos::new(last, self.blocks[last].len()) };

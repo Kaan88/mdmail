@@ -1650,6 +1650,7 @@ impl Shell {
         // a menu open when the dialog came (or a pending `g`) does not outlive it
         if self.menu.take().is_some() { cx.request_redraw_all(); }
         self.go_armed = None;
+        let pointer = self.pointer;
         let Some(k) = self.composer.as_mut() else { return false };
         if k.body.menu_open() {
             k.body.close_menu();
@@ -1676,6 +1677,9 @@ impl Shell {
             cx.request_redraw_all();
             return true;
         }
+        // a wheel turn before any pointer move over the dialog (it opened under a resting
+        // pointer) goes by where the window last saw the pointer
+        if matches!(event, Event::Wheel { .. }) { k.seed_warn_pointer(pointer); }
         let out = k.warn_event(event);
         if let Event::Key(_) = event {
             // the keyboard is the dialog's: wherever it was (the list, the rail), it comes into
