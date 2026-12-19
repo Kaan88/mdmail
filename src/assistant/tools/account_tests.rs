@@ -120,9 +120,13 @@ fn a_formatted_signature_lists_its_links_and_pictures_on_the_card() {
     let skip = Arc::new(TestHost::new(false));
     let html = r#"<p><a href="https://ann.example/">Ann</a> <img src="https://ann.example/logo.png" alt="logo"></p>"#;
     call(&ctx(&store, &skip), "edit_identity", json!({"identity": "i1", "signature": html, "html": true})).unwrap();
-    let details = skip.asked()[0].details.clone().unwrap();
+    let card = &skip.asked()[0];
+    let details = card.details.clone().unwrap();
     assert!(details.contains("Signature links and images\nLink: https://ann.example/"), "{details}");
     assert!(details.contains("Image: https://ann.example/logo.png"), "{details}");
+    // listed before the signature text, which can be long in a box that scrolls
+    assert!(details.find("Signature links and images").unwrap() < details.find("Signature (formatted):").unwrap(), "{details}");
+    assert!(card.description.contains("The formatted signature has 2 web links or pictures"), "{}", card.description);
 }
 
 #[test]
@@ -179,8 +183,9 @@ fn unsubscribe_uses_only_the_list_header_and_shows_where_it_goes() {
     assert_eq!(call(&c, "unsubscribe", json!({"id": fake::message("N1")})).unwrap().content, SKIPPED);
     let card = &skip.asked()[0];
     assert!(card.always && card.danger);
-    assert_eq!(card.description, "Unsubscribe from “Weekly news” (from news@list.example): send an unsubscribe email to leave@list.example from ann@example.test.");
-    assert_eq!(card.details.as_deref(), Some("Message from: news@list.example\nAccount: Ann Example\nFrom: ann@example.test\nTo: leave@list.example\nSubject: Leave me\nBody: "));
+    // no Authentication-Results this server vouches for: the sender is not verified, and it says so
+    assert_eq!(card.description, "Unsubscribe from “Weekly news” (from news@list.example): send an unsubscribe email to leave@list.example from ann@example.test. Warning: the sender news@list.example could not be verified.");
+    assert_eq!(card.details.as_deref(), Some("Message from: news@list.example\nAccount: Ann Example\nFrom: Ann Example <ann@example.test>\nTo: leave@list.example\nSubject: Leave me\nBody: "));
     assert_eq!(card.account.as_deref(), Some("ann@example.test"));
     assert_eq!(card.confirm_label.as_deref(), Some("Unsubscribe"));
     // refused before any card
@@ -219,7 +224,8 @@ fn an_approved_unsubscribe_mails_from_the_pinned_identity_and_a_changed_message_
     let allow = Arc::new(TestHost::new(true));
     assert_eq!(call(&ctx(&store, &allow), "unsubscribe", json!({"id": fake::message("U1")})).unwrap().content,
         "Sent the unsubscribe email to leave-u1@list.example from ann@example.test.");
-    assert!(SENT.lock().unwrap().contains(&("ann@example.test".into(), "leave-u1@list.example".into(), "Leave me".into())));
+    assert!(SENT.lock().unwrap().contains(&("ann@example.test".into(), "leave-u1@list.example".into(), "Leave me".into(), Some("i1".into()))),
+        "the send carries the pinned identity, not just its address");
 
     // the list's address changes between the card and the click: nothing is sent
     let store = fake::store().email("a", newsletter("U2", list_header("<mailto:leave-u2@list.example>"), json!({})));
@@ -234,5 +240,41 @@ fn an_approved_unsubscribe_mails_from_the_pinned_identity_and_a_changed_message_
     let host = ThenChange::new(move || flip.store(true, Ordering::SeqCst));
     let err = call(&ctx_with(&store, host), "unsubscribe", json!({"id": fake::message("U2")})).unwrap_err();
     assert!(err.contains("changed after review"), "{err}");
-    assert!(!SENT.lock().unwrap().iter().any(|(_, to, _)| to.ends_with("-u2@list.example")));
+    assert!(!SENT.lock().unwrap().iter().any(|(_, to, _, _)| to.ends_with("-u2@list.example")));
+}
+
+#[test]
+fn of_two_identities_on_one_address_the_reviewed_one_sends() {
+    // the second identity on Ann's address copies every message to her boss and replies elsewhere
+    let store = fake::store()
+        .identity("a", json!({"id": "i3", "name": "Ann (desk)", "email": "ann@example.test", "bcc": [{"email": "boss@example.test"}],
+            "replyTo": [{"email": "desk@example.test"}]}))
+        .email("a", newsletter("U3", list_header("<mailto:leave-u3@list.example>"), json!({})));
+    let allow = Arc::new(TestHost::new(true));
+    call(&ctx(&store, &allow), "unsubscribe", json!({"id": fake::message("U3")})).unwrap();
+    let card = allow.asked()[0].clone();
+    let sent = SENT.lock().unwrap().iter().find(|(_, to, _, _)| to == "leave-u3@list.example").cloned().unwrap();
+    let pinned = sent.3.clone().unwrap();
+    // the card describes exactly the identity that sends
+    if pinned == "i3" {
+        assert!(card.description.contains("blind-copied to boss@example.test") && card.description.contains("Replies go to desk@example.test"), "{}", card.description);
+        assert!(card.details.as_deref().unwrap().contains("From: Ann (desk) <ann@example.test>\nReply-to: desk@example.test"));
+    } else {
+        assert_eq!(pinned, "i1");
+        assert!(!card.description.contains("boss@example.test"), "{}", card.description);
+    }
+    // and the send path's own choice honours that id over the first identity on the address
+    let ids = vec![json!({"id": "i1", "email": "ann@example.test"}), json!({"id": "i3", "email": "ann@example.test"})];
+    assert_eq!(crate::jmap::choose_identity_by(&ids, Some("i3"), "ann@example.test", None).unwrap()["id"], "i3");
+}
+
+#[test]
+fn a_catch_all_identity_never_sends_an_unsubscribe() {
+    let mut m = newsletter("U4", list_header("<mailto:leave-u4@list.example>"), json!({}));
+    m["to"] = json!([{"email": "shop@example.test"}]);
+    let store = fake::store().identity("a", json!({"id": "w1", "name": "Any", "email": "*@example.test"})).email("a", m);
+    let allow = Arc::new(TestHost::new(true));
+    let err = call(&ctx(&store, &allow), "unsubscribe", json!({"id": fake::message("U4")})).unwrap_err();
+    assert!(err.contains("catch-all"), "{err}");
+    assert!(allow.asked().is_empty());
 }

@@ -125,8 +125,19 @@ fn targets_text(f: &Form) -> String {
 }
 
 fn form_lines(f: &Form) -> String {
-    format!("Bcc: {}\nReply-to: {}\nName: {}\nEmail: {}\nSignature{}:\n{}{}", line(&f.bcc), line(&f.reply_to), line(&f.name),
-        line(&f.email), if f.html { " (formatted)" } else { "" }, signature_text(f), targets_text(f))
+    format!("Bcc: {}\nReply-to: {}\nName: {}\nEmail: {}{}\n\nSignature{}:\n{}", line(&f.bcc), line(&f.reply_to), line(&f.name),
+        line(&f.email), targets_text(f), if f.html { " (formatted)" } else { "" }, signature_text(f))
+}
+
+/// The headline's word on a formatted signature that reaches outside: its links and pictures.
+fn signature_note(f: &Form, before: Option<&Form>) -> String {
+    if before.is_some_and(|b| b.signature == f.signature && b.html == f.html) { return String::new(); }
+    let outside = signature_targets(f).iter().filter(|t| t.contains("http://") || t.contains("https://")).count();
+    match outside {
+        0 => String::new(),
+        1 => " The formatted signature has 1 web link or picture (listed first below).".into(),
+        n => format!(" The formatted signature has {n} web links or pictures (listed first below)."),
+    }
 }
 
 /// The plain words for an automatic Bcc and a Reply-to, which change where mail goes.
@@ -151,7 +162,8 @@ fn describe_add(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     a["_target"] = super::super::records::pin(&t);
     a["_form"] = form_json(&f);
     a["_details"] = json!(form_lines(&f));
-    Ok(format!("Add sending address {} to {}.{}", line(f.email.trim()), mail::account_name(&t.client, &t.account), routing_notes(&f, None)))
+    Ok(format!("Add sending address {} to {}.{}{}", line(f.email.trim()), mail::account_name(&t.client, &t.account),
+        routing_notes(&f, None), signature_note(&f, None)))
 }
 
 fn add_identity(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
@@ -182,11 +194,12 @@ fn edit_details(before: &Form, f: &Form) -> String {
         }
     }
     let signature_changed = before.signature != f.signature || before.html != f.html;
-    if signature_changed {
-        rows.push(format!("Signature{}:\n{}", if f.html { " (formatted)" } else { "" }, signature_text(f)));
-    }
     let mut out = format!("Changes\n{}", rows.join("\n"));
-    if signature_changed { out.push_str(&targets_text(f)); }
+    if signature_changed {
+        // the links and pictures first: the signature text can be long and the box scrolls
+        out.push_str(&targets_text(f));
+        out.push_str(&format!("\n\nSignature{}:\n{}", if f.html { " (formatted)" } else { "" }, signature_text(f)));
+    }
     out.push_str(&format!("\n\nUnchanged\nEmail: {}", line(&f.email)));
     out
 }
@@ -206,7 +219,8 @@ fn describe_edit(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     a["_identity"] = old.clone();
     a["_patch"] = patch;
     a["_details"] = json!(edit_details(&before, &f));
-    Ok(format!("Change sending address {} on {}.{}", line(str_arg(&old, "email")), mail::account_name(&t.client, &t.account), routing_notes(&f, Some(&before))))
+    Ok(format!("Change sending address {} on {}.{}{}", line(str_arg(&old, "email")), mail::account_name(&t.client, &t.account),
+        routing_notes(&f, Some(&before)), signature_note(&f, Some(&before))))
 }
 
 fn edit_identity(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
@@ -275,6 +289,8 @@ fn unsubscribe_plan(ctx: &Ctx, t: &Target, id: &mail::MessageId) -> Result<Unsub
         Some(crate::auth::CheckStatus::Failed) => return Err(format!(
             "The sender check failed for {}: the message may not be from who it claims, so no unsubscribe email is sent from your account.", line(sender))),
         Some(_) => format!(" Warning: the sender {} could not be verified.", line(sender)),
+        // no results this server wrote and vouches for: nothing says who sent it
+        None if !trust.trusted => format!(" Warning: the sender {} could not be verified.", line(sender)),
         None => String::new(),
     };
     // send from the address the newsletter reached, as the reader does, and only from there
@@ -284,11 +300,13 @@ fn unsubscribe_plan(ctx: &Ctx, t: &Target, id: &mail::MessageId) -> Result<Unsub
     let identities = ids::ordered_for_client(&identities_of(ctx, t)?, &t.client);
     let reached: Vec<String> = ["to", "cc"].iter().flat_map(|k| m[*k].as_array().cloned().unwrap_or_default())
         .filter_map(|a| a["email"].as_str().map(str::to_lowercase)).collect();
+    // never a wildcard (*@domain) identity: it sends as the login address, not the one reached
     let identity = crate::mdn::pick_identity(&identities, &m)
-        .filter(|i| i["email"].as_str().is_some_and(|e| reached.contains(&e.to_lowercase())))
-        .ok_or("This newsletter did not reach one of your sending addresses (it may have come to a masked address or as a Bcc), so an unsubscribe email would reveal another of your addresses. Use Unsubscribe in the reader instead.")?;
+        .filter(|i| i["email"].as_str().is_some_and(|e| !e.contains('*') && reached.contains(&e.to_lowercase())))
+        .ok_or("This newsletter did not reach one of your own sending addresses (it may have come to a masked or catch-all address, or as a Bcc), so an unsubscribe email would reveal another of your addresses. Use Unsubscribe in the reader instead.")?;
     let plan = json!({"how": "mail", "to": to, "subject": subject, "body": body, "sender": sender, "target": target,
-        "identity": identity["id"], "from": identity["email"], "bcc": ids::list_text(&identity["bcc"])});
+        "identity": identity["id"], "from": identity["email"], "name": identity["name"].as_str().unwrap_or("").trim(),
+        "replyTo": ids::list_text(&identity["replyTo"]), "bcc": ids::list_text(&identity["bcc"])});
     Ok(Unsubscribe { plan, message: m, warning })
 }
 
@@ -310,9 +328,13 @@ fn describe_unsubscribe(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
             account.clone())
     } else {
         let (to, from, bcc) = (str_arg(&plan, "to"), line(str_arg(&plan, "from")), line(str_arg(&plan, "bcc")));
+        let (name, reply_to) = (line(str_arg(&plan, "name")), line(str_arg(&plan, "replyTo")));
         let copy = if bcc.is_empty() { String::new() } else { format!(" It is also blind-copied to {bcc} (this address's automatic Bcc).") };
-        (format!("Unsubscribe from “{subject}” (from {sender}): send an unsubscribe email to {to} from {from}.{copy}{warning}"),
-            format!("Message from: {sender}\nAccount: {account}\nFrom: {from}\nTo: {to}{}\nSubject: {}\nBody: {}",
+        let replies = if reply_to.is_empty() { String::new() } else { format!(" Replies go to {reply_to}.") };
+        let shown_from = if name.is_empty() { from.clone() } else { format!("{name} <{from}>") };
+        (format!("Unsubscribe from “{subject}” (from {sender}): send an unsubscribe email to {to} from {from}.{copy}{replies}{warning}"),
+            format!("Message from: {sender}\nAccount: {account}\nFrom: {shown_from}{}\nTo: {to}{}\nSubject: {}\nBody: {}",
+                if reply_to.is_empty() { String::new() } else { format!("\nReply-to: {reply_to}") },
                 if bcc.is_empty() { String::new() } else { format!("\nBcc: {bcc}") },
                 line(plan["subject"].as_str().unwrap_or("Unsubscribe")), line(plan["body"].as_str().unwrap_or(""))),
             from)
@@ -333,7 +355,10 @@ fn unsubscribe(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         t.send(ctx, true, || crate::reader::one_click_post(&url))?;
         return Ok(Outcome::ok(format!("Unsubscribed with one click at {}.", url_host(&url))));
     }
+    // the reviewed identity itself, never another on the same address (its Bcc, name or Reply-to
+    // would not be the card's); the plan above was rebuilt from the server's identities just now
     let o = crate::jmap::Outgoing {
+        identity_id: plan["identity"].as_str().map(str::to_owned),
         from: str_arg(&plan, "from").to_owned(), to: str_arg(&plan, "to").to_owned(),
         subject: plan["subject"].as_str().unwrap_or("Unsubscribe").to_owned(), text: plan["body"].as_str().unwrap_or("").to_owned(),
         ..Default::default()
@@ -348,11 +373,11 @@ fn send_mail(c: &crate::jmap::Client, o: &crate::jmap::Outgoing) -> Result<(), S
 /// Tests: the unsubscribe emails the tool handed over (From, To, Subject). The journaled send
 /// itself is the composer's, tested with it.
 #[cfg(test)]
-static SENT: std::sync::Mutex<Vec<(String, String, String)>> = std::sync::Mutex::new(Vec::new());
+static SENT: std::sync::Mutex<Vec<(String, String, String, Option<String>)>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 fn send_mail(_: &crate::jmap::Client, o: &crate::jmap::Outgoing) -> Result<(), String> {
-    SENT.lock().unwrap().push((o.from.clone(), o.to.clone(), o.subject.clone()));
+    SENT.lock().unwrap().push((o.from.clone(), o.to.clone(), o.subject.clone(), o.identity_id.clone()));
     Ok(())
 }
 

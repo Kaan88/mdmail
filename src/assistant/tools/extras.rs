@@ -151,7 +151,8 @@ fn action_folders(acts: &mut [rules::Act], ctx: &Ctx, t: &Target, keep: bool) ->
 /// The one rule `spec` (an id, else a name, any case) names.
 fn rule_index(list: &[Value], id: &str, name: &str) -> Result<usize, String> {
     let matches: Vec<_> = list.iter().enumerate().filter_map(|(i, r)| {
-        let found = if id.trim().is_empty() { !name.trim().is_empty() && str_arg(r, "name").eq_ignore_ascii_case(name.trim()) } else { r["id"] == id.trim() };
+        let found = if id.trim().is_empty() { !name.trim().is_empty() && str_arg(r, "name").eq_ignore_ascii_case(name.trim()) }
+            else { r["id"].as_str().map(str::trim) == Some(id.trim()) };
         found.then_some(i)
     }).collect();
     let [index] = matches.as_slice() else { return Err("Give a unique filter id or name from list_filters.".into()); };
@@ -222,7 +223,8 @@ fn prepare_filter(a: &mut Value, ctx: &Ctx, change: FilterChange) -> Result<Stri
         }
         Edit | Enable | Move => {
             let spec = str_arg(a, "filter");
-            let index = rule_index(&list, if list.iter().any(|r| r["id"] == spec) { spec } else { "" }, spec)?;
+            let by_id = list.iter().any(|r| r["id"].as_str().map(str::trim) == Some(spec));
+            let index = rule_index(&list, if by_id { spec } else { "" }, spec)?;
             let old = list[index].clone();
             match change {
                 Edit => {
@@ -256,8 +258,8 @@ fn prepare_filter(a: &mut Value, ctx: &Ctx, change: FilterChange) -> Result<Stri
         }
     };
     let text = script.render_rules(&parsed, &list)?;
-    // what the rule does from now on: added, edited or switched on
-    let kinds: Vec<&str> = if matches!(change, Add | Edit) || (change == Enable && rule["enabled"] != false) {
+    // what the rule does from now on: added, edited, switched on, or (still on) moved
+    let kinds: Vec<&str> = if matches!(change, Add | Edit) || (matches!(change, Enable | Move) && rule["enabled"] != false) {
         rule["actions"].as_array().into_iter().flatten().filter_map(|x| x["type"].as_str()).collect()
     } else { vec![] };
     let effect: String = [("forward", " This changes where your mail goes."), ("discard", " This silently discards matching mail."),
