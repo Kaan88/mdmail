@@ -13,6 +13,12 @@
 ; notifications carry mdmail's name and icon. It does remove those app-written entries on
 ; uninstall (see [Registry]).
 ;
+; The notification icon is a small PNG next to the exe (NotifyIcon), never the exe itself. Windows'
+; notification host (ShellExperienceHost) reads the whole IconUri file into memory twice for every
+; notification and does not free it: with the 52 MiB exe registered it grew by about 104 MiB per
+; notification (16 GiB in three days on Windows 11 build 26300). The exe does not even show as the
+; icon. So the file must stay a small PNG (src/packaging_tests.rs caps it at 16 KiB).
+;
 ; It never ends a mdmail process: the app can need up to 15 s to write the open draft when it
 ; quits, and a force-kill would lose it. Instead setup asks mdmail to quit and waits, and gives
 ; up with a message when mdmail is still running (see Stopmdmail below). The ask is a quit
@@ -48,6 +54,14 @@
 #define AppName "mdmail"
 #define AppExe "mdmail.exe"
 #define ToastId "mdmail.Mail"
+; the notification icon (see the header): installed next to the exe from the 64 px brand icon
+#define NotifyIcon "notification-icon.png"
+#define NotifyIconSource "..\icons\mdmail-64.png"
+#if FileSize(SourcePath + NotifyIconSource) < 0
+  #pragma error "The notification icon " + SourcePath + NotifyIconSource + " is missing"
+#elif FileSize(SourcePath + NotifyIconSource) > 16384
+  #pragma error "The notification icon " + SourcePath + NotifyIconSource + " must stay a PNG of at most 16 KiB: Windows keeps two copies per notification"
+#endif
 ; the exe before the rename (see the header)
 #define OldExe "barbican.exe"
 ; Only when the repository has a license file. None is chosen here: that is the owner's decision.
@@ -105,6 +119,8 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 Source: "{#ExeSource}"; DestDir: "{app}"; Flags: ignoreversion
 ; the updater reads this to know which installer owns the files (src/updater.rs detect_kind)
 Source: "install-kind"; DestDir: "{app}"; Flags: ignoreversion
+; the toast app id's icon (IconUri in [Registry]); the uninstaller deletes it with the program
+Source: "{#NotifyIconSource}"; DestDir: "{app}"; DestName: "{#NotifyIcon}"; Flags: ignoreversion
 #if ServoSource != ""
 Source: "{#ServoSource}\mdmail_servo.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ServoSource}\libEGL.dll"; DestDir: "{app}"; Flags: ignoreversion
@@ -125,7 +141,9 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; AppUserModelID: "
 
 [Registry]
 Root: HKCU; Subkey: "Software\Classes\AppUserModelId\{#ToastId}"; ValueType: string; ValueName: "DisplayName"; ValueData: "{#AppName}"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\AppUserModelId\{#ToastId}"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\{#AppExe}"
+; IconUri is written on every install, so an update over a version that registered the exe as the
+; icon replaces that value with the PNG. The uninsdeletekey above removes it with the key.
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\{#ToastId}"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\{#NotifyIcon}"
 ; The entries mdmail itself writes when the user turns them on, deleted with the program so none
 ; of them can point at an exe that is no longer there. Nothing is created here (ValueType none,
 ; dontcreatekey): only the uninstaller acts on these lines.

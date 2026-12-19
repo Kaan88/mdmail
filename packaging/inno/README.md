@@ -24,7 +24,12 @@ workflow builds it from the tag and signs it when the Authenticode secrets are s
 - Start menu shortcut, optional desktop shortcut, an entry in Windows' list of installed apps
   (uninstall key `{ACE04D99-4564-4E70-9A43-FE47A6A0E3B5}_is1`, never change the AppId).
 - Registers the toast app id `mdmail.Mail` under HKCU (what the MSI did) so notifications carry
-  mdmail's name and icon.
+  mdmail's name and icon. The icon (`IconUri`) is `notification-icon.png`, installed next to the
+  exe from `packaging/icons/mdmail-64.png`, never the exe: Windows' notification host
+  (ShellExperienceHost) reads the whole icon file into memory twice for every notification and
+  keeps it, so the 52 MiB exe cost about 104 MiB per notification. Every install writes `IconUri`
+  again, so an update replaces an exe value left by an older version. `src/packaging_tests.rs`
+  keeps the icon a PNG of at most 16 KiB.
 - Writes `install-kind` (`inno`) next to `mdmail.exe`, so the updater knows this installer owns
   the files.
 - Installing over an older version upgrades in place, keeping the folder. mdmail may sit in the

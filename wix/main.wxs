@@ -7,6 +7,9 @@
   elevation. Installs to %LOCALAPPDATA%\Programs\mdmail, adds a Start menu shortcut and
   registers the toast app id mdmail.Mail (src/platform/win.rs APP_ID) so notifications
   carry mdmail's name and icon. Start at login is not set here: it is a user setting.
+  The icon is notification-icon.png next to the exe (the 64 px brand icon), never the exe: Windows'
+  notification host reads the whole IconUri file into memory twice per notification and keeps it
+  (see packaging/inno/mdmail.iss). A major upgrade rewrites IconUri, so an exe value is replaced.
 -->
 <?if $(sys.BUILDARCH) = x64 ?>
     <?define Win64 = "yes" ?>
@@ -44,6 +47,10 @@
                 <RemoveFolder Id="RemoveAppFolder" On="uninstall" />
                 <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
             </Component>
+            <Component Id="NotificationIcon" Guid="*">
+                <RegistryValue Root="HKCU" Key="Software\mdmail\Install" Name="notificationIcon" Type="integer" Value="1" KeyPath="yes" />
+                <File Id="NotificationIconPng" Name="notification-icon.png" Source="packaging\icons\mdmail-64.png" />
+            </Component>
         </DirectoryRef>
 
         <DirectoryRef Id="ProgramMenuFolder">
@@ -57,7 +64,7 @@
             <Component Id="ToastAppId" Guid="*">
                 <RegistryKey Root="HKCU" Key="Software\Classes\AppUserModelId\mdmail.Mail" ForceDeleteOnUninstall="yes">
                     <RegistryValue Name="DisplayName" Type="string" Value="mdmail" KeyPath="yes" />
-                    <RegistryValue Name="IconUri" Type="string" Value="[APPLICATIONFOLDER]mdmail.exe" />
+                    <RegistryValue Name="IconUri" Type="string" Value="[APPLICATIONFOLDER]notification-icon.png" />
                 </RegistryKey>
             </Component>
         </DirectoryRef>
@@ -66,6 +73,7 @@
             <ComponentRef Id="MainExe" />
             <ComponentRef Id="Shortcut" />
             <ComponentRef Id="ToastAppId" />
+            <ComponentRef Id="NotificationIcon" />
         </Feature>
     </Product>
 </Wix>
