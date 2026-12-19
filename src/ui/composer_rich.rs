@@ -2507,15 +2507,15 @@ mod tests {
         let _rich = crate::compose::RichEditorScope::enabled();
         let mut body = RichBody::new(Doc::from_text(""));
         assert!(body.paste_html("<table><tr><td>Item</td><td>Qty</td></tr><tr><td>Apples</td><td>3</td></tr><tr><td>Pears</td><td>12</td></tr></table>"));
-        let index = |text: &str| body.editor.doc.blocks.iter().position(|b| b.text() == text).unwrap();
+        let index = |body: &RichBody, text: &str| body.editor.doc.blocks.iter().position(|b| b.text() == text).unwrap();
         // a word inside one cell is a paragraph's text
-        let apples = index("Apples");
+        let apples = index(&body, "Apples");
         body.editor.select(Pos::new(apples, 1), Pos::new(apples, 4));
         let copied = body.clipboard_selection().unwrap();
         assert_eq!(copied.plain, "ppl");
         assert!(!copied.html.contains("<td") && copied.html.contains("ppl"), "{}", copied.html);
         // several cells are a table of their own, from its first copied row and column
-        let (three, twelve) = (index("3"), index("12"));
+        let (three, twelve) = (index(&body, "3"), index(&body, "12"));
         body.editor.select(Pos::new(three, 0), Pos::new(twelve, 2));
         let copied = body.clipboard_selection().unwrap();
         assert_eq!(copied.plain, "\t3\nPears\t12");
