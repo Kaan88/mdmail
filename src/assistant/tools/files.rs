@@ -407,11 +407,25 @@ fn writable(d: &Drive) -> Result<(), String> {
 /// The two names the app keeps for itself at the top of My files: the Files trash, and the Device
 /// Sync document that listings hide. Nothing the assistant makes or moves may take either there.
 fn reserved_at_root(parent: &str, name: &str) -> bool {
-    parent.is_empty() && [files::TRASH_NAME, crate::device_sync::FILE_NAME].iter().any(|r| name.trim().eq_ignore_ascii_case(r))
+    // compared as a file system or a person would see it: no invisible characters, no trailing dots
+    let seen: String = name.chars().filter(|c| !invisible(*c)).collect();
+    let seen = seen.trim().trim_end_matches('.').trim();
+    parent.is_empty() && [files::TRASH_NAME, crate::device_sync::FILE_NAME].iter().any(|r| seen.eq_ignore_ascii_case(r))
+}
+
+/// A format character a name could hide behind: zero-width, joiners, bidi controls, the BOM.
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
 }
 
 /// A name the server would take for a node in folder `parent` ("" is My files).
 fn check_name(d: &Drive, name: &str, parent: &str) -> Result<(), String> {
+    // whatever rules the server publishes (it may publish none)
+    if name.chars().any(|c| c.is_control() || invisible(c)) {
+        return Err("A name cannot contain line breaks, control characters or invisible characters.".into());
+    }
+    let name = name.trim();
     if name.is_empty() { return Err("Give a name.".into()); }
     if name == "." || name == ".." || name.contains('/') { return Err("A name cannot contain / or be . or ..".into()); }
     if reserved_at_root(parent, name) {
@@ -491,6 +505,11 @@ fn item_lines(d: &Drive, keys: &[String], many: bool) -> String {
     lines.join("\n")
 }
 
+/// ` (account)` on a card when more than one login has Files.
+fn on_account(ds: &[Drive], d: &Drive) -> String {
+    if ds.len() > 1 { format!(" ({})", account_label(&d.t)) } else { String::new() }
+}
+
 fn details_of(a: &Value) -> Option<String> { a["_details"].as_str().map(str::to_owned) }
 
 /// The name the server gave a node it just made (it numbers one that was taken): best effort.
@@ -506,7 +525,7 @@ fn describe_save(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let name = str_arg(a, "name").to_string();
     if name.is_empty() { return Err("Give the attachment's name or part id.".into()); }
     let mt = mail::resolve(ctx.mail.as_ref(), msg.message())?;
-    let m = mt.mail_content(ctx, json!({"ids": [msg.id], "properties": ["id", "attachments", "keywords"]}))?
+    let m = mt.mail_content(ctx, json!({"ids": [msg.id], "properties": ["id", "attachments", "keywords", "from", "subject", "mailboxIds"]}))?
         .into_iter().find(|m| m["id"] == msg.id).ok_or_else(|| mail::gone(msg.message()))?;
     let atts = m["attachments"].as_array().cloned().unwrap_or_default();
     let pick = |f: &dyn Fn(&Value) -> bool| atts.iter().find(|x| f(x)).cloned();
@@ -528,14 +547,30 @@ fn describe_save(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     check_name(d, &file_name, &parent)?;
     let cross = d.t.login != mt.login;
     let shown = context::one_line(&file_name);
+    let junk_box = ctx.folders.get(ctx)?.iter().any(|f| f.login == mt.login && f.account == mt.account && f.role == "junk"
+        && m["mailboxIds"][&f.id] == true);
+    let suspect = if m["keywords"]["$phishing"] == true { Some("phishing") }
+        else if m["keywords"]["$junk"] == true || junk_box { Some("junk") } else { None };
+    let sender = m["from"].as_array().into_iter().flatten().map(|x| {
+        let (n, e) = (context::one_line(str_arg(x, "name")), context::one_line(str_arg(x, "email")));
+        if n.is_empty() { e } else { format!("{n} <{e}>") }
+    }).collect::<Vec<_>>().join(", ");
+    let subject = context::one_line(str_arg(&m, "subject"));
     let description = if cross {
         format!("Save “{shown}” from the mail of {} into the Files of another login, {}: {}", account_label(&mt), account_label(&d.t), d.place(&parent))
     } else {
         format!("Save “{shown}” to {}", d.place(&parent))
     };
-    a["_details"] = json!(format!("Attachment: {shown} ({}, {} bytes)\nFrom the mail of: {}\nInto: {} ({})",
+    let description = match suspect {
+        Some(kind) => format!("Warning: this message is marked as {kind}. {description}"),
+        None => description,
+    };
+    a["_details"] = json!(format!("Attachment: {shown} ({}, {} bytes)\nMessage from: {}\nSubject: {}\nIn the mail of: {}\nInto: {} ({})",
         context::one_line(att["type"].as_str().unwrap_or("application/octet-stream")), att["size"].as_u64().unwrap_or(0),
+        if sender.is_empty() { "(no sender)".into() } else { sender },
+        if subject.is_empty() { "(no subject)".into() } else { subject },
         account_label(&mt), d.place(&parent), account_label(&d.t)));
+    a["_suspect"] = json!(suspect.is_some());
     a["_target"] = records::pin(&d.t);
     a["_source"] = records::pin(&mt);
     a["_crossLogin"] = json!(cross);
@@ -561,8 +596,11 @@ fn save(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let mime = att["type"].as_str().filter(|t| !t.is_empty()).unwrap_or("application/octet-stream").to_string();
     let draft = a["_draft"] == true;
     let t = &d.t;
-    let (_, used) = t.send(ctx, true, || {
+    let (_, used) = t.guarded(ctx, |check| {
+        // the copy of the bytes changes nothing the user sees: only the new node counts as written
+        check(false)?;
         let blob = crate::reader::carry_blob(&from.client, &t.client, &t.account, &att)?;
+        check(true)?;
         let id = files::create_in(&t.client, draft, &t.account, (!parent.is_empty()).then_some(parent), &name, Some((&blob, &mime)))?;
         let used = server_name(t, &id).unwrap_or_else(|| name.clone());
         Ok((id, used))
@@ -585,7 +623,7 @@ fn describe_create_folder(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     a["_draft"] = json!(d.l.draft18);
     a["_name"] = json!(name);
     a["_place"] = json!(d.place(&parent));
-    Ok(format!("Make the folder “{}” in {}", context::one_line(&name), d.place(&parent)))
+    Ok(format!("Make the folder “{}” in {}{}", context::one_line(&name), d.place(&parent), on_account(&ds, d)))
 }
 
 fn create_folder(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
@@ -620,7 +658,7 @@ fn describe_text_file(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     a["_name"] = json!(name);
     a["_text"] = json!(text);
     a["_place"] = json!(d.place(&parent));
-    Ok(format!("Make the text file “{}” ({} bytes) in {}", context::one_line(&name), text.len(), d.place(&parent)))
+    Ok(format!("Make the text file “{}” ({} bytes) in {}{}", context::one_line(&name), text.len(), d.place(&parent), on_account(&ds, d)))
 }
 
 /// The whole text the file will hold: what the user approves is what is written.
@@ -765,6 +803,8 @@ fn describe_delete(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     }
     a["_details"] = json!(details.join("\n\n"));
     a["_target"] = records::pin(&d.t);
+    // what the card showed of each item (path, trash place, kind, item count): checked again
+    a["_lines"] = json!(keys.iter().map(|k| d.line(k)).collect::<Vec<_>>());
     a["_keys"] = json!(keys);
     a["_permanent"] = json!(permanent);
     Ok(description)
@@ -780,7 +820,9 @@ fn delete(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let d = approved(a, ctx)?;
     let keys = keys_of(a);
     let permanent: Vec<bool> = a["_permanent"].as_array().into_iter().flatten().filter_map(Value::as_bool).collect();
-    if keys.is_empty() || keys.len() != permanent.len() { return Err(CHANGED.into()); }
+    let lines: Vec<&str> = a["_lines"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if keys.is_empty() || keys.len() != permanent.len() || keys.len() != lines.len() { return Err(CHANGED.into()); }
+    if keys.iter().zip(&lines).any(|(k, line)| d.node(k).is_none() || d.line(k) != *line) { return Err(CHANGED.into()); }
     // as the view does: the same items, each deleted the way the card said
     let ops: Option<Vec<files::DeleteOp>> = d.plan(|| keys.iter().zip(&permanent).map(|(k, p)| {
         if files::node(k).is_none() || files::deletes_permanently(k) != *p { return None; }
@@ -820,26 +862,58 @@ fn delete(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     }
 }
 
+/// Where restoring `k` puts it: (folder key, "" for My files; the name it gets), from the view's plan.
+fn restore_target(d: &Drive, k: &str) -> Option<(String, String)> {
+    let (_, args) = d.plan(|| files::restore_plan(k))?;
+    let patch = &args["update"][k];
+    let dest = patch["parentId"].as_str().unwrap_or("").to_string();
+    let name = patch["name"].as_str().map(String::from).unwrap_or_else(|| d.node(k).and_then(|n| n["name"].as_str()).unwrap_or("").to_string());
+    Some((dest, name))
+}
+
 fn describe_restore(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let ds = drives(ctx)?;
     let (i, keys) = locate_many(&ds, a, Want::Trashed, default_drive(ctx, &ds))?;
     let d = &ds[i];
     writable(d)?;
+    let mut pins = vec![];
+    let mut lines = vec![];
+    if ds.len() > 1 { lines.push(account_label(&d.t)); }
+    for k in &keys {
+        let (dest, name) = restore_target(d, k).ok_or(CHANGED)?;
+        if reserved_at_root(&dest, &name) {
+            return Err(format!("“{}” can't go back to the top of My files: mdmail keeps that name for itself there.", context::one_line(&name)));
+        }
+        let renamed = if name != d.name(k) { format!(" as “{}”", context::one_line(&name)) } else { String::new() };
+        lines.push(format!("{}\n    back to {}{renamed}", d.line(k), d.place(&dest)));
+        pins.push(json!({"key": k, "name": d.node(k).and_then(|n| n["name"].as_str()).unwrap_or(""), "to": dest, "toPath": d.path(&dest), "as": name}));
+    }
     let description = format!("Restore {} from the Files trash", count(keys.len()));
-    a["_details"] = json!(item_lines(d, &keys, ds.len() > 1));
+    a["_details"] = json!(lines.join("\n"));
     a["_target"] = records::pin(&d.t);
-    a["_keys"] = json!(keys);
+    a["_restore"] = json!(pins);
     Ok(description)
 }
 
 fn restore(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let d = approved(a, ctx)?;
-    let plans: Option<Vec<_>> = d.plan(|| keys_of(a).iter().map(|k| files::restore_plan(k).map(|(acc, mut args)| {
+    let pins = a["_restore"].as_array().cloned().unwrap_or_default();
+    if pins.is_empty() { return Err(CHANGED.into()); }
+    let mut plans = vec![];
+    for p in &pins {
+        let k = str_arg(p, "key");
+        // the same item, going to the same folder under the same name as the card said
+        if !d.entries.contains(k) || d.node(k).and_then(|n| n["name"].as_str()) != p["name"].as_str() { return Err(CHANGED.into()); }
+        let (dest, name) = restore_target(&d, k).ok_or(CHANGED)?;
+        if dest != str_arg(p, "to") || d.path(&dest) != str_arg(p, "toPath") || p["as"].as_str() != Some(name.as_str())
+            || reserved_at_root(&dest, &name) {
+            return Err(CHANGED.into());
+        }
+        let (acc, mut args) = d.plan(|| files::restore_plan(k)).ok_or(CHANGED)?;
         // two items restored into one folder under the same free name: the server numbers one
         args["onExists"] = json!("rename");
-        (acc, args)
-    })).collect());
-    let plans = plans.filter(|p| !p.is_empty()).ok_or(CHANGED)?;
+        plans.push((acc, args));
+    }
     let (done, errors) = run_plans(&d.t, ctx, plans)?;
     report(done, &errors, "Restored")
 }
@@ -865,6 +939,7 @@ mod tests {
     /// A FileNode server over `nodes` beside the mail fake.
     fn answer(nodes: &Nodes, calls: &Value) -> Option<Result<Vec<Value>, String>> {
         let list = calls.as_array()?;
+        if list.iter().any(|c| c[0] == "Blob/copy") { return Some(Err("copy refused".into())); }
         if !list.iter().all(|c| c[0].as_str().is_some_and(|m| m.starts_with("FileNode/"))) { return None; }
         let mut nodes = nodes.lock().unwrap();
         let mut out = vec![];
@@ -1039,7 +1114,7 @@ mod tests {
         assert_eq!(o.content, "Saved notes (2).txt to Files /Projects.");
         let asked = f.host.asked();
         assert!(asked[0].always && !asked[0].danger, "asked even in Automatic mode");
-        assert!(asked[0].details.as_deref().unwrap().starts_with("Attachment: notes.txt (text/plain, 12 bytes)\nFrom the mail of: ann@example.test · Account a\nInto: Files /Projects"));
+        assert!(asked[0].details.as_deref().unwrap().starts_with("Attachment: notes.txt (text/plain, 12 bytes)\nMessage from: Bob <bob@example.test>\nSubject: Invoice 42\nIn the mail of: ann@example.test · Account a\nInto: Files /Projects"));
     }
 
     #[test]
@@ -1125,6 +1200,94 @@ mod tests {
         f.nodes.lock().unwrap().push(file("note", Some("proj"), "notes.txt", "text/plain", "fnote", 40));
         let listed = parsed(&f.call("list_files", json!({"folder": "/Projects", "recursive": true})));
         assert_eq!(listed["items"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_restore_never_lands_a_reserved_name_at_the_top() {
+        let f = fixture(Actions::Auto, true);
+        f.nodes.lock().unwrap().extend([
+            dir("b2", Some("tr"), "1765000000001~gone"),
+            dir("t1", Some("b2"), ".Trash"),
+            file("t2", Some("b2"), ".MDMAIL-SYNC.json.", "application/json", "fnote", 2),
+        ]);
+        assert!(f.call("restore_file", json!({"ids": ["t2"]})).content.contains("keeps that name"));
+        assert_eq!(f.call("restore_file", json!({"ids": ["t1"]})).content, "Restored 1 item.");
+        assert!(f.host.asked()[0].details.as_deref().unwrap().contains("back to My files as “.Trash (2)”"));
+        assert_eq!((f.node("t1")["parentId"].clone(), f.node("t1")["name"].clone()), (Value::Null, json!(".Trash (2)")));
+    }
+
+    #[test]
+    fn delete_and_restore_refuse_what_changed_after_the_card() {
+        let mut f = fixture(Actions::Auto, true);
+        meanwhile(&mut f, |nodes| nodes.push(file("late", Some("off"), "late.txt", "text/plain", "fnote", 1)));
+        assert_eq!(f.call("delete_files", json!({"ids": ["/Projects"]})).content, CHANGED, "the folder gained an item");
+        assert_eq!(f.node("proj")["parentId"], Value::Null);
+        meanwhile(&mut f, |nodes| { nodes.iter_mut().find(|n| n["id"] == "proj").unwrap()["name"] = json!("Other"); });
+        assert_eq!(f.call("restore_file", json!({"ids": ["old"]})).content, CHANGED, "its folder was renamed");
+        assert_eq!(f.node("old")["parentId"], "batch");
+        meanwhile(&mut f, |nodes| { nodes.iter_mut().find(|n| n["id"] == "old").unwrap()["name"] = json!("new.txt"); });
+        assert_eq!(f.call("delete_files", json!({"ids": ["old"]})).content, CHANGED);
+        assert!(!f.node("old").is_null());
+    }
+
+    #[test]
+    fn a_save_card_names_the_message_and_warns_about_phishing() {
+        let store = fake::store().email("a", {
+            let mut m = fake::email("phish", "inbox", "Bank <bank@example.test>", "me@example.test", "Your invoice", "2026-12-01T00:00:00Z", "",
+                &[json!({"partId": "2", "blobId": "b2", "name": "invoice.pdf", "type": "application/pdf", "size": 9})]);
+            m["keywords"]["$phishing"] = json!(true);
+            m
+        });
+        let f = fixture_on(store, Actions::Auto, false);
+        f.call("save_attachment_to_files", json!({"id": fake::message("phish"), "name": "invoice.pdf"}));
+        let asked = &f.host.asked()[0];
+        assert!(asked.description.starts_with("Warning: this message is marked as phishing. Save “invoice.pdf”"), "{}", asked.description);
+        assert!(asked.danger);
+        let details = asked.details.as_deref().unwrap();
+        assert!(details.contains("Message from: Bank <bank@example.test>\nSubject: Your invoice"), "{details}");
+        let plain = fixture(Actions::Auto, false);
+        plain.call("save_attachment_to_files", json!({"id": fake::message("M2"), "name": "3"}));
+        assert!(!plain.host.asked()[0].danger);
+    }
+
+    #[test]
+    fn names_with_hidden_characters_are_refused_and_reserved_names_are_seen_through_them() {
+        let f = fixture(Actions::Auto, true);
+        for name in ["a\u{200B}b.txt", "a\u{202E}fdp.exe", "two\nlines"] {
+            assert!(f.call("create_files_folder", json!({"name": name})).content.contains("invisible characters"), "{name:?}");
+        }
+        assert!(f.call("create_files_folder", json!({"name": "  .  "})).content.contains("cannot contain"));
+        for name in [".Trash.", ".tr\u{200B}ash", " .MDMAIL-sync.json.. "] { assert!(reserved_at_root("", name), "{name:?}"); }
+        assert!(!reserved_at_root("proj", ".Trash"));
+        assert!(f.host.asked().is_empty());
+    }
+
+    #[test]
+    fn create_cards_name_the_account_when_several_logins_have_files() {
+        let store = fake::store();
+        let nodes: Nodes = Arc::new(Mutex::new(drive()));
+        let n = nodes.clone();
+        store.override_call(move |calls| answer(&n, calls));
+        let mail = fake::TestMail::new(vec![mail::Login::with_id(fake::LOGIN, files_client(&store)), mail::Login::with_id("l2", files_client(&store))], vec![]);
+        let host = Arc::new(fake::TestHost::new(false));
+        let ctx = Ctx::new(&Settings { actions: Actions::Auto, ..Settings::default() }, host.clone(), Arc::new(mail), Cancel::new());
+        for (tool, args) in [("create_files_folder", json!({"name": "X"})), ("create_text_file", json!({"name": "x.txt", "text": "x"}))] {
+            let _ = run_tool(&ToolCall { id: "t".into(), name: tool.into(), args, invalid: false }, &ctx);
+        }
+        let asked = host.asked();
+        assert_eq!(asked[0].description, "Make the folder “X” in My files (ann@example.test · Account a)");
+        assert!(asked[1].description.ends_with("in My files (ann@example.test · Account a)"));
+    }
+
+    #[test]
+    fn a_save_whose_copy_failed_is_an_error_not_an_unknown_outcome() {
+        let store = fake::store().account("b", "Shared")
+            .email("b", fake::email("Mb", "inbox", "x@example.test", "me@example.test", "Hi", "2026-12-01T00:00:00Z", "",
+                &[json!({"partId": "2", "blobId": "bb", "name": "doc.txt", "type": "text/plain", "size": 3})]));
+        let f = fixture_on(store, Actions::Auto, true);
+        let o = f.call("save_attachment_to_files", json!({"id": {"id": "Mb", "account": "b", "login": fake::LOGIN}, "name": "doc.txt"}));
+        assert!(o.is_error && o.content != super::super::OUTCOME_UNKNOWN && o.content.contains("copy refused"), "{}", o.content);
+        assert_eq!(f.nodes.lock().unwrap().len(), drive().len());
     }
 
     #[test]

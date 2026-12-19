@@ -710,7 +710,7 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
             confirm_label: tool.confirm_label.and_then(|f| f(&args)),
             danger: (risk == Risk::Confirm && tool.name != "send_message")
                 || (tool.name == "copy_messages" && args["_crossAccount"] == true)
-                || (tool.name == "save_attachment_to_files" && args["_crossLogin"] == true),
+                || (tool.name == "save_attachment_to_files" && (args["_crossLogin"] == true || args["_suspect"] == true)),
         };
         // The time the user takes to decide is not part of the tool execution budget.
         match wait_for_work(ctx, None, move |c| c.host.approve(&description, opts, &c.signal))? {

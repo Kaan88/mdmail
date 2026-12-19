@@ -754,8 +754,10 @@ fn restore_plan_in(s: &State, id: &str) -> Option<(String, Value)> {
     let hidden = trash_subtree(s);
     let target = from.filter(|f| s.nodes.iter().any(|x| !shared(x) && key(x) == *f && is_dir(x) && !hidden.contains(f)));
     let tk = target.clone().unwrap_or_default();
-    let used: HashSet<String> = s.nodes.iter().filter(|x| !shared(x) && parent_key(x) == tk && !hidden.contains(&key(x)))
+    let mut used: HashSet<String> = s.nodes.iter().filter(|x| !shared(x) && parent_key(x) == tk && !hidden.contains(&key(x)))
         .filter_map(|x| x["name"].as_str().map(String::from)).collect();
+    // the trash folder and the Device Sync file are hidden from listings but hold their names
+    if tk.is_empty() { used.extend([TRASH_NAME.to_string(), crate::device_sync::FILE_NAME.to_string()]); }
     let name = n["name"].as_str().unwrap_or("").to_string();
     let free = unique_name(&name, &used);
     let mut patch = json!({"parentId": target});
@@ -961,6 +963,21 @@ pub fn duplicate(c: &Client, op: &DuplicateOp) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restore_to_the_top_never_takes_the_trash_or_sync_name() {
+        let nodes = vec![
+            json!({"id": "tr", "parentId": null, "name": TRASH_NAME, "nodeType": "directory"}),
+            json!({"id": "b", "parentId": "tr", "name": "1765000000000~gone", "nodeType": "directory"}),
+            json!({"id": "x", "parentId": "b", "name": TRASH_NAME, "nodeType": "directory"}),
+            json!({"id": "y", "parentId": "b", "name": crate::device_sync::FILE_NAME, "nodeType": "file", "blobId": "q"}),
+        ];
+        let l = Listing { nodes: nodes.into_iter().map(|n| prepare(n, "A", false)).collect(), primary: "A".into(), ..Default::default() };
+        with_listing(l, || {
+            assert_eq!(restore_plan("x").unwrap().1["update"]["x"], json!({"parentId": null, "name": ".Trash (2)"}));
+            assert_eq!(restore_plan("y").unwrap().1["update"]["y"], json!({"parentId": null, "name": ".mdmail-sync (2).json"}));
+        });
+    }
 
     #[test]
     fn listings_refuse_a_delegated_primary_file_account() {
