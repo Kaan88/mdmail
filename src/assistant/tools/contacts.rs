@@ -30,7 +30,10 @@ fn plain<'a>(name: &str, s: &'a str, multiline: bool) -> Result<&'a str, String>
 }
 
 fn hidden(s: &str, multiline: bool) -> bool {
-    s.chars().any(|c| crate::ui::body_menu::is_format_char(c) || (c.is_control() && !(multiline && matches!(c, '\n' | '\r' | '\t'))))
+    s.chars().any(|c| crate::ui::body_menu::is_format_char(c)
+        || (c.is_control() && !(multiline && matches!(c, '\n' | '\r' | '\t')))
+        // the Unicode line and paragraph separators break a line as well as CR and LF do
+        || (!multiline && matches!(c, '\u{2028}' | '\u{2029}')))
 }
 
 /// " on account X" when more than one account has contacts, so a card names where it acts.
@@ -701,7 +704,7 @@ fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     a["_target"] = records::pin(&t);
     a["_id"] = v["id"].clone();
     let removing = if removed.is_empty() { String::new() } else { format!(" (removes {})", removed.join(", ")) };
-    Ok(format!("Update contact {} in {book}: {}{removing}", crate::contacts::display_name(&v), changed.join(", ")))
+    Ok(format!("Update contact {} in {book}{}: {}{removing}", crate::contacts::display_name(&v), on_account(ctx, &t), changed.join(", ")))
 }
 
 fn describe_delete(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
@@ -710,7 +713,7 @@ fn describe_delete(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     a["_target"] = records::pin(&t);
     a["_id"] = v["id"].clone();
     a["_set"] = json!({"destroy": [v["id"]]});
-    Ok(format!("Delete contact {} from {book}", crate::contacts::display_name(&v)))
+    Ok(format!("Delete contact {} from {book}{}", crate::contacts::display_name(&v), on_account(ctx, &t)))
 }
 
 fn set(a: &Value, ctx: &Ctx) -> Result<Value, String> {
@@ -834,10 +837,11 @@ fn patched(card: &Value, patch: &Map<String, Value>) -> Value {
     card
 }
 
+/// The card without its photo and without any inline media (a logo or sound as a data: URI).
 fn without_photo_data(card: &Value) -> Value {
     let mut card = card.clone();
     if let Some(media) = card["media"].as_object_mut() {
-        media.retain(|_, m| m["kind"] != "photo");
+        media.retain(|_, m| m["kind"] != "photo" && !m["uri"].as_str().is_some_and(|u| u.trim_start().get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:"))));
         if media.is_empty() {
             if let Some(o) = card.as_object_mut() { o.remove("media"); }
         }
@@ -871,14 +875,16 @@ fn describe_merge(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     if unique.len() < 2 { return Err("Give at least two different contact ids to merge.".into()); }
     if unique.len() > super::MAX_IDS { return Err("At most 100 contacts per merge.".into()); }
     let mut target: Option<Target> = None;
-    let mut raw = vec![];
+    let mut raw: Vec<Value> = vec![];
     for spec in &unique {
         let (t, v, _) = lookup(ctx, spec)?;
         if let Some(first) = &target {
             if first.login != t.login || first.account != t.account { return Err("Contacts from different accounts cannot be merged.".into()); }
         } else { target = Some(t); }
-        raw.push(v["id"].clone());
+        // "c4" and "l1/a/c4" are one card: compare what the ids resolve to, not how they are written
+        if !raw.contains(&v["id"]) { raw.push(v["id"].clone()); }
     }
+    if raw.len() < 2 { return Err("Give at least two different contacts to merge; these ids name the same card.".into()); }
     let t = target.expect("two contacts were found");
     let name_from = match a.get("keepNameFrom") {
         Some(Value::String(spec)) if !spec.trim().is_empty() => {
@@ -911,6 +917,10 @@ fn describe_merge(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
         }
     }
     if plan.destroy.len() > t.client.max_set() { return Err("Too many cards to delete in one request. Merge fewer contacts.".into()); }
+    // the kept card is never among those deleted, whatever the planner says
+    if plan.destroy.contains(&fresh[plan.keep]["id"]) || plan.update.keys().any(|id| plan.destroy.iter().any(|d| d == id.as_str())) {
+        return Err(cx::CONTACT_CHANGED.into());
+    }
     let keep = &fresh[plan.keep];
     let keep_id = str_arg(keep, "id");
     let result = plan.update.get(keep_id).and_then(Value::as_object).map_or_else(|| keep.clone(), |p| patched(keep, p));
@@ -987,13 +997,32 @@ fn describe_import(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
         let what = if skip { "left out" } else { "imported again" };
         description.push_str(&format!(" ({} already there, {what})", dupes.len()));
     }
+    // what a card carries beyond a name and an address can be the point of a hostile file
+    let carries = |test: &dyn Fn(&Value) -> bool| batch.iter().filter(|c| test(c)).count();
+    let has = |c: &Value, k: &str| c[k].as_object().is_some_and(|m| !m.is_empty());
+    let mut extras = vec![];
+    for (count, what) in [
+        (carries(&|c| has(c, "notes")), "notes"),
+        (carries(&|c| has(c, "links") || has(c, "onlineServices") || has(c, "calendars") || has(c, "schedulingAddresses") || has(c, "directories")), "links"),
+        (carries(&|c| has(c, "cryptoKeys")), "keys"),
+        (carries(&|c| has(c, "media")), "photos or other media"),
+    ] {
+        if count > 0 { extras.push(format!("{count} with {what}")); }
+    }
+    if !extras.is_empty() { description.push_str(&format!("; {}", extras.join(", "))); }
     let note = report.note();
     if !note.is_empty() { description.push_str(&format!(". {note}")); }
-    let mut details: Vec<String> = batch.iter().map(import_line).collect();
+    // every contact in full, as the merge card shows its result
+    let mut details: Vec<String> = vec![];
+    for card in &batch {
+        let mut block = crate::vcard::generate(&[without_photo_data(card)]);
+        if has(card, "media") { block.push_str("(This contact has a photo or other media, not shown here.)\r\n"); }
+        details.push(block);
+    }
     if skip && !dupes.is_empty() {
-        details.push(String::new());
         details.push("Left out, already in your address books:".into());
-        details.extend(dupes.iter().filter_map(|&i| cards.get(i)).map(import_line));
+        details.extend(dupes.iter().take(MAX_LISTED).filter_map(|&i| cards.get(i)).map(import_line));
+        if dupes.len() > MAX_LISTED { details.push(format!("and {} more left out", dupes.len() - MAX_LISTED)); }
     }
     a["_details"] = json!(details.join("\n"));
     a["_cards"] = json!(batch);
@@ -1016,20 +1045,27 @@ fn import_line(card: &Value) -> String {
 /// A card read from a file: no hidden characters anywhere, and no line break in what the card
 /// shows on one line (names, addresses, numbers, organizations, websites).
 fn check_card_text(card: &Value) -> Result<(), String> {
-    fn walk(v: &Value) -> bool {
+    // a line break is fine only inside a note's text
+    fn walk(v: &Value, multiline: bool) -> bool {
         match v {
-            Value::String(s) => hidden(s, true),
-            Value::Array(a) => a.iter().any(walk),
-            Value::Object(o) => o.iter().any(|(k, v)| hidden(k, false) || walk(v)),
+            Value::String(s) => hidden(s, multiline),
+            Value::Array(a) => a.iter().any(|v| walk(v, multiline)),
+            Value::Object(o) => o.iter().any(|(k, v)| hidden(k, false) || walk(v, multiline)),
             _ => false,
         }
+    }
+    fn walk_card(card: &Value) -> bool {
+        card.as_object().into_iter().flatten().any(|(k, v)| hidden(k, false) || if k == "notes" {
+            v.as_object().into_iter().flatten().any(|(nk, note)| hidden(nk, false)
+                || note.as_object().into_iter().flatten().any(|(f, x)| hidden(f, false) || walk(x, f == "note")))
+        } else { walk(v, false) })
     }
     let name = crate::contacts::display_name(card);
     let one_line = std::iter::once(name.as_str()).chain(card["name"]["components"].as_array().into_iter().flatten().filter_map(|c| c["value"].as_str()))
         .chain([("emails", "address"), ("phones", "number"), ("organizations", "name"), ("links", "uri"), ("nicknames", "name"), ("titles", "name")]
             .into_iter().flat_map(|(m, f)| values(card, m, f)))
         .any(|s| hidden(s, false));
-    if walk(card) || one_line {
+    if walk_card(card) || one_line {
         return Err(format!("The contact \"{}\" in this file has hidden or control characters or a line break in its details; it was not imported.",
             name.chars().filter(|c| !crate::ui::body_menu::is_format_char(*c) && !c.is_control()).collect::<String>()));
     }

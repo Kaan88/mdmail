@@ -380,6 +380,10 @@ fn moves_and_merges_name_the_account_when_there_are_several() {
     let c = Ctx::new(&Settings::default(), h.clone(), Arc::new(mail), Cancel::new());
     call(&c, "move_contact", json!({"id": "l1/a/c3", "addressBook": "l1/a/work"}));
     assert!(h.asked()[0].description.ends_with("to Work on account Ann Example"), "{:?}", h.asked());
+    call(&c, "update_contact", json!({"id": "l1/a/c3", "note": "x"}));
+    assert_eq!(h.asked()[1].description, "Update contact Robin Hale in Work on account Ann Example: note");
+    call(&c, "delete_contact", json!({"id": "l1/a/c3"}));
+    assert_eq!(h.asked()[2].description, "Delete contact Robin Hale from Work on account Ann Example");
 }
 
 #[test]
@@ -430,8 +434,10 @@ fn vcard_import_from_an_attachment_asks_with_the_count_and_export_round_trips_un
         "Imported 1 contact into Work.");
     let asked = h.asked().pop().unwrap();
     assert!(asked.always, "an import asks even in automatic mode");
-    assert_eq!(asked.description, "Import 1 contact from people.vcf into Work on account Ann Example (ann@example.test) (1 already there, left out)");
-    assert_eq!(asked.details.as_deref(), Some("Nora Berg · nora@example.test\n\nLeft out, already in your address books:\nTaylor Quinn · taylor@example.test"));
+    assert_eq!(asked.description, "Import 1 contact from people.vcf into Work on account Ann Example (ann@example.test) (1 already there, left out); 1 with links");
+    let details = asked.details.unwrap();
+    assert!(details.starts_with("BEGIN:VCARD") && details.contains("FN:Nora Berg") && details.contains("IMPP:xmpp:nora@chat.example.test"), "{details}");
+    assert!(details.ends_with("Left out, already in your address books:\nTaylor Quinn · taylor@example.test"), "{details}");
     let nora = s.objects("a", "ContactCard").into_iter().find(|c| c["name"]["full"] == "Nora Berg").unwrap();
     assert_eq!(nora["addressBookIds"], json!({"work": true}));
     let exported = call(&c, "export_contacts", json!({"ids": [format!("l1/a/{}", nora["id"].as_str().unwrap())]}));
@@ -465,4 +471,62 @@ fn imports_refuse_hidden_characters_and_files_too_long_to_list() {
     assert!(check("many.vcf").contains("at most 200"));
     assert!(check("4").contains("hidden or control characters"));
     assert!(h.asked().is_empty() && s.calls("ContactCard/set").is_empty());
+}
+
+#[test]
+fn an_import_card_shows_everything_each_contact_carries() {
+    let vcf = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Pat Payee\r\nEMAIL:pat@example.test\r\nNOTE:New bank account: NO93 8601 1117 947\\nPay here from now on.\r\n\
+URL:https://pay.example.test/\r\nKEY:https://keys.example.test/pat.asc\r\nCATEGORIES:VIP\r\nPHOTO:https://pay.example.test/face.jpg\r\nEND:VCARD\r\n";
+    let s = fuller()
+        .email("a", fake::email("M11", "inbox", "x <x@example.test>", "me@example.test", "Card", "2026-11-28T09:00:00Z", "",
+            &[json!({"partId": "2", "blobId": "vcf4", "name": "pat.vcf", "type": "text/vcard", "size": 300})]))
+        .blob("vcf4", vcf);
+    let (c, h) = context(&s, Actions::Ask, true);
+    assert_eq!(call(&c, "import_vcard", json!({"message": fake::message("M11"), "attachment": "pat.vcf"})), "Imported 1 contact into Personal.");
+    let asked = h.asked().pop().unwrap();
+    assert!(asked.description.ends_with("; 1 with notes, 1 with links, 1 with keys, 1 with photos or other media"), "{}", asked.description);
+    let details = asked.details.unwrap();
+    for line in ["NOTE:New bank account", "URL:https://pay.example.test/", "keys.example.test/pat.asc", "CATEGORIES:VIP", "has a photo"] {
+        assert!(details.contains(line), "{line}: {details}");
+    }
+    assert!(!details.contains("PHOTO"), "{details}");
+}
+
+#[test]
+fn imported_line_breaks_are_refused_outside_notes() {
+    let s = fuller()
+        .email("a", fake::email("M12", "inbox", "x <x@example.test>", "me@example.test", "Cards", "2026-11-28T09:00:00Z", "",
+            &[json!({"partId": "2", "blobId": "vcf5", "name": "org.vcf", "type": "text/vcard", "size": 90}),
+              json!({"partId": "3", "blobId": "vcf6", "name": "note.vcf", "type": "text/vcard", "size": 90})]))
+        .blob("vcf5", "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Olga\r\nORG:Acme\\nBcc: x@evil.test\r\nEND:VCARD\r\n")
+        .blob("vcf6", "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Olga\r\nNOTE:two\\nlines\r\nEND:VCARD\r\n");
+    let (c, _) = context(&s, Actions::Ask, true);
+    let check = ToolCall { id: "t".into(), name: "import_vcard".into(), args: json!({"message": fake::message("M12"), "attachment": "org.vcf"}), invalid: false };
+    assert!(run_tool(&check, &c).unwrap_err().contains("line break"));
+    assert_eq!(call(&c, "import_vcard", json!({"message": fake::message("M12"), "attachment": "note.vcf"})), "Imported 1 contact into Personal.");
+    let create = ToolCall { id: "t".into(), name: "create_contact".into(), args: json!({"name": "Ann\u{2028}Bcc"}), invalid: false };
+    assert!(run_tool(&create, &c).unwrap_err().contains("line break"));
+}
+
+#[test]
+fn merging_one_card_under_two_spellings_of_its_id_is_refused() {
+    let s = fuller();
+    let (c, h) = context(&s, Actions::Ask, true);
+    let merge = |ids: Value| run_tool(&ToolCall { id: "t".into(), name: "merge_contacts".into(), args: json!({"ids": ids}), invalid: false }, &c);
+    assert!(merge(json!(["c4", "l1/a/c4"])).unwrap_err().contains("same card"));
+    assert!(h.asked().is_empty() && s.calls("ContactCard/set").is_empty());
+    assert_eq!(merge(json!(["c4", "l1/a/c4", "l1/a/c5"])).unwrap().content, "Merged; 1 duplicate card deleted.");
+    assert_eq!(s.objects("a", "ContactCard").iter().filter(|c| c["name"]["full"] == "Sam Lee").count(), 1);
+}
+
+#[test]
+fn exports_leave_out_every_inline_media_entry() {
+    let s = store().object("a", "ContactCard", json!({"id": "c8", "uid": "u8", "addressBookIds": {"personal": true}, "name": {"full": "Logo Co"},
+        "media": {"m0": {"@type": "Media", "kind": "logo", "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="},
+                  "m1": {"@type": "Media", "kind": "sound", "uri": "DATA:audio/basic;base64,AAAA"},
+                  "m2": {"@type": "Media", "kind": "logo", "uri": "https://logo.example.test/l.png"}}}));
+    let (c, _) = context(&s, Actions::Ask, true);
+    let out = call(&c, "export_contacts", json!({"ids": ["l1/a/c8"]}));
+    assert!(!out.contains("base64") && !out.to_lowercase().contains("data:"), "{out}");
+    assert!(out.contains("logo.example.test"), "{out}");
 }

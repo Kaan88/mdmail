@@ -152,9 +152,10 @@ fn set_rows(rows: &mut Vec<Value>, args: &Value, prefix: &str) -> Value {
     let mut destroyed = Vec::new();
     for (key, fields) in args["update"].as_object().into_iter().flatten() {
         if let Some(row) = rows.iter_mut().find(|r| r["id"] == key.as_str()) {
-            // RFC 8620 5.3: a path whose parent the record does not have is an invalidPatch
+            // RFC 8620 5.3: a path whose parent the record does not have is an invalidPatch. Only
+            // contact cards are held to it here; mailbox metadata paths rely on Stalwart's leniency.
             let fields = fields.as_object().cloned().unwrap_or_default();
-            let orphan = fields.keys().find(|path| {
+            let orphan = fields.keys().filter(|_| prefix == "ct").find(|path| {
                 let parts = pointer(path);
                 let mut at = &*row;
                 parts[..parts.len() - 1].iter().any(|part| { at = &at[part.as_str()]; !at.is_object() })

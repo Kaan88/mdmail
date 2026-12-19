@@ -50,7 +50,7 @@ use crate::ui::files_page::{self, Act, Page};
 
 #[path = "files_preview.rs"]
 mod preview;
-pub(super) use preview::PreviewAction;
+pub(super) use preview::{att_can_preview, PreviewAction};
 use preview::FilePreview;
 
 const CAP: &str = "urn:ietf:params:jmap:filenode";
@@ -1157,7 +1157,11 @@ impl Shell {
     }
 
     pub(super) fn files_overlay_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        if self.view != RailItem::Files || self.signed_out() { return false; }
+        if self.signed_out() { return false; }
+        // an attachment's preview over the reader takes the input as Files' does (under the popups)
+        if self.view != RailItem::Files {
+            return self.files_has_preview() && !self.popups().any() && self.files_preview_event(cx, event);
+        }
         if matches!(event, Event::PointerMove { .. } | Event::PointerLeave) { self.files.retired_undo = None; }
         if !self.popups().any() {
             if self.files_status_event(cx, event) { return true; }
@@ -1261,7 +1265,11 @@ impl Shell {
     }
 
     pub(super) fn draw_files_overlays(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame, toast_height: f32) {
-        if self.view == RailItem::Files && !self.signed_out() {
+        if self.view != RailItem::Files && self.files_has_preview() && !self.signed_out() {
+            // an attachment's preview, over the reader
+            self.draw_files_preview(p, f, toast_height);
+            if self.files.preview.as_ref().is_some_and(|preview| preview.refining()) { cx.request_redraw_all(); }
+        } else if self.view == RailItem::Files && !self.signed_out() {
             self.draw_upload_question(p, f);
             self.draw_files_preview(p, f, toast_height);
             // the rendered Markdown page measures the rest of its document between frames:
@@ -1439,7 +1447,7 @@ impl Shell {
 
     pub(super) fn files_toast_offset(&self) -> f32 {
         if !self.files_has_preview() { return 0.0; }
-        let status = if self.files_can_undo() { FILES_STATUS_INSET - 16.0 } else { 0.0 };
+        let status = if self.view == RailItem::Files && self.files_can_undo() { FILES_STATUS_INSET - 16.0 } else { 0.0 };
         let gallery = self.files.preview.as_ref().map_or(0.0, FilePreview::gallery_height);
         status.max(gallery - 20.0)
     }
