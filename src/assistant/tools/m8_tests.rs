@@ -436,7 +436,7 @@ fn vcard_import_from_an_attachment_asks_with_the_count_and_export_round_trips_un
     assert!(asked.always, "an import asks even in automatic mode");
     assert_eq!(asked.description, "Import 1 contact from people.vcf into Work on account Ann Example (ann@example.test) (1 already there, left out); 1 with links");
     let details = asked.details.unwrap();
-    assert!(details.starts_with("BEGIN:VCARD") && details.contains("FN:Nora Berg") && details.contains("IMPP:xmpp:nora@chat.example.test"), "{details}");
+    assert!(details.starts_with("Contact 1 of 1:\n{") && details.contains("\"full\": \"Nora Berg\"") && details.contains("\"xmpp:nora@chat.example.test\""), "{details}");
     assert!(details.ends_with("Left out, already in your address books:\nTaylor Quinn · taylor@example.test"), "{details}");
     let nora = s.objects("a", "ContactCard").into_iter().find(|c| c["name"]["full"] == "Nora Berg").unwrap();
     assert_eq!(nora["addressBookIds"], json!({"work": true}));
@@ -486,10 +486,96 @@ URL:https://pay.example.test/\r\nKEY:https://keys.example.test/pat.asc\r\nCATEGO
     let asked = h.asked().pop().unwrap();
     assert!(asked.description.ends_with("; 1 with notes, 1 with links, 1 with keys, 1 with photos or other media"), "{}", asked.description);
     let details = asked.details.unwrap();
-    for line in ["NOTE:New bank account", "URL:https://pay.example.test/", "keys.example.test/pat.asc", "CATEGORIES:VIP", "has a photo"] {
+    for line in ["\"New bank account: NO93 8601 1117 947\\nPay here from now on.\"", "\"https://pay.example.test/\"",
+        "\"https://keys.example.test/pat.asc\"", "\"VIP\": true", "\"https://pay.example.test/face.jpg\""] {
         assert!(details.contains(line), "{line}: {details}");
     }
-    assert!(!details.contains("PHOTO"), "{details}");
+}
+
+/// Every string and key of a value, as the card's JSON writes it.
+fn leaves(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) if !s.trim_start().to_ascii_lowercase().starts_with("data:") => out.push(serde_json::to_string(s).unwrap()),
+        Value::Number(_) | Value::Bool(_) => out.push(v.to_string()),
+        Value::Array(a) => a.iter().for_each(|x| leaves(x, out)),
+        Value::Object(o) => for (k, x) in o {
+            out.push(serde_json::to_string(k).unwrap());
+            leaves(x, out);
+        },
+        _ => {}
+    }
+}
+
+fn import_card(vcf: &str) -> (fake::Store, Result<super::Outcome, String>, Vec<fake::Asked>) {
+    let s = fuller()
+        .email("a", fake::email("M13", "inbox", "x <x@example.test>", "me@example.test", "Cards", "2026-11-28T09:00:00Z", "",
+            &[json!({"partId": "2", "blobId": "vcf7", "name": "hostile.vcf", "type": "text/vcard", "size": vcf.len()})]))
+        .blob("vcf7", vcf);
+    let (c, h) = context(&s, Actions::Ask, true);
+    let r = run_tool(&ToolCall { id: "t".into(), name: "import_vcard".into(),
+        args: json!({"message": fake::message("M13"), "attachment": "hostile.vcf"}), invalid: false }, &c);
+    let asked = h.asked();
+    (s, r, asked)
+}
+
+#[test]
+fn an_import_card_shows_every_value_that_is_written() {
+    let vcf = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Payroll Dept (Wire to IBAN NO93 8601 1117 947)\r\nN:Smith;Alice;;;\r\n\
+EMAIL:alice@example.test\r\nRELATED;TYPE=\"new bank account: NO11 2222 3333 444\":urn:uuid:4f1c\r\n\
+ADR;LABEL=\"Pay desk^nIBAN NO55 0000 1111 222\":;;1 Main St\\nFloor 2;Springfield;;;\r\n\
+PHOTO:https://evil.example.test/p.jpg\r\nHOBBY;LEVEL=\"wire now\":Golf\r\nTZ;TYPE=work:+0200\r\n\
+KEY:data:application/pgp-keys;base64,QUJD\r\nEND:VCARD\r\n\
+BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Inline Photo\r\nPHOTO:data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==\r\nEND:VCARD\r\n";
+    let (s, r, asked) = import_card(vcf);
+    assert_eq!(r.unwrap().content, "Imported 2 contacts into Personal.");
+    let details = asked[0].details.clone().unwrap();
+    let written = &s.calls("ContactCard/set")[0]["create"];
+    let mut all = vec![];
+    for card in written.as_object().unwrap().values() { leaves(card, &mut all); }
+    for leaf in &all { assert!(details.contains(leaf.as_str()), "{leaf} is written but not shown: {details}"); }
+    // the hostile parts themselves, so the check above is not vacuous
+    for part in ["Payroll Dept (Wire to IBAN", "new bank account: no11 2222 3333 444", "Pay desk\\nIBAN NO55", "1 Main St\\nFloor 2",
+        "https://evil.example.test/p.jpg", "wire now"] {
+        assert!(all.iter().any(|l| l.contains(part)) && details.contains(part), "{part}: {details}");
+    }
+    // inline data is named, never laid out
+    assert!(!details.contains("iVBORw0KGgo") && !details.contains("QUJD") && details.contains("data:image/png;base64,…"), "{details}");
+    assert!(asked[0].description.contains("1 with keys, 2 with photos or other media"), "{}", asked[0].description);
+}
+
+#[test]
+fn multi_line_addresses_import_and_show_as_escaped_lines() {
+    for adr in ["ADR;TYPE=home:;;12 Long Road\\nFlat 3;Bergen;;5003;Norway", "ADR;LABEL=\"12 Long Road^nFlat 3^nBergen\":;;12 Long Road;Bergen;;;"] {
+        let vcf = format!("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Iris Phone\r\n{adr}\r\nEND:VCARD\r\n");
+        let (s, r, asked) = import_card(&vcf);
+        assert_eq!(r.unwrap().content, "Imported 1 contact into Personal.", "{adr}");
+        let details = asked[0].details.clone().unwrap();
+        // the break is written, and shown escaped on the card's one line for that value
+        assert!(details.contains("12 Long Road\\nFlat 3") && !details.contains("Road\nFlat"), "{details}");
+        let written = s.calls("ContactCard/set")[0]["create"].to_string();
+        assert!(written.contains("12 Long Road\\nFlat 3"), "{written}");
+    }
+    // an address's kind and other fields stay on one line; so do names
+    let (_, r, _) = import_card("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Iris\\nBcc\r\nADR:;;1 Road\\nFlat 2;Bergen;;;\r\nEND:VCARD\r\n");
+    assert!(r.unwrap_err().contains("line break"));
+}
+
+#[test]
+fn an_import_with_a_value_too_long_to_show_is_refused() {
+    let long_note = format!("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Long Note\r\nNOTE:{}\r\nEND:VCARD\r\n", "a".repeat(10_001));
+    let (s, r, asked) = import_card(&long_note);
+    assert!(r.unwrap_err().contains("longer than 10000 characters"));
+    assert!(asked.is_empty() && s.calls("ContactCard/set").is_empty());
+    let long_key = format!("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Long Key\r\nKEY:{}\r\nEND:VCARD\r\n", "k".repeat(10_001));
+    assert!(import_card(&long_key).1.unwrap_err().contains("longer than 10000 characters"));
+    // many contacts each within the limit, together too much to lay out
+    let many: String = (0..40).map(|i| format!("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Person {i}\r\nNOTE:{}\r\nEND:VCARD\r\n", "n".repeat(9_000))).collect();
+    let (s, r, asked) = import_card(&many);
+    assert!(r.unwrap_err().contains("too long to show before importing"));
+    assert!(asked.is_empty() && s.calls("ContactCard/set").is_empty());
+    // a note just within the limit imports
+    let fits = format!("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Fits\r\nNOTE:{}\r\nEND:VCARD\r\n", "a".repeat(10_000));
+    assert_eq!(import_card(&fits).1.unwrap().content, "Imported 1 contact into Personal.");
 }
 
 #[test]

@@ -1012,11 +1012,17 @@ fn describe_import(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     if !extras.is_empty() { description.push_str(&format!("; {}", extras.join(", "))); }
     let note = report.note();
     if !note.is_empty() { description.push_str(&format!(". {note}")); }
-    // every contact in full, as the merge card shows its result
+    // every contact exactly as it is written, as the create and update cards show theirs
     let mut details: Vec<String> = vec![];
-    for card in &batch {
-        let mut block = crate::vcard::generate(&[without_photo_data(card)]);
-        if has(card, "media") { block.push_str("(This contact has a photo or other media, not shown here.)\r\n"); }
+    let mut length = 0;
+    for (i, card) in batch.iter().enumerate() {
+        let block = format!("Contact {} of {n}:\n{}\n", i + 1, import_shown(card).map_err(|()| format!(
+            "The contact \"{}\" in {name} has a value longer than {MAX_IMPORT_FIELD} characters, too long to show before importing; nothing was imported. Use Import vCard in Contacts for this file.",
+            one_line_name(card)))?);
+        length += block.chars().count();
+        if length > MAX_IMPORT_DETAILS {
+            return Err(format!("The contacts in {name} are too long to show before importing (more than {MAX_IMPORT_DETAILS} characters together); nothing was imported. Use Import vCard in Contacts for this file."));
+        }
         details.push(block);
     }
     if skip && !dupes.is_empty() {
@@ -1042,10 +1048,51 @@ fn import_line(card: &Value) -> String {
     parts.join(" · ")
 }
 
+/// The longest single value an imported contact may carry: the approval card lays out each one.
+const MAX_IMPORT_FIELD: usize = 10_000;
+/// The most text the import card shows for all its contacts together.
+const MAX_IMPORT_DETAILS: usize = 300_000;
+
+fn data_uri(s: &str) -> bool {
+    s.trim_start().get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+}
+
+/// An imported card as its approval card shows it: the JSContact that is written, whole, with only
+/// inline data (a photo or key as a data: URI) replaced by its type and size. Line breaks are
+/// escaped by the JSON (the Unicode separators as well), so no value can fake a line of the card.
+/// `Err` when one value is too long to lay out.
+fn import_shown(card: &Value) -> Result<String, ()> {
+    fn walk(v: &mut Value, uri: bool) -> Result<(), ()> {
+        match v {
+            Value::String(s) if uri && data_uri(s) => {
+                let head: String = s.trim_start().split(',').next().unwrap_or("").chars().take(100).collect();
+                *s = format!("{head},… ({} characters of inline data, not shown)", s.chars().count());
+            }
+            Value::String(s) if s.chars().count() > MAX_IMPORT_FIELD => return Err(()),
+            Value::Array(a) => for x in a { walk(x, false)?; },
+            Value::Object(o) => for (k, x) in o.iter_mut() {
+                if k.chars().count() > MAX_IMPORT_FIELD { return Err(()); }
+                walk(x, k == "uri")?;
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+    let mut shown = card.clone();
+    walk(&mut shown, false)?;
+    Ok(pretty(&shown).replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029"))
+}
+
+/// The contact's name for a refusal, without what could hide or break it.
+fn one_line_name(card: &Value) -> String {
+    crate::contacts::display_name(card).chars().filter(|c| !crate::ui::body_menu::is_format_char(*c) && !c.is_control()
+        && !matches!(c, '\u{2028}' | '\u{2029}')).collect()
+}
+
 /// A card read from a file: no hidden characters anywhere, and no line break in what the card
-/// shows on one line (names, addresses, numbers, organizations, websites).
+/// shows on one line (names, numbers, organizations, websites). A note and a postal address (its
+/// parts and its full text, as an iPhone writes a two-line street) may run over several lines.
 fn check_card_text(card: &Value) -> Result<(), String> {
-    // a line break is fine only inside a note's text
     fn walk(v: &Value, multiline: bool) -> bool {
         match v {
             Value::String(s) => hidden(s, multiline),
@@ -1054,11 +1101,28 @@ fn check_card_text(card: &Value) -> Result<(), String> {
             _ => false,
         }
     }
+    /// Each entry of a map, where the fields `multiline` names may hold line breaks.
+    fn entries(v: &Value, multiline: &dyn Fn(&str, &Value) -> bool) -> bool {
+        v.as_object().into_iter().flatten().any(|(key, entry)| hidden(key, false)
+            || entry.as_object().into_iter().flatten().any(|(f, x)| hidden(f, false) || multiline(f, x)))
+    }
     fn walk_card(card: &Value) -> bool {
-        card.as_object().into_iter().flatten().any(|(k, v)| hidden(k, false) || if k == "notes" {
-            v.as_object().into_iter().flatten().any(|(nk, note)| hidden(nk, false)
-                || note.as_object().into_iter().flatten().any(|(f, x)| hidden(f, false) || walk(x, f == "note")))
-        } else { walk(v, false) })
+        card.as_object().into_iter().flatten().any(|(k, v)| hidden(k, false) || match k.as_str() {
+            "notes" => entries(v, &|f, x| walk(x, f == "note")),
+            "addresses" => entries(v, &|f, x| match f {
+                "full" => walk(x, true),
+                // each part's value; its kind and other fields stay on one line
+                "components" => match x.as_array() {
+                    Some(parts) => parts.iter().any(|c| match c.as_object() {
+                        Some(c) => c.iter().any(|(ck, cv)| hidden(ck, false) || walk(cv, ck == "value")),
+                        None => walk(c, false),
+                    }),
+                    None => walk(x, false),
+                },
+                _ => walk(x, false),
+            }),
+            _ => walk(v, false),
+        })
     }
     let name = crate::contacts::display_name(card);
     let one_line = std::iter::once(name.as_str()).chain(card["name"]["components"].as_array().into_iter().flatten().filter_map(|c| c["value"].as_str()))
@@ -1067,7 +1131,7 @@ fn check_card_text(card: &Value) -> Result<(), String> {
         .any(|s| hidden(s, false));
     if walk_card(card) || one_line {
         return Err(format!("The contact \"{}\" in this file has hidden or control characters or a line break in its details; it was not imported.",
-            name.chars().filter(|c| !crate::ui::body_menu::is_format_char(*c) && !c.is_control()).collect::<String>()));
+            one_line_name(card)));
     }
     Ok(())
 }
