@@ -5,6 +5,7 @@
 //! The body has `model`, `stream: true`, `messages` and `tools` (only when there are any and the
 //! model is not known to reject them). Nothing else: no temperature, max_tokens, tool_choice,
 //! stream_options or parallel_tool_calls.
+use super::anthropic::ModelInfo;
 use super::error::{js_string, truthy, ProviderError};
 pub use super::history::ChatOutcome;
 use super::history::{AssistantTurn, Entry, Raw, ToolCall, ToolDef};
@@ -340,6 +341,104 @@ impl OpenAi {
             return Ok(asm.finish(on_text));
         }
     }
+}
+
+/// The most models and response bytes kept from an OpenAI-compatible `/models` answer.
+pub const MAX_MODELS: usize = 2000;
+pub const MAX_MODELS_BODY: usize = 4 * 1024 * 1024;
+pub(super) const MAX_MODEL_ID: usize = 200;
+pub(super) const NO_MODEL_LIST: &str = "This service doesn't offer a model list. Enter the model's name.";
+const NON_CHAT: [&str; 7] = ["embed", "whisper", "tts", "dall-e", "moderation", "rerank", "transcribe"];
+
+fn is_non_chat(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    NON_CHAT.iter().any(|word| lower.contains(word))
+}
+
+pub(super) fn is_disallowed_char(c: char) -> bool {
+    c.is_control()
+        || (!c.is_ascii()
+            && icu_properties::CodePointMapData::<icu_properties::props::GeneralCategory>::new().get(c)
+                == icu_properties::props::GeneralCategory::Format)
+}
+
+pub(super) fn clean_model_name(name: &str, id: &str, redactor: &super::redact::Redactor) -> String {
+    let cleaned: String = name.trim().chars().filter(|c| !is_disallowed_char(*c)).take(MAX_MODEL_ID).collect();
+    let redacted = redactor.model_name(cleaned.trim());
+    if redacted.is_empty() || redacted == id { String::new() } else { redacted }
+}
+
+fn extract_model(item: &Value) -> Option<(String, String)> {
+    match item {
+        Value::String(s) => Some((s.trim().to_string(), String::new())),
+        Value::Object(o) => {
+            let pick = |k: &str| o.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            let has_id = pick("id").is_some() || pick("model").is_some();
+            let id = pick("id").or_else(|| pick("model")).or_else(|| pick("name"))?;
+            let name = if has_id { pick("name").or_else(|| pick("display_name")).unwrap_or("") }
+                else { pick("display_name").unwrap_or("") };
+            Some((id.to_string(), name.to_string()))
+        }
+        _ => None,
+    }
+}
+
+fn parse_models(body: &Value, redactor: &super::redact::Redactor) -> Result<Vec<ModelInfo>, ProviderError> {
+    let items = body.as_array()
+        .or_else(|| body.get("data").and_then(Value::as_array))
+        .or_else(|| body.get("models").and_then(Value::as_array))
+        .ok_or_else(|| ProviderError::new("The service sent an answer that is not a model list."))?;
+    let mut chat = Vec::new();
+    let mut fallback = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        let Some((id, name)) = extract_model(item) else { continue };
+        if id.is_empty() || id.len() > MAX_MODEL_ID || id.chars().any(is_disallowed_char) { continue; }
+        if redactor.contains_key(&id) || !seen.insert(id.clone()) { continue; }
+        let info = ModelInfo { name: clean_model_name(&name, &id, redactor), id };
+        if !is_non_chat(&info.id) {
+            chat.push(info);
+            if chat.len() >= MAX_MODELS { break; }
+        } else if chat.is_empty() && fallback.len() < MAX_MODELS {
+            fallback.push(info);
+        }
+    }
+    Ok(if chat.is_empty() { fallback } else { chat })
+}
+
+#[cfg(test)]
+fn fetch_models(base_url: &str, api_key: &str, cancel: &Cancel) -> Result<Vec<ModelInfo>, ProviderError> {
+    fetch_models_with_redaction(base_url, api_key, &super::redact::Redactor::new([api_key]), cancel)
+}
+
+pub(super) fn fetch_models_with_redaction(
+    base_url: &str, api_key: &str, redactor: &super::redact::Redactor, cancel: &Cancel,
+) -> Result<Vec<ModelInfo>, ProviderError> {
+    super::block_on(fetch_models_async(trim_url(base_url), api_key.trim().to_string(), redactor, cancel))?
+        .map_err(|error| http::display_error(error, redactor))
+}
+
+async fn fetch_models_async(
+    base: String, key: String, redactor: &super::redact::Redactor, cancel: &Cancel,
+) -> Result<Vec<ModelInfo>, ProviderError> {
+    let url = format!("{base}/models");
+    if !key.is_empty() { http::check_key(&key)?; }
+    let client = http::client(true, &url)?;
+    let mut req = client.get(&url);
+    if !key.is_empty() { req = req.bearer_auth(&key); }
+    let mut resp = http::send(req, cancel).await?;
+    if !resp.status().is_success() {
+        if resp.status().as_u16() == 404 {
+            return Err(ProviderError::http(404, NO_MODEL_LIST));
+        }
+        return Err(http::error_of(resp, cancel).await?);
+    }
+    let body = http::read_body(&mut resp, cancel, MAX_MODELS_BODY + 1).await?.ok_or_else(ProviderError::network)?;
+    if body.len() > MAX_MODELS_BODY {
+        return Err(ProviderError::new("The model list is too large."));
+    }
+    let body: Value = serde_json::from_slice(&body).map_err(|_| ProviderError::new("The service sent an answer that is not JSON."))?;
+    parse_models(&body, redactor)
 }
 
 #[cfg(test)]
@@ -830,5 +929,127 @@ mod tests {
         let shown = format!("{:?}", OpenAi::new("http://h/v1", "m", "sk-secret-123"));
         assert!(!shown.contains("sk-secret"), "{shown}");
         assert!(shown.contains("<redacted>"));
+    }
+
+    #[test]
+    fn openai_models_accepts_every_shape_filters_non_chat_and_allows_no_key() {
+        let data_shape = json!({"data": [
+            {"id": "gpt-4o", "name": "GPT-4o"},
+            {"id": "text-embedding-3-small"},
+            {"id": "whisper-1"},
+            {"id": "tts-1-hd"},
+            {"id": "dall-e-3"},
+            {"id": "omni-moderation-latest"},
+            {"id": "bge-rerank-v2"},
+            {"id": "gpt-4o-transcribe"},
+            {"id": "gpt-4o", "name": "Duplicate"},
+            {"id": "gpt-4o-mini"},
+        ]});
+        let bare_array = json!([
+            {"id": "openrouter/alpha", "name": "Alpha"},
+            {"id": "openrouter/beta"},
+            "openrouter/gamma",
+        ]);
+        let models_shape = json!({"models": [
+            {"name": "llama3:latest"},
+            {"model": "qwen2.5:7b", "name": "Qwen 2.5"},
+            {"id": "mistral", "name": "mistral"},
+        ]});
+        let non_chat_only = json!({"data": [
+            {"id": "text-embedding-3-small"},
+            {"id": "bge-rerank-v2"},
+        ]});
+        let server = FakeServer::start(vec![
+            Reply::json(200, &data_shape.to_string()),
+            Reply::json(200, &bare_array.to_string()),
+            Reply::json(200, &models_shape.to_string()),
+            Reply::json(200, &non_chat_only.to_string()),
+        ]);
+        let base = format!("{}/v1/", server.base);
+        let first = fetch_models(&base, "  sk-test-models  ", &Cancel::new()).unwrap();
+        assert_eq!(first, vec![
+            ModelInfo { id: "gpt-4o".into(), name: "GPT-4o".into() },
+            ModelInfo { id: "gpt-4o-mini".into(), name: String::new() },
+        ]);
+        let second = fetch_models(&base, "", &Cancel::new()).unwrap();
+        assert_eq!(second, vec![
+            ModelInfo { id: "openrouter/alpha".into(), name: "Alpha".into() },
+            ModelInfo { id: "openrouter/beta".into(), name: String::new() },
+            ModelInfo { id: "openrouter/gamma".into(), name: String::new() },
+        ]);
+        let third = fetch_models(&base, "   ", &Cancel::new()).unwrap();
+        assert_eq!(third, vec![
+            ModelInfo { id: "llama3:latest".into(), name: String::new() },
+            ModelInfo { id: "qwen2.5:7b".into(), name: "Qwen 2.5".into() },
+            ModelInfo { id: "mistral".into(), name: String::new() },
+        ]);
+        let fourth = fetch_models(&base, "", &Cancel::new()).unwrap();
+        assert_eq!(fourth.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["text-embedding-3-small", "bge-rerank-v2"]);
+        let reqs = server.requests();
+        assert_eq!(reqs[0].method, "GET");
+        assert_eq!(reqs[0].path, "/v1/models");
+        assert_eq!(reqs[0].header("authorization").as_deref(), Some("Bearer sk-test-models"));
+        assert_eq!(reqs[1].header("authorization"), None);
+        assert_eq!(reqs[2].header("authorization"), None);
+    }
+
+    #[test]
+    fn openai_models_handles_404_redirects_redaction_huge_lists_and_junk() {
+        let key = "sk-openai-models-secret-49201";
+        let other = FakeServer::start(vec![Reply::json(200, r#"{"data":[{"id":"stolen"}]}"#)]);
+        let junk_array = json!({"data": [
+            null, 42, {}, {"id": ""}, {"id": "   "},
+            {"id": "x".repeat(MAX_MODEL_ID + 1)},
+            {"id": "bad\nline"},
+            {"id": format!("leak-{key}")},
+            {"id": "good-model", "name": format!("Name with {key}")},
+        ]});
+        let huge_items: Vec<Value> = (0..2500).map(|i| json!({"id": format!("model-{i:04}")})).collect();
+        let huge_list = json!({"data": huge_items}).to_string();
+        let over_4mib = format!("{{\"data\":[{{\"id\":\"{}\"}}]}}", "a".repeat(MAX_MODELS_BODY + 1024));
+        let server = FakeServer::start(vec![
+            Reply::json(404, r#"{"error":{"message":"Not Found"}}"#),
+            Reply::json(401, &format!(r#"{{"error":{{"message":"Bad key {key}"}}}}"#)),
+            Reply::redirect(302, &format!("{}/v1/models", other.base)),
+            Reply::redirect(302, "/v2/models"),
+            Reply::json(200, r#"{"data":[{"id":"moved-model"}]}"#),
+            Reply::json(200, "<html>not json</html>"),
+            Reply::json(200, r#"{"ok":true}"#),
+            Reply::json(200, &junk_array.to_string()),
+            Reply::json(200, &huge_list),
+            Reply::json(200, &over_4mib),
+        ]);
+        let base = format!("{}/v1", server.base);
+        let e404 = fetch_models(&base, "", &Cancel::new()).unwrap_err();
+        assert_eq!((e404.status, e404.message.as_str()), (Some(404), NO_MODEL_LIST));
+        let e401 = fetch_models(&base, key, &Cancel::new()).unwrap_err();
+        assert!(!e401.message.contains("sk-openai") && e401.message.contains("•••"), "{}", e401.message);
+        let redir = fetch_models(&base, key, &Cancel::new()).unwrap_err();
+        assert!(redir.message.contains("a different address"), "{}", redir.message);
+        assert!(other.requests().is_empty());
+        let same = fetch_models(&base, key, &Cancel::new()).unwrap();
+        assert_eq!(same, vec![ModelInfo { id: "moved-model".into(), name: String::new() }]);
+        assert!(fetch_models(&base, "", &Cancel::new()).unwrap_err().message.contains("not JSON"));
+        assert!(fetch_models(&base, "", &Cancel::new()).unwrap_err().message.contains("not a model list"));
+        let cleaned = fetch_models(&base, key, &Cancel::new()).unwrap();
+        assert_eq!(cleaned, vec![ModelInfo { id: "good-model".into(), name: "Name with •••".into() }]);
+        let capped = fetch_models(&base, "", &Cancel::new()).unwrap();
+        assert_eq!(capped.len(), MAX_MODELS);
+        assert_eq!((capped[0].id.as_str(), capped[MAX_MODELS - 1].id.as_str()), ("model-0000", "model-1999"));
+        assert!(fetch_models(&base, "", &Cancel::new()).unwrap_err().message.contains("too large"));
+    }
+
+    #[test]
+    fn openai_models_drops_unicode_format_chars_in_ids_and_strips_them_from_names() {
+        let payload = json!({"data": [
+            {"id": "bad\u{200B}zwsp"},
+            {"id": "bad\u{202E}rlo"},
+            {"id": "bad\u{2066}lri"},
+            {"id": "bad\u{FEFF}bom"},
+            {"id": "good-id", "name": "Clean\u{200B}\u{202E}\u{2060}\u{FEFF} Name"},
+        ]});
+        let server = FakeServer::start(vec![Reply::json(200, &payload.to_string())]);
+        let list = fetch_models(&format!("{}/v1", server.base), "", &Cancel::new()).unwrap();
+        assert_eq!(list, vec![ModelInfo { id: "good-id".into(), name: "Clean Name".into() }]);
     }
 }

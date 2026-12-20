@@ -462,6 +462,9 @@ async fn fetch_models_async(base: String, key: String, redactor: &super::redact:
         let mut resp = http::send(client.get(&url).headers(headers.clone()), cancel).await?;
         let status = resp.status().as_u16();
         if !resp.status().is_success() {
+            if status == 404 {
+                return Err(ProviderError::http(404, super::openai::NO_MODEL_LIST));
+            }
             let body = http::read_body(&mut resp, cancel, http::MAX_ERROR_BODY).await?.unwrap_or_default();
             let text: String = redactor.json_text(&String::from_utf8_lossy(&body)).chars().take(200).collect();
             return Err(ProviderError::new(format!("The Models API answered {status}: {text}")));
@@ -471,8 +474,9 @@ async fn fetch_models_async(base: String, key: String, redactor: &super::redact:
         let body: Value = serde_json::from_slice(&body).map_err(|_| not_json())?;
         for m in body["data"].as_array().into_iter().flatten() {
             let Some(id) = m["id"].as_str() else { continue };
-            if redactor.contains_key(id) { continue; }
+            if id.chars().any(super::openai::is_disallowed_char) || redactor.contains_key(id) { continue; }
             let name = m["display_name"].as_str().filter(|n| !n.is_empty()).map(String::from).unwrap_or_else(|| model_name(id, &[]));
+            let name: String = name.chars().filter(|c| !super::openai::is_disallowed_char(*c)).collect();
             out.push(ModelInfo { id: id.to_string(), name: redactor.model_name(&name) });
         }
         let last = &body["last_id"];

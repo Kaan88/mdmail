@@ -1,5 +1,6 @@
 //! Claude Code's local provider (3.5). There is no Node helper or separate bridge installation.
 use super::agent::Sink;
+use super::anthropic::ModelInfo;
 use super::bridge::{self, Server};
 use super::claude_process::Process;
 use super::config::{Provider, Settings};
@@ -657,6 +658,145 @@ pub fn ping(settings: &Settings, cancel: &Cancel, approval: Option<&mut dyn FnMu
     let root = approval_dir(&executable.path);
     let executable = authorize_in(executable, &root, cancel, approval)?;
     Ok((ping_path(&executable, cancel)?, executable.path))
+}
+
+const INIT_MODELS_REQUEST: &str = "{\"type\":\"control_request\",\"request_id\":\"m1\",\"request\":{\"subtype\":\"initialize\"}}\n";
+const MODELS_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn old_cli_models(has_list: bool) -> &'static str {
+    if has_list {
+        "This version of Claude Code doesn't list its models. Keeping the previous list."
+    } else {
+        "This version of Claude Code doesn't list its models. Keeping the built-in list."
+    }
+}
+
+/// Asks Claude Code for its models via the stream-json `initialize` control request (no user
+/// message is sent). Account details in the answer are ignored and never logged or stored.
+pub(super) fn fetch_models(
+    settings: &Settings, redactor: &super::redact::Redactor, cancel: &Cancel,
+    approval: Option<&mut dyn FnMut(&Path) -> bool>,
+) -> Result<Vec<ModelInfo>, ProviderError> {
+    fetch_models_within(settings, redactor, cancel, approval, MODELS_TIMEOUT)
+}
+
+pub(super) fn fetch_models_within(
+    settings: &Settings, redactor: &super::redact::Redactor, cancel: &Cancel,
+    approval: Option<&mut dyn FnMut(&Path) -> bool>, timeout: Duration,
+) -> Result<Vec<ModelInfo>, ProviderError> {
+    if cancel.is_cancelled() { return Err(ProviderError::aborted()); }
+    let has_list = settings.connections.iter()
+        .find(|c| c.kind == super::config::Kind::Claude)
+        .is_some_and(|c| !c.model_list.is_empty());
+    let executable = Executable::read(find(&settings.claude_path())?)?;
+    #[cfg(test)]
+    if approval.is_none() { return fetch_models_path(&executable, redactor, cancel, timeout, has_list); }
+    let root = approval_dir(&executable.path);
+    let executable = authorize_in(executable, &root, cancel, approval)?;
+    fetch_models_path(&executable, redactor, cancel, timeout, has_list)
+}
+
+fn parse_init_models(line: &str, redactor: &super::redact::Redactor, has_list: bool) -> Option<Result<Vec<ModelInfo>, ProviderError>> {
+    let val = serde_json::from_str::<Value>(line).ok()?;
+    if val["type"].as_str() != Some("control_response") { return None; }
+    let resp = &val["response"];
+    if resp["request_id"].as_str() != Some("m1") { return None; }
+    if resp["subtype"].as_str() != Some("success") {
+        return Some(Err(ProviderError::new(old_cli_models(has_list))));
+    }
+    let Some(items) = resp["response"].get("models").and_then(Value::as_array) else {
+        return Some(Err(ProviderError::new(old_cli_models(has_list))));
+    };
+    let mut models = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        let pick = |k: &str| item[k].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let value = pick("value");
+        let resolved = pick("resolvedModel");
+        let display = pick("displayName");
+        let (id, name) = if value == Some("default") {
+            ("default".to_string(), "Claude Code default".to_string())
+        } else {
+            let Some(id) = resolved.or(value) else { continue };
+            let name = display.map(String::from).unwrap_or_else(|| super::anthropic::model_name(id, &[]));
+            (id.to_string(), name)
+        };
+        if id.len() > super::openai::MAX_MODEL_ID || id.chars().any(super::openai::is_disallowed_char) { continue; }
+        if redactor.contains_key(&id) || !seen.insert(id.clone()) { continue; }
+        let name = super::openai::clean_model_name(&name, &id, redactor);
+        models.push(ModelInfo { id, name });
+        if models.len() >= super::openai::MAX_MODELS { break; }
+    }
+    Some(Ok(models))
+}
+
+fn fetch_models_path(
+    executable: &Executable, redactor: &super::redact::Redactor, cancel: &Cancel, timeout: Duration, has_list: bool,
+) -> Result<Vec<ModelInfo>, ProviderError> {
+    let scratch = Scratch::new().map_err(io_error)?;
+    let cwd = canonical_cwd(&scratch).map_err(io_error)?;
+    let launch = executable.launch_file(&scratch.0)?;
+    let mut cmd = base_command(&launch.path, &cwd);
+    cmd.args([
+        "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        "--tools", "", "--setting-sources", "", "--disable-slash-commands", "--strict-mcp-config",
+        "--no-session-persistence",
+    ]);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut process = Process::start(&mut cmd).map_err(io_error)?;
+    let pipe_error = || ProviderError::new("Could not open Claude Code's input and output.");
+    let mut stdin = process.child.stdin.take().ok_or_else(pipe_error)?;
+    let stderr = tail(process.child.stderr.take().ok_or_else(pipe_error)?, 4000)?;
+    let mut stdout = BufReader::new(process.child.stdout.take().ok_or_else(pipe_error)?);
+    let (tx, rx) = mpsc::sync_channel(32);
+    std::thread::Builder::new().name("assistant-claude-models".into()).spawn(move || {
+        let mut line = String::new();
+        loop {
+            match bridge::read_line(&mut stdout, &mut line) {
+                Ok(true) => if tx.send(Ok(std::mem::take(&mut line))).is_err() { break; },
+                Ok(false) => break,
+                Err(e) => { let _ = tx.send(Err(e)); break; }
+            }
+        }
+    }).map_err(io_error)?;
+    let _ = stdin.write_all(INIT_MODELS_REQUEST.as_bytes()).and_then(|()| stdin.flush());
+    let started = Instant::now();
+    let mut answer = None;
+    loop {
+        if cancel.is_cancelled() {
+            drop(stdin);
+            drop(process);
+            return Err(ProviderError::aborted());
+        }
+        if started.elapsed() >= timeout {
+            drop(stdin);
+            drop(process);
+            return Err(ProviderError::new("Claude Code did not return its model list in time."));
+        }
+        match rx.recv_timeout(POLL) {
+            Ok(Ok(line)) => {
+                if let Some(parsed) = parse_init_models(&line, redactor, has_list) {
+                    answer = Some(parsed);
+                    break;
+                }
+            }
+            Ok(Err(e)) => {
+                drop(stdin);
+                drop(process);
+                return Err(io_error(e));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    drop(stdin);
+    drop(process);
+    if let Some(result) = answer { return result; }
+    let err = stderr.finish().to_ascii_lowercase();
+    if err.contains("unknown option") || err.contains("input-format") || err.contains("unexpected argument") {
+        return Err(ProviderError::new(old_cli_models(has_list)));
+    }
+    Err(ProviderError::new("Claude Code exited without returning a model list."))
 }
 
 fn ping_path(executable: &Executable, cancel: &Cancel) -> Result<String, ProviderError> {

@@ -73,7 +73,7 @@ impl Check {
         match self {
             Self::Connection(id) if form.conn(id).is_some_and(|c| c.kind == Kind::Claude) => "Looking for Claude Code…",
             Self::Connection(_) => "Testing…",
-            Self::Models(_) => "Asking Anthropic…",
+            Self::Models(_) => "Getting models…",
         }
     }
 
@@ -90,11 +90,16 @@ impl Check {
         }
         let claude = conn.kind == Kind::Claude;
         let (message, ok) = match self {
-            Self::Models(id) => config::refresh_models(form, id, cancel),
+            Self::Models(id) => config::refresh_models_with_approval(form, id, cancel, approval),
             Self::Connection(id) if claude => config::test_connection_progress(form, id, cancel, progress, approval),
             Self::Connection(id) => config::test_connection(form, id, cancel),
         };
-        let message = if !ok && cancel.timed_out() { "The test timed out. Check the service and try again." } else { &message };
+        let message = if !ok && cancel.timed_out() {
+            match self {
+                Self::Models(_) => "Getting models timed out. Check the service and try again.",
+                Self::Connection(_) => "The test timed out. Check the service and try again.",
+            }
+        } else { &message };
         (form.redact(message), ok)
     }
 }
@@ -148,6 +153,13 @@ pub fn edit(form: &mut Settings, key: &str, value: Value) -> bool {
             ("base", Value::Text(v)) => form.set_base_url(&id, &v),
             ("key", Value::Text(v)) => form.set_key(&id, &v),
             ("model" | "claudeModel", Value::Text(v)) => form.conn_mut(&id).unwrap().model = v.trim().into(),
+            ("addModel", Value::Text(v)) => {
+                let m = v.trim();
+                let c = form.conn_mut(&id).unwrap();
+                if c.kind == Kind::OpenAi && !m.is_empty() && m != c.model.trim() && !c.menu_models.iter().any(|x| x == m) {
+                    c.menu_models.push(m.into());
+                }
+            }
             ("path", Value::Text(v)) => form.conn_mut(&id).unwrap().path = v.trim().into(),
             ("enabled", Value::Bool(v)) => form.conn_mut(&id).unwrap().enabled = v,
             ("type", Value::Choice(i)) => match kinds_for(form, &id).get(i) {
@@ -170,6 +182,12 @@ pub fn edit(form: &mut Settings, key: &str, value: Value) -> bool {
         ("ai.effort", Value::Choice(i)) if i < EFFORT.len() => form.effort = EFFORT[i].into(),
         (k, Value::Bool(on)) if k.starts_with("ai.show-model.") => {
             let model = &k["ai.show-model.".len()..];
+            if let Some((id, name)) = model.split_once(':') {
+                if let Some(c) = form.conn_mut(id).filter(|c| c.kind == Kind::OpenAi) {
+                    if !on { c.menu_models.retain(|old| old != name); }
+                    return true;
+                }
+            }
             form.hidden_models.retain(|old| old != model);
             if !on { form.hidden_models.push(model.into()); }
         }
@@ -216,7 +234,7 @@ fn summary(c: &Connection, show_address: bool) -> String {
     let model = c.chosen_model();
     match c.kind {
         Kind::Claude if !c.enabled => "Off · uses Claude Code’s login, no key".into(),
-        Kind::Claude => format!("Uses Claude Code’s login · {}", config::claude_model_name(&model)),
+        Kind::Claude => format!("Uses Claude Code’s login · {}", config::claude_model_name_in(&model, &c.model_list)),
         _ => {
             let address = if show_address { host(&c.base_url) } else { String::new() };
             [c.kind.label().to_string(), address, model].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
@@ -287,7 +305,7 @@ fn connection_rows(s: &Settings, c: &Connection, is_default: bool) -> Vec<Settin
             rows.push(row("text", &key("base"), "API address", ADDRESS_HELP, &c.base_url));
             let note = if reentry { KEY_REENTRY.to_owned() } else { store };
             rows.push(row("password", &key("key"), "API key", &note, if reentry { "" } else { &c.key }));
-            rows.push(row("text", &key("model"), "Model", "Enter a model provided by this service.", &c.model));
+            rows.push(row("text", &key("model"), "Model", "Enter a model name or choose from available models.", &c.model));
         }
         Kind::Claude => {
             let exe = if cfg!(windows) { "Path to claude.exe" } else { "Path to claude" };
@@ -297,14 +315,26 @@ fn connection_rows(s: &Settings, c: &Connection, is_default: bool) -> Vec<Settin
             rows.push(row("button", &format!("ai.test.{}", c.id), "Claude Code connection", "", "Test"));
         }
     }
+    rows.push(row("button", &format!("ai.models.{}", c.id), "Available models", &models_note(c), "Get models"));
     rows.push(row("button", &format!("{MAKE_DEFAULT}{}", c.id), "Default connection",
         "Used unless you select another service in the assistant.", if is_default { "Default ★" } else { "Set as default" }));
-    if c.kind != Kind::OpenAi {
+    if c.kind == Kind::OpenAi {
+        let note = "Your default model is always in the menu. Add more models here; untick one to remove it.";
+        rows.push(row("section", "", "Models in the panel’s menu", note, ""));
+        rows.push(row("text", &key("addModel"), "Add a model to the menu", "Type a model name or choose from available models.", ""));
+        let primary = c.model.trim();
+        let mut seen = std::collections::HashSet::new();
+        for m in &c.menu_models {
+            let m = m.trim();
+            if m.is_empty() || m == primary || !seen.insert(m.to_string()) { continue; }
+            let id = config::hidden_key(&c.id, m);
+            let label = c.model_list.iter().find(|info| info.id == m && !info.name.is_empty()).map_or(m, |info| info.name.as_str());
+            let code = if label == m { "" } else { m };
+            rows.push(SettingRow { on: true, ..row("model", &format!("ai.show-model.{id}"), label, code, "") });
+        }
+    } else {
         let note = "Use the checkboxes to control which models appear. If none are selected, the default stays available.";
         rows.push(row("section", "", "Models in the panel’s menu", note, ""));
-        if c.kind == Kind::Anthropic {
-            rows.push(row("button", &format!("ai.models.{}", c.id), "Anthropic model list", "", "Get the list from Anthropic"));
-        }
         let chosen = c.chosen_model();
         let mut models = c.known_models();
         if !models.iter().any(|m| m.id == chosen) {
@@ -314,11 +344,21 @@ fn connection_rows(s: &Settings, c: &Connection, is_default: bool) -> Vec<Settin
         rows.extend(models.into_iter().filter(|m| seen.insert(m.id.clone())).map(|m| {
             let id = config::hidden_key(&c.id, &m.id);
             let label = if m.name.is_empty() { &m.id } else { &m.name };
-            SettingRow { on: !s.hidden_models.contains(&id), ..row("model", &format!("ai.show-model.{id}"), label, &m.id, "") }
+            let code = if *label == m.id { "" } else { m.id.as_str() };
+            SettingRow { on: !s.hidden_models.contains(&id), ..row("model", &format!("ai.show-model.{id}"), label, code, "") }
         }));
     }
     rows.push(row("button", &format!("ai.remove.{}", c.id), "Remove connection", "Its key is deleted from this computer when you save.", "Remove"));
     rows
+}
+
+fn models_note(c: &Connection) -> String {
+    if !c.model_list.is_empty() {
+        let n = c.model_list.len();
+        return if n == 1 { "1 model known.".into() } else { format!("{n} models known.") };
+    }
+    let known = c.known_models().len();
+    if known == 0 { "No models known yet.".into() } else { format!("{known} built-in models.") }
 }
 
 fn assistant_rows(s: &Settings) -> Vec<SettingRow> {
@@ -455,8 +495,8 @@ mod tests {
         assert!(!config::read_file().unwrap().to_string().contains("test-key"));
         let server = FakeServer::start(vec![Reply::json(200, r#"{"data":[{"id":"claude-preview","display_name":"Preview"},{"id":"other","display_name":"Other"}],"has_more":false}"#)]);
         let id = s.add_named("anthropic", Kind::Anthropic, "").unwrap();
-        s.save().unwrap();
         s.set_base_url(&id, &format!("{}/v1", server.base));
+        s.save().unwrap();
         s.set_key(&id, "temporary-model-list-key");
         s.instructions = "This edit has not been saved.".into();
         assert_eq!(Check::Models(id.clone()).run(&mut s, &Cancel::new(), &mut |_| {}, None), ("1 models.".into(), true));
@@ -468,5 +508,53 @@ mod tests {
         assert_eq!(server.requests()[0].path, "/v1/models?limit=100");
         std::fs::remove_file(path).unwrap();
         crate::secrets::delete(config::OPENAI_SECRET);
+    }
+
+    #[test]
+    fn all_kinds_have_available_models_row_and_openai_menu_add_and_untick() {
+        let mut s = Settings::default();
+        s.add_named("openai", Kind::OpenAi, "openrouter");
+        s.add_named("anthropic", Kind::Anthropic, "");
+        s.add_named("claude", Kind::Claude, "");
+        s.conn_mut("openai").unwrap().model = "openai/gpt-4o-mini".into();
+        for (id, note) in [("openai", "No models known yet."), ("anthropic", "4 built-in models."), ("claude", "6 built-in models.")] {
+            let list = rows(&s, &View { selected: Some(id.into()), ..View::default() });
+            let avail = list.iter().find(|r| r.key == format!("ai.models.{id}")).unwrap_or_else(|| panic!("no Available models for {id}"));
+            assert_eq!((avail.label.as_str(), avail.text.as_str(), avail.desc.as_str()), ("Available models", "Get models", note));
+            assert_eq!(Check::Models(id.into()).starting(&s), "Getting models…");
+        }
+        // Typing a key or address does not fetch anything by itself
+        assert!(edit(&mut s, "ai.c.openai.base", Value::Text("https://api.openai.com/v1".into())));
+        assert!(edit(&mut s, "ai.c.openai.key", Value::Text("sk-typed".into())));
+        assert!(s.conn("openai").unwrap().model_list.is_empty());
+        // After models are loaded, the note reflects the count and Claude/Anthropic checkboxes use the fetched list
+        s.conn_mut("openai").unwrap().model_list = vec![
+            crate::assistant::anthropic::ModelInfo { id: "gpt-4o".into(), name: "GPT-4o".into() },
+            crate::assistant::anthropic::ModelInfo { id: "o3-mini".into(), name: String::new() },
+        ];
+        s.conn_mut("claude").unwrap().model_list = vec![
+            crate::assistant::anthropic::ModelInfo { id: "claude-fable-5-2".into(), name: "Fable 5.2".into() },
+            crate::assistant::anthropic::ModelInfo { id: "default".into(), name: "Claude Code default".into() },
+        ];
+        let o_rows = rows(&s, &View { selected: Some("openai".into()), ..View::default() });
+        assert_eq!(o_rows.iter().find(|r| r.key == "ai.models.openai").unwrap().desc, "2 models known.");
+        assert!(o_rows.iter().any(|r| r.key == "ai.c.openai.addModel" && r.label == "Add a model to the menu"));
+        assert!(!o_rows.iter().any(|r| r.kind == "model"), "only the default model is in the menu at first");
+        // Adding models via addModel creates checked rows; unticking removes them
+        assert!(edit(&mut s, "ai.c.openai.addModel", Value::Text("gpt-4o".into())));
+        assert!(edit(&mut s, "ai.c.openai.addModel", Value::Text("o3-mini".into())));
+        assert!(edit(&mut s, "ai.c.openai.addModel", Value::Text("gpt-4o".into()))); // duplicate ignored
+        assert!(edit(&mut s, "ai.c.openai.addModel", Value::Text("openai/gpt-4o-mini".into()))); // primary ignored
+        assert_eq!(s.conn("openai").unwrap().menu_models, ["gpt-4o", "o3-mini"]);
+        let o_rows = rows(&s, &View { selected: Some("openai".into()), ..View::default() });
+        let checked: Vec<(&str, &str, bool)> = o_rows.iter().filter(|r| r.kind == "model")
+            .map(|r| (r.key.as_str(), r.label.as_str(), r.on)).collect();
+        assert_eq!(checked, [("ai.show-model.openai:gpt-4o", "GPT-4o", true), ("ai.show-model.openai:o3-mini", "o3-mini", true)]);
+        assert!(edit(&mut s, "ai.show-model.openai:gpt-4o", Value::Bool(false)));
+        assert_eq!(s.conn("openai").unwrap().menu_models, ["o3-mini"]);
+        // Claude uses its fetched list for checkboxes
+        let c_rows = rows(&s, &View { selected: Some("claude".into()), ..View::default() });
+        assert_eq!(c_rows.iter().find(|r| r.key == "ai.models.claude").unwrap().desc, "2 models known.");
+        assert!(c_rows.iter().any(|r| r.key == "ai.show-model.claude:claude-fable-5-2" && r.label == "Fable 5.2"));
     }
 }

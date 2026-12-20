@@ -2225,6 +2225,7 @@ impl Shell {
                 self.fm.claude_reply = None;
             }
         }
+        let mut refreshed_models = false;
         if let (Some(form), Some((id, models))) = (&mut page.ai_form, models) {
             if let Some(c) = form.conn_mut(&id) { c.model_list = models; }
             if let Err(e) = form.save_model_menu() {
@@ -2235,12 +2236,14 @@ impl Shell {
                 cx.request_redraw_all();
                 return;
             }
+            refreshed_models = true;
         }
         if ok.is_some() {
             cx.timer_at(&format!("{ASSISTANT_CHECK_FEEDBACK_TIMER}{key}"), cx.now() + ASSISTANT_FEEDBACK_LIFE);
         }
         page.set_ai_feedback(key, &message, ok);
         if page.tab_id() == crate::settings::page::AI { page.load(); }
+        if refreshed_models { self.refresh_assistant_rail(cx); }
         cx.request_redraw_all();
     }
 

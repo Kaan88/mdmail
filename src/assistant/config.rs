@@ -39,7 +39,8 @@ pub const ANTHROPIC_SECRET: &str = "ai-anthropic-key";
 pub const OLD_SECRET: &str = "ai-api-key";
 
 /// `CLAUDE_MODELS`: what Claude on this computer offers (`default` is Claude Code's own pick).
-pub const CLAUDE_MODELS: [(&str, &str); 5] = [
+pub const CLAUDE_MODELS: [(&str, &str); 6] = [
+    ("claude-fable-5-2", "Fable 5.2"),
     ("claude-fable-5-1", "Fable 5.1"),
     ("claude-opus-5-5", "Opus 5.5"),
     ("claude-sonnet-5-5", "Sonnet 5.5"),
@@ -50,6 +51,14 @@ pub const CLAUDE_MODELS: [(&str, &str); 5] = [
 /// `claudeModelName(id)`
 pub fn claude_model_name(id: &str) -> String {
     CLAUDE_MODELS.iter().find(|(i, _)| *i == id).map(|(_, n)| n.to_string()).unwrap_or_else(|| id.to_string())
+}
+
+/// Display name for a Claude Code model, preferring the connection's fetched list.
+pub fn claude_model_name_in(id: &str, known: &[ModelInfo]) -> String {
+    if let Some(m) = known.iter().find(|m| m.id == id && !m.name.is_empty()) {
+        return m.name.clone();
+    }
+    claude_model_name(id)
 }
 
 /// A provider kind, and the id the settings use for it.
@@ -185,8 +194,10 @@ pub struct Connection {
     pub key: String,
     /// The model; for Anthropic and Claude, the default one of its menu entries.
     pub model: String,
-    /// Anthropic: the list fetched from the Models API (only `claude-` ids).
+    /// The list fetched from the service or CLI (Anthropic keeps only `claude-` ids).
     pub model_list: Vec<ModelInfo>,
+    /// OpenAI-compatible: extra models added to the panel's menu besides `model`.
+    pub menu_models: Vec<String>,
     /// Claude on this computer: the CLI's path; empty means found automatically.
     pub path: String,
     /// Off leaves it set up but out of the panel's menu (Claude on this computer's switch).
@@ -207,7 +218,7 @@ impl Connection {
             id: id.into(), kind, name: kind.label().into(),
             preset: if kind == Kind::OpenAi { CUSTOM.into() } else { String::new() },
             base_url: base_url.into(), key: String::new(), model: model.into(), model_list: Vec::new(),
-            path: String::new(), enabled: true, binding: None,
+            menu_models: Vec::new(), path: String::new(), enabled: true, binding: None,
         }
     }
 
@@ -231,11 +242,11 @@ impl Connection {
         Some(self.model.trim()).filter(|m| !m.is_empty()).unwrap_or(fallback).to_string()
     }
 
-    /// The models it offers: Anthropic's fetched list, else the built-in one; Claude Code's.
+    /// The models it offers: the fetched list when present, else the built-in list.
     pub fn known_models(&self) -> Vec<ModelInfo> {
         let info = |(id, name): &(&str, &str)| ModelInfo { id: id.to_string(), name: name.to_string() };
+        if !self.model_list.is_empty() { return self.model_list.clone(); }
         match self.kind {
-            Kind::Anthropic if !self.model_list.is_empty() => self.model_list.clone(),
             Kind::Anthropic => anthropic::CLAUDE_API_MODELS.iter().map(info).collect(),
             Kind::Claude => CLAUDE_MODELS.iter().map(info).collect(),
             Kind::OpenAi => Vec::new(),
@@ -285,13 +296,22 @@ impl Connection {
 
     fn to_value(&self) -> Value {
         let mut v = json!({"id": self.id, "type": self.kind.id(), "name": self.name, "model": self.model, "enabled": self.enabled});
+        let models = || json!(self.model_list.iter().map(|m| json!({"id": m.id, "name": m.name})).collect::<Vec<_>>());
         match self.kind {
-            Kind::OpenAi => { v["preset"] = json!(self.preset); v["baseUrl"] = json!(self.base_url); }
+            Kind::OpenAi => {
+                v["preset"] = json!(self.preset);
+                v["baseUrl"] = json!(self.base_url);
+                if !self.model_list.is_empty() { v["modelList"] = models(); }
+                if !self.menu_models.is_empty() { v["menuModels"] = json!(self.menu_models); }
+            }
             Kind::Anthropic => {
                 v["baseUrl"] = json!(self.base_url);
-                v["modelList"] = json!(self.model_list.iter().map(|m| json!({"id": m.id, "name": m.name})).collect::<Vec<_>>());
+                v["modelList"] = models();
             }
-            Kind::Claude => v["path"] = json!(self.path),
+            Kind::Claude => {
+                v["path"] = json!(self.path);
+                if !self.model_list.is_empty() { v["modelList"] = models(); }
+            }
         }
         v
     }
@@ -307,11 +327,13 @@ impl Connection {
         c.model = text(o, "model", &c.model);
         c.path = text(o, "path", "");
         c.enabled = flag(o, "enabled", true);
+        c.model_list = read_models(o.get("modelList").and_then(Value::as_array).map_or(&[][..], Vec::as_slice));
         if kind == Kind::OpenAi {
             c.preset = preset(&text(o, "preset", CUSTOM)).id.into();
-        }
-        if kind == Kind::Anthropic {
-            c.model_list = read_models(o.get("modelList").and_then(Value::as_array).map_or(&[][..], Vec::as_slice));
+            let mut seen = std::collections::HashSet::new();
+            c.menu_models = o.get("menuModels").and_then(Value::as_array).into_iter().flatten()
+                .filter_map(Value::as_str).map(str::trim).filter(|m| !m.is_empty())
+                .filter(|m| seen.insert((*m).to_string())).map(String::from).collect();
         }
         if kind != Kind::Claude { c.path.clear(); }
         Some(c)
@@ -715,12 +737,14 @@ impl Settings {
         self.set_base_url(id, &url);
     }
 
-    /// Changing the address forgets the form's cached credential. A new key must be entered.
+    /// Changing the address forgets the form's cached credential and fetched model list.
     pub fn set_base_url(&mut self, id: &str, url: &str) {
         let url = trim_url(url);
         let Some(c) = self.conn(id) else { return };
-        if trim_url(&c.base_url) != url { self.set_key(id, ""); }
+        let changed = trim_url(&c.base_url) != url;
+        if changed { self.set_key(id, ""); }
         if let Some(c) = self.conn_mut(id) {
+            if changed { c.model_list.clear(); }
             c.base_url = url;
             if c.kind == Kind::OpenAi && c.preset != CUSTOM && preset(&c.preset).base_url != c.base_url { c.preset = CUSTOM.into(); }
         }
@@ -748,6 +772,9 @@ impl Settings {
                 if redactor.contains_key(value) || (what == "API address" && redactor.contains_key(&crate::mailto::decode_lenient(value))) {
                     return Err(format!("The {label} {what} contains a configured API key. Remove it before continuing."));
                 }
+            }
+            if c.menu_models.iter().any(|model| redactor.contains_key(model)) {
+                return Err(format!("The {label} menu model contains a configured API key. Remove it before continuing."));
             }
         }
         for (label, value) in [
@@ -990,14 +1017,19 @@ impl Settings {
         self.scrub_model_menu(&redactor);
         update_v2_settings(|saved| {
             for c in &mut saved.connections {
-                if let Some(form) = self.conn(&c.id).filter(|f| f.kind == c.kind) { c.model_list.clone_from(&form.model_list); }
+                if let Some(form) = self.conn(&c.id).filter(|f| f.kind == c.kind && trim_url(&c.base_url) == trim_url(&f.base_url)) {
+                    c.model_list.clone_from(&form.model_list);
+                }
             }
             saved.hidden_models.clone_from(&self.hidden_models);
         }).map(|_| ())
     }
 
     fn scrub_model_menu(&mut self, redactor: &super::redact::Redactor) {
-        for c in &mut self.connections { scrub_models(&mut c.model_list, redactor); }
+        for c in &mut self.connections {
+            scrub_models(&mut c.model_list, redactor);
+            c.menu_models.retain(|m| !redactor.contains_key(m));
+        }
     }
 }
 
@@ -1011,10 +1043,13 @@ fn apply_preset(c: &mut Connection, p: &Preset) {
 }
 
 fn read_models(list: &[Value]) -> Vec<ModelInfo> {
-    list.iter().filter_map(|m| Some(ModelInfo {
-        id: m["id"].as_str()?.into(),
-        name: m["name"].as_str().or_else(|| m["display_name"].as_str()).unwrap_or("").into(),
-    })).collect()
+    list.iter().filter_map(|m| {
+        let id = m["id"].as_str()?;
+        if id.chars().any(super::openai::is_disallowed_char) { return None; }
+        let name: String = m["name"].as_str().or_else(|| m["display_name"].as_str()).unwrap_or("")
+            .chars().filter(|c| !super::openai::is_disallowed_char(*c)).collect();
+        Some(ModelInfo { id: id.into(), name })
+    }).collect()
 }
 
 fn scrub_models(models: &mut Vec<ModelInfo>, redactor: &super::redact::Redactor) {
@@ -1041,6 +1076,9 @@ fn scrub_file_models(file: &mut Value, redactor: &super::redact::Redactor) {
         if let Some(c) = c.as_object_mut() {
             c.remove("key");
             if let Some(list) = c.get_mut("modelList") { scrub(list); }
+            if let Some(list) = c.get_mut("menuModels").and_then(Value::as_array_mut) {
+                list.retain(|m| m.as_str().is_some_and(|s| !redactor.contains_key(s)));
+            }
         }
     }
 }
@@ -1365,7 +1403,8 @@ pub fn visible_models(s: &Settings, service: &str, known: &[String], chosen: &st
 }
 
 /// `availableProviders(s)`: the connections filled in enough to use, in the list's order.
-/// * OpenAI-compatible: an address and a model (the key is optional). One entry.
+/// * OpenAI-compatible: an address and a model (the key is optional). Its default model plus any
+///   extra models added to its menu.
 /// * Anthropic: an address and a key. One entry per visible model.
 /// * Claude on this computer: when switched on. One entry per visible model.
 pub fn available_providers(s: &Settings) -> Vec<Provider> {
@@ -1374,14 +1413,31 @@ pub fn available_providers(s: &Settings) -> Vec<Provider> {
         if !c.usable(|| !c.key.trim().is_empty()) { continue; }
         let base_url = if c.kind == Kind::Claude { String::new() } else { trim_url(&c.base_url) };
         if c.kind == Kind::OpenAi {
-            let model = c.model.trim().to_string();
-            list.push(Provider { id: c.id.clone(), kind: c.kind, label: c.kind.label(), title: Some(format!("{} · {model}", c.label())), model, base_url });
+            let display = |id: &str| c.model_list.iter().find(|m| m.id == id && !m.name.is_empty())
+                .map(|m| m.name.clone()).unwrap_or_else(|| id.to_string());
+            let primary = c.model.trim().to_string();
+            list.push(Provider {
+                id: c.id.clone(), kind: c.kind, label: c.kind.label(),
+                title: Some(format!("{} · {}", c.label(), display(&primary))),
+                model: primary.clone(), base_url: base_url.clone(),
+            });
+            let mut seen = std::collections::HashSet::new();
+            seen.insert(primary);
+            for model in &c.menu_models {
+                let model = model.trim();
+                if model.is_empty() || !seen.insert(model.to_string()) { continue; }
+                list.push(Provider {
+                    id: hidden_key(&c.id, model), kind: c.kind, label: c.kind.label(),
+                    title: Some(format!("{} · {}", c.label(), display(model))),
+                    model: model.to_string(), base_url: base_url.clone(),
+                });
+            }
             continue;
         }
         let known: Vec<String> = c.known_models().into_iter().map(|m| m.id).collect();
         let prefix = if c.kind == Kind::Claude && c.label() == Kind::Claude.label() { "Claude" } else { c.label() };
         for model in visible_models(s, &c.id, &known, &c.chosen_model()) {
-            let name = if c.kind == Kind::Claude { claude_model_name(&model) } else { anthropic::model_name(&model, &c.model_list) };
+            let name = if c.kind == Kind::Claude { claude_model_name_in(&model, &c.model_list) } else { anthropic::model_name(&model, &c.model_list) };
             list.push(Provider {
                 id: hidden_key(&c.id, &model), kind: c.kind, label: c.kind.label(),
                 title: Some(format!("{prefix} · {name}")), model, base_url: base_url.clone(),
@@ -1423,7 +1479,7 @@ pub fn pick_provider(s: &Settings, preferred: Option<&str>) -> Option<Provider> 
     let list = available_providers(s);
     let preferred = preferred.filter(|p| !p.is_empty());
     let pref_conn = preferred.map(|p| p.split(':').next().unwrap_or(""));
-    let chosen = |id: &str| s.conn(id).filter(|c| c.kind != Kind::OpenAi).map(Connection::chosen_model);
+    let chosen = |id: &str| s.conn(id).map(Connection::chosen_model);
     let default = s.default_conn().map(|c| c.id.clone()).unwrap_or_default();
     let find = |f: &dyn Fn(&Provider) -> bool| list.iter().find(|p| f(p)).cloned();
     let is_chosen = |p: &Provider| chosen(p.conn_id()).is_none_or(|m| m == p.model);
@@ -1552,27 +1608,65 @@ pub fn claude_only(list: Vec<ModelInfo>) -> Vec<ModelInfo> {
     list.into_iter().filter(|m| m.id.starts_with("claude-")).collect()
 }
 
-/// `Get the list from Anthropic`: fetches the list over Anthropic connection `id`'s form values
-/// and puts it into its `model_list` (the caller saves `s`): the text to show and whether it
-/// worked.
+/// `Get models`: fetches the list over connection `id`'s form values (OpenAI-compatible,
+/// Anthropic or Claude on this computer) and puts it into its `model_list` (the caller saves `s`):
+/// the text to show and whether it worked.
 pub fn refresh_models(s: &mut Settings, id: &str, cancel: &Cancel) -> (String, bool) {
+    refresh_models_with_approval(s, id, cancel, None)
+}
+
+pub(crate) fn refresh_models_with_approval(
+    s: &mut Settings, id: &str, cancel: &Cancel,
+    approval: Option<&mut dyn FnMut(&std::path::Path) -> bool>,
+) -> (String, bool) {
     let redactor = s.provider_redactor();
     if let Err(message) = s.validate_provider_fields(&redactor) {
         return (message, false);
     }
-    let Some(conn) = s.conn(id).filter(|c| c.kind == Kind::Anthropic) else {
+    let Some(conn) = s.conn(id).cloned() else {
         return (redactor.text("Fill in the address and the key first."), false);
     };
-    let base = trim_url(&conn.base_url);
-    if conn.key.trim().is_empty() || base.is_empty() {
-        return (redactor.text("Fill in the address and the key first."), false);
-    }
-    if let Err(e) = key_check(conn, &base) {
-        return (redactor.text(&e.message), false);
-    }
-    match anthropic::fetch_models_with_redaction(&base, &conn.key, &redactor, cancel) {
+    let result = match conn.kind {
+        Kind::OpenAi => {
+            let base = trim_url(&conn.base_url);
+            if base.is_empty() {
+                return (redactor.text("Fill in the address first."), false);
+            }
+            if let Err(e) = key_check(&conn, &base) {
+                return (redactor.text(&e.message), false);
+            }
+            super::openai::fetch_models_with_redaction(&base, &conn.key, &redactor, cancel).map_err(|e| {
+                if e.kind == super::error::ErrorKind::Network {
+                    format!("Can't reach {base}. Check the address and your connection.")
+                } else if matches!(e.status, Some(401 | 403)) {
+                    format!("The service refused the key ({}). Check the API key.", e.message)
+                } else {
+                    e.message
+                }
+            })
+        }
+        Kind::Anthropic => {
+            let base = trim_url(&conn.base_url);
+            if conn.key.trim().is_empty() || base.is_empty() {
+                return (redactor.text("Fill in the address and the key first."), false);
+            }
+            if let Err(e) = key_check(&conn, &base) {
+                return (redactor.text(&e.message), false);
+            }
+            anthropic::fetch_models_with_redaction(&base, &conn.key, &redactor, cancel)
+                .map(claude_only)
+                .map_err(|e| {
+                    if e.kind == super::error::ErrorKind::Network {
+                        format!("Can't reach {base}. Check the address and your connection.")
+                    } else {
+                        e.message
+                    }
+                })
+        }
+        Kind::Claude => super::claude::fetch_models(s, &redactor, cancel, approval).map_err(|e| e.message),
+    };
+    match result {
         Ok(list) => {
-            let list = claude_only(list);
             if list.is_empty() {
                 return (redactor.text("The list came back empty."), false);
             }
@@ -1580,7 +1674,7 @@ pub fn refresh_models(s: &mut Settings, id: &str, cancel: &Cancel) -> (String, b
             if let Some(c) = s.conn_mut(id) { c.model_list = list; }
             (redactor.text(&format!("{n} models.")), true)
         }
-        Err(e) => (redactor.text(&e.message), false),
+        Err(message) => (redactor.text(&message), false),
     }
 }
 
@@ -1966,10 +2060,10 @@ mod tests {
         // all three at once, in menu order
         let all = s(Slots { openai_base_url: "http://h/v1".into(), openai_model: "m".into(), anthropic_key: "k".into(), claude_local: true, ..Slots::default() });
         let list = available_providers(&all);
-        assert_eq!(list.len(), 1 + 4 + 5);
-        assert_eq!(list[5].id, "claude:claude-fable-5-1");
-        assert_eq!(list[9].title.as_deref(), Some("Claude · Claude Code default"));
-        assert_eq!(list[9].base_url, "");
+        assert_eq!(list.len(), 1 + 4 + 6);
+        assert_eq!(list[5].id, "claude:claude-fable-5-2");
+        assert_eq!(list[10].title.as_deref(), Some("Claude · Claude Code default"));
+        assert_eq!(list[10].base_url, "");
     }
 
     #[test]
@@ -2013,7 +2107,7 @@ mod tests {
         assert_eq!(pick(&all, Some("anthropic")).as_deref(), Some("anthropic:claude-opus-5-5"));
         // a hidden or unknown model of a connection: its default, else its first
         assert_eq!(pick(&a, Some("anthropic:claude-gone")).as_deref(), Some("anthropic:claude-haiku-5-5"));
-        assert_eq!(pick(&all, Some("claude:old-model")).as_deref(), Some("claude:claude-fable-5-1"));
+        assert_eq!(pick(&all, Some("claude:old-model")).as_deref(), Some("claude:claude-fable-5-2"));
         let c = Slots { default_provider: Kind::Claude, ..all.clone() };
         assert_eq!(pick(&c, Some("claude:old-model")).as_deref(), Some("claude:claude-sonnet-5-5"));
         // a preferred connection that is not usable: the default
@@ -2021,7 +2115,7 @@ mod tests {
         assert_eq!(pick(&no_claude, Some("claude:claude-opus-5-5")).as_deref(), Some("anthropic:claude-haiku-5-5"));
         // the default not usable: the first entry
         let only_claude = Slots { default_provider: Kind::Anthropic, claude_local: true, ..Slots::default() };
-        assert_eq!(pick(&only_claude, None).as_deref(), Some("claude:claude-fable-5-1"));
+        assert_eq!(pick(&only_claude, None).as_deref(), Some("claude:claude-fable-5-2"));
         // default model hidden: another model of the default connection
         let hidden = Slots { hidden_models: vec!["anthropic:claude-haiku-5-5".into()], ..a.clone() };
         assert_eq!(pick(&hidden, None).as_deref(), Some("anthropic:claude-opus-5-5"));
@@ -2716,6 +2810,150 @@ mod tests {
         let p = pick_provider(&st, None).unwrap();
         let error = complete(&st, &p, "system", "prompt", &Cancel::new(), &mut |_| {}).unwrap_err();
         assert!(error.message.contains("wasn't found"));
+    }
+
+    #[test]
+    fn model_list_and_menu_models_round_trip_old_files_and_drop_on_change() {
+        let mut st = Settings::default();
+        st.add_named("openai", Kind::OpenAi, "openrouter");
+        st.add_named("anthropic", Kind::Anthropic, "");
+        st.add_named("claude", Kind::Claude, "");
+        let o = st.conn_mut("openai").unwrap();
+        o.model = "openai/gpt-4o-mini".into();
+        o.model_list = vec![
+            ModelInfo { id: "openai/gpt-4o-mini".into(), name: "GPT-4o mini".into() },
+            ModelInfo { id: "openai/gpt-4o".into(), name: "GPT-4o".into() },
+        ];
+        o.menu_models = vec!["openai/gpt-4o".into(), "qwen2.5:7b".into()];
+        st.conn_mut("anthropic").unwrap().model_list = vec![ModelInfo { id: "claude-opus-5-5".into(), name: "Opus 5.5".into() }];
+        st.conn_mut("claude").unwrap().model_list = vec![
+            ModelInfo { id: "claude-fable-5-2".into(), name: "Fable 5.2".into() },
+            ModelInfo { id: "default".into(), name: "Claude Code default".into() },
+        ];
+        let val = st.to_value();
+        let back = Settings::from_value(&val, &|_| None);
+        assert_eq!(back, st);
+        assert_eq!(back.conn("openai").unwrap().known_models().len(), 2);
+        assert_eq!(back.conn("claude").unwrap().known_models().len(), 2);
+        // Older v3 file (no modelList/menuModels on openai or claude) loads unchanged.
+        let old_v3 = json!({
+            "version": 3, "defaultConnection": "openai",
+            "connections": [
+                {"id": "openai", "type": "openai", "name": "OpenAI", "preset": "openai", "baseUrl": "https://api.openai.com/v1", "model": "gpt-4o", "enabled": true},
+                {"id": "claude", "type": "claude", "name": "Claude on this computer", "model": "claude-sonnet-5-5", "path": "", "enabled": true}
+            ]
+        });
+        let loaded = Settings::from_value(&old_v3, &|_| None);
+        assert!(loaded.conn("openai").unwrap().model_list.is_empty());
+        assert!(loaded.conn("openai").unwrap().menu_models.is_empty());
+        assert_eq!(loaded.conn("openai").unwrap().model, "gpt-4o");
+        assert!(loaded.conn("claude").unwrap().known_models().iter().any(|m| m.id == "claude-fable-5-2"));
+        // Trailing slash keeps the list; changing address or type drops it.
+        st.set_base_url("openai", "https://openrouter.ai/api/v1/");
+        assert_eq!(st.conn("openai").unwrap().model_list.len(), 2);
+        st.set_base_url("openai", "http://localhost:11434/v1");
+        assert!(st.conn("openai").unwrap().model_list.is_empty());
+        st.conn_mut("openai").unwrap().model_list.push(ModelInfo { id: "m".into(), name: String::new() });
+        assert!(st.set_kind("openai", Kind::Anthropic));
+        assert!(st.conn("openai").unwrap().model_list.is_empty());
+        assert!(st.conn("openai").unwrap().menu_models.is_empty());
+    }
+
+    #[test]
+    fn openai_refresh_models_checks_key_origin_errors_and_keeps_prior_list() {
+        let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        clean_store();
+        let home = FakeServer::start(vec![
+            Reply::json(200, r#"{"data":[{"id":"gpt-4o-mini"},{"id":"gpt-4o"}]}"#),
+            Reply::json(404, ""),
+            Reply::json(401, r#"{"error":{"message":"Incorrect API key"}}"#),
+            Reply::json(200, r#"{"data":[]}"#),
+        ]);
+        let elsewhere = FakeServer::start(vec![Reply::json(200, r#"{"data":[{"id":"stolen"}]}"#)]);
+        let mut st = Settings::default();
+        st.add_named("openai", Kind::OpenAi, CUSTOM);
+        assert_eq!(refresh_models(&mut st, "openai", &Cancel::new()), ("Fill in the address first.".into(), false));
+        st.set_base_url("openai", &format!("{}/v1", home.base));
+        // Works without a key (Ollama / LM Studio)
+        assert_eq!(refresh_models(&mut st, "openai", &Cancel::new()), ("2 models.".into(), true));
+        assert_eq!(home.requests()[0].header("authorization"), None);
+        let saved_list = st.conn("openai").unwrap().model_list.clone();
+        // 404, 401, empty list, unreachable all keep the prior list
+        assert_eq!(refresh_models(&mut st, "openai", &Cancel::new()),
+            ("This service doesn't offer a model list. Enter the model's name.".into(), false));
+        assert_eq!(st.conn("openai").unwrap().model_list, saved_list);
+        let (msg401, ok401) = refresh_models(&mut st, "openai", &Cancel::new());
+        assert!(!ok401 && msg401.contains("refused the key") && msg401.contains("401"), "{msg401}");
+        assert_eq!(st.conn("openai").unwrap().model_list, saved_list);
+        assert_eq!(refresh_models(&mut st, "openai", &Cancel::new()), ("The list came back empty.".into(), false));
+        assert_eq!(st.conn("openai").unwrap().model_list, saved_list);
+        // Stored key bound to `home` is NOT sent to `elsewhere`
+        st.set_key("openai", "sk-stored-models-origin");
+        st.save().unwrap();
+        let mut file = read_file().unwrap();
+        file["assistant"]["connections"][0]["baseUrl"] = json!(format!("{}/v1", elsewhere.base));
+        write_file(&file).unwrap();
+        let mut moved = Settings::load();
+        let (msg, ok) = refresh_models(&mut moved, "openai", &Cancel::new());
+        assert!(!ok && msg.contains("saved for"), "{msg}");
+        assert!(elsewhere.requests().is_empty());
+        // Unreachable address says can't reach
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        st.set_base_url("openai", &format!("http://127.0.0.1:{port}/v1"));
+        let (net, ok) = refresh_models(&mut st, "openai", &Cancel::new());
+        assert!(!ok && net.contains("Can't reach"), "{net}");
+        clean_store();
+    }
+
+    #[test]
+    fn openai_menu_models_offer_pick_and_chat_with_the_selected_model() {
+        let server = FakeServer::start(vec![answer()]);
+        let mut st = Settings::default();
+        st.add_named("openai", Kind::OpenAi, CUSTOM);
+        let c = st.conn_mut("openai").unwrap();
+        c.name = "Local".into();
+        c.base_url = format!("{}/v1", server.base);
+        c.model = "gpt-4o-mini".into();
+        c.model_list = vec![ModelInfo { id: "qwen2.5:7b".into(), name: "Qwen 2.5 7B".into() }];
+        c.menu_models = vec!["gpt-4o".into(), "qwen2.5:7b".into(), "gpt-4o-mini".into()];
+        let list = available_providers(&st);
+        assert_eq!(ids(&list), ["openai", "openai:gpt-4o", "openai:qwen2.5:7b"]);
+        assert_eq!(list[2].title.as_deref(), Some("Local · Qwen 2.5 7B"));
+        assert_eq!(list[2].model, "qwen2.5:7b");
+        assert_eq!(pick_provider(&st, None).unwrap().id, "openai");
+        let picked = pick_provider(&st, Some("openai:qwen2.5:7b")).unwrap();
+        assert_eq!(picked.model, "qwen2.5:7b");
+        assert_eq!(pick_provider(&st, Some("openai:removed")).unwrap().id, "openai");
+        let reply = complete(&st, &picked, "sys", "hi", &Cancel::new(), &mut |_| {}).unwrap();
+        assert_eq!(reply, "OK");
+        let body: Value = serde_json::from_str(&server.requests()[0].body).unwrap();
+        assert_eq!(body["model"], "qwen2.5:7b");
+    }
+
+    #[test]
+    fn save_model_menu_does_not_overwrite_saved_list_for_an_unsaved_address() {
+        let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        clean_store();
+        let server = FakeServer::start(vec![Reply::json(200, r#"{"data":[{"id":"openrouter/new-model"}]}"#)]);
+        let mut st = Settings::default();
+        st.add_named("openai", Kind::OpenAi, "openai");
+        st.conn_mut("openai").unwrap().model_list = vec![ModelInfo { id: "gpt-4o".into(), name: "GPT-4o".into() }];
+        st.save().unwrap();
+        // Switch the form to another address (unsaved), fetch its models, then discard (no Save)
+        let mut form = Settings::load();
+        form.set_base_url("openai", &format!("{}/v1", server.base));
+        assert_eq!(refresh_models(&mut form, "openai", &Cancel::new()), ("1 models.".into(), true));
+        assert_eq!(form.conn("openai").unwrap().model_list[0].id, "openrouter/new-model");
+        form.save_model_menu().unwrap();
+        let on_disk = Settings::load();
+        assert_eq!(on_disk.conn("openai").unwrap().base_url, "https://api.openai.com/v1");
+        assert_eq!(on_disk.conn("openai").unwrap().model_list, [ModelInfo { id: "gpt-4o".into(), name: "GPT-4o".into() }]);
+        // Saving the form writes both the new address and its fetched model list
+        form.save().unwrap();
+        let saved = Settings::load();
+        assert_eq!(saved.conn("openai").unwrap().base_url, format!("{}/v1", server.base));
+        assert_eq!(saved.conn("openai").unwrap().model_list[0].id, "openrouter/new-model");
+        clean_store();
     }
 }
 

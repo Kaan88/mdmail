@@ -718,7 +718,7 @@ export const REWRITES = {
 ### 2.22 Connection tests and model list
 
 - `Test connection` (OpenAI-compatible, Anthropic) and `Test` (Claude on this computer), and
-  `Get the list from Anthropic`. Described in 4.4.
+  `Get models` (`Available models`, for all three connection kinds). Described in 4.4.
 
 ---
 
@@ -1139,19 +1139,22 @@ The assistant sends the message you are looking at, your question and anything i
 | OpenAI-compatible service | | | | `OpenAI, Ollama, LM Studio, OpenRouter or any service that speaks the Chat Completions API.` |
 | | API address (`openaiBaseUrl`) | URL | `https://api.openai.com/v1` | `Up to and including /v1. Ollama: http://localhost:11434/v1. Leave empty to not use it.` |
 | | API key (`openaiKey`) | password + `Show`/`Hide` | `sk-…` | `Ollama needs no key; leave it empty.` |
-| | Model (`openaiModel`) | text | `gpt-4o-mini, or qwen2.5:7b on Ollama` | |
+| | Model (`openaiModel`) | combo over known models | `gpt-4o-mini, or qwen2.5:7b on Ollama` | `Enter a model name or choose from available models.` |
+| | `Available models` | button `Get models` + count note | | |
 | | `Test connection` | button + result | | |
+| | Models in the panel's menu | `Add a model to the menu` combo + checkbox list | default model only | `Your default model is always in the menu. Add more models here; untick one to remove it.` |
 | Anthropic | API address (`anthropicBaseUrl`) | URL | `https://api.anthropic.com/v1` | `https://api.anthropic.com/v1, or a gateway that speaks the Messages API.` |
 | | API key (`anthropicKey`) | password + Show | `sk-ant-…` | |
-| | Model (`anthropicModel`) | text | `claude-haiku-5-5` | `For example claude-haiku-5-5 (fast and cheap), claude-haiku-4-5, claude-sonnet-5-5 or claude-opus-5-5.` |
+| | Model (`anthropicModel`) | combo over known models | `claude-haiku-5-5` | `Enter a model name or choose from available models.` |
+| | `Available models` | button `Get models` + count note | | |
 | | `Test connection` | button | | |
 | | Models in the panel's menu | checkbox list (`Name` + `id` in code font) | all ticked | `Untick models you don't want to see. The default model above is always offered.` |
-| | `Get the list from Anthropic` | button + result | | |
 | Claude on this computer | | | | `Uses the Claude Code app you have installed and its login, so no API key is needed. Needs the small helper from the add-on's native folder (run native\install.ps1 once; the Linux AppImage does it for you).` (the script name shows per OS) |
 | | `Use Claude on this computer` (`claudeLocal`) | checkbox | off | |
-| | Model (`claudeModel`) | text with suggestions (the 5 `CLAUDE_MODELS`, `default` shown as `Claude Code's own default`) | `claude-sonnet-5-5` | `The model used by default. All of these can be picked in the panel too; any model name Claude Code accepts works (e.g. opus, sonnet).` |
+| | Model (`claudeModel`) | combo over known models (fetched list, else the 6 built-in `CLAUDE_MODELS` including Fable 5.2) | `claude-sonnet-5-5` | `The model used by default. All of these can be picked in the panel too; any model name Claude Code accepts works (e.g. opus, sonnet).` |
 | | Path to `claude.exe` / `claude` (optional) (`claudePath`) | text | `Found automatically` | |
 | | `Test` | button | | |
+| | `Available models` | button `Get models` + count note | | |
 | | Models in the panel's menu | checkbox list | all ticked | same help as above |
 | Assistant | Default service (`defaultProvider`) | select: `OpenAI-compatible`, `Anthropic`, `Claude on this computer` | OpenAI-compatible | `Used when several services are set up. You can switch in the panel.` |
 | | Instructions for the assistant (`instructions`) | textarea, 12 rows | `For example:` / `Write in British English.` / `Sign off with "Kind regards, <name>".` (the extension shows the owner's first name here; replaced for privacy) / `Never promise delivery dates.` | `Added to every request: your tone, sign-offs, languages, things never to say, background about you and your work. No length limit (very long instructions make every request slower and, with paid services, more expensive).` + live count `${n} characters.` |
@@ -1249,10 +1252,27 @@ only when everything else is hidden.
 - **Claude `Test`:** `Looking for Claude Code…`, ping (gets the version), then `Found ${version}.
   Asking ${model or "the default model"}…`, then the same test prompt through Claude Code. Success:
   `Works: ${version}, ${model} said “${first 40 chars}”.`
-- **`Get the list from Anthropic`:** needs address and key (`Fill in the address and the key
-  first.`), host access, `Asking Anthropic…`, fetch (3.2), keep `claude-*` ids, empty → `The list came
-  back empty.`, else saves `anthropicModelList` and the current `hiddenModels`, redraws the checkbox
-  list, `${n} models.`
+- **`Get models` (`Available models`, all three kinds):** nothing is fetched automatically when typing
+  a key or address; only the button starts a fetch. Shows `Getting models…` and runs one
+  `refresh_models` for all three kinds:
+  - **OpenAI-compatible:** needs an address (`Fill in the address first.`), key optional (Ollama, LM
+    Studio), key bound to its origin (`key_check`), cross-origin redirects refused, 4 MiB / 2,000-model
+    caps, errors redacted. Calls `GET <base>/models` and accepts `{"data":[{"id", "name"?}]}`, a bare
+    array, or `{"models":[{"name"|"id"|"model"}]}`; keeps service order, drops empty, overlong,
+    control/Unicode-format (`Cf`), duplicate and key-containing ids, and filters non-chat ids
+    (`embed`, `whisper`, `tts`, `dall-e`, `moderation`, `rerank`, `transcribe`) unless nothing else is
+    left. 404 → `This service doesn't offer a model list. Enter the model's name.`
+  - **Anthropic:** needs address and key (`Fill in the address and the key first.`), paged Models API
+    fetch (3.2), keeps `claude-*` ids.
+  - **Claude on this computer:** starts the approved CLI with the same lookup and isolation flags and
+    `--input-format stream-json --output-format stream-json`, writes one `initialize`
+    `control_request` (no user message), reads only `response.models` (ignoring account details),
+    stores `resolvedModel` (else `value`) and `displayName`, keeps `default` as `default` /
+    `Claude Code default`, and ends the process on answer, timeout or cancel. An older CLI without
+    `models` keeps the built-in or previous list and says so.
+  - Empty → `The list came back empty.` (keeping the previous list on any error); otherwise stores
+    `modelList` on the connection (persisted immediately only when the saved address matches the
+    form's), updates the combo suggestions and menu list, and reports `${n} models.`
 
 ### 4.5 Multiple providers and the pick
 
