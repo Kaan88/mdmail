@@ -1303,9 +1303,9 @@ fn is_cond_support_lists(text: &str) -> bool {
 
 fn is_cond_skip_in_content(text: &str) -> bool {
     let low = text.trim().to_ascii_lowercase();
-    // the last two hold nothing to read: the second break of a line break that ends a paragraph, and
-    // the filler row of a table with uneven columns
-    ["!supportlists", "!vml", "!supportemptyparas", "!supportlinebreaknewline", "!supportmisalignedcolumns"]
+    // the last one is the filler row of a table with uneven columns. `!supportLineBreakNewLine` is read:
+    // Word's second break is what shows the empty line of a break that ends a paragraph
+    ["!supportlists", "!vml", "!supportemptyparas", "!supportmisalignedcolumns"]
         .iter().any(|name| low.contains(name))
 }
 
@@ -1731,13 +1731,23 @@ struct CellBuf {
 }
 
 /// An open `<ul>`/`<ol>` and the number its next item has.
-struct DomList { ordered: bool, next: i64, style: u8 }
+struct DomList {
+    ordered: bool,
+    next: i64,
+    style: u8,
+    /// `list-style: none` on the list itself.
+    no_marker: bool,
+    /// It has a `start`, so its numbers are its own also where `aria-level` is not its depth.
+    has_start: bool,
+    /// `aria-level` of its first item.
+    first_level: Option<usize>,
+}
 
 impl DomList {
     fn new(tag: &str, attrs: &[Attribute]) -> Self {
         let next = attr_val(attrs, "start").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(1);
         let style = attr_val(attrs, "type").and_then(|v| v.trim().bytes().next()).unwrap_or(b'1');
-        Self { ordered: tag == "ol", next, style }
+        Self { ordered: tag == "ol", next, style, no_marker: false, has_start: has_attr(attrs, "start"), first_level: None }
     }
 
     /// The number and the typed marker of the item that opens now; None in a bullet list.
@@ -1757,6 +1767,8 @@ impl DomList {
 
 enum LeaveAction {
     PopStyle,
+    /// A block that stood first in an open heading: what follows it is a line of its own.
+    EndBlockInHeading,
     PopDivLike { in_summary: bool },
     EndPara,
     EndHeading,
@@ -2147,6 +2159,16 @@ impl<'a> Emitter<'a> {
             LeaveAction::PopStyle => {
                 if self.styles.len() > 1 { self.styles.pop(); }
             }
+            LeaveAction::EndBlockInHeading => {
+                if let Some((kind, align)) = self.cur_block.as_ref()
+                    .filter(|b| matches!(b.kind, BlockKind::Heading(_)) && b.has_content())
+                    .map(|b| (b.kind, b.align))
+                {
+                    self.flush_block();
+                    self.cur_block = Some(OpenBlock::new(kind, align));
+                }
+                if self.styles.len() > 1 { self.styles.pop(); }
+            }
             LeaveAction::PopDivLike { in_summary } => {
                 if in_summary { self.in_heading_or_summary = self.in_heading_or_summary.saturating_sub(1); }
                 if self.cell_buf.is_some() {
@@ -2172,6 +2194,7 @@ impl<'a> Emitter<'a> {
             LeaveAction::EndHeading => {
                 self.in_heading_or_summary = self.in_heading_or_summary.saturating_sub(1);
                 if self.cell_buf.is_some() {
+                    self.flush_cell_pending_prefix();
                     if self.cell_buf.as_ref().is_some_and(|c| !c.parts.is_empty()) { self.cell_need_br = true; }
                 } else if self.in_li > 0 {
                     if self.cur_block.as_ref().is_some_and(OpenBlock::has_content) { self.li_need_br = true; }
@@ -2509,7 +2532,9 @@ impl<'a> Emitter<'a> {
                             self.discard_empty_li();
                             self.flush_block();
                         }
-                        self.dom_lists.push(DomList::new(tag, attrs));
+                        let mut list = DomList::new(tag, attrs);
+                        list.no_marker = decls.list_style_none == Some(true);
+                        self.dom_lists.push(list);
                         self.styles.push(st);
                         work.push(Step::Leave(LeaveAction::EndDomList));
                         for child in visible_children(self.nodes, id).into_iter().rev() {
@@ -2525,8 +2550,14 @@ impl<'a> Emitter<'a> {
                             .and_then(|v| v.trim().parse::<usize>().ok())
                             .filter(|&n| n >= 1);
                         // In a flat Google Docs `<ol>`, sub-items carry `aria-level` > DOM depth
-                        // and do not advance or inherit the outer `<ol>`'s counter.
+                        // and do not advance or inherit the outer `<ol>`'s counter. Word Online puts every
+                        // item in a list of its own: there `start` is the number of a deeper item too.
+                        let own_start = self.dom_lists.last_mut().is_some_and(|l| {
+                            let first = *l.first_level.get_or_insert(aria_level.unwrap_or(1));
+                            l.has_start && aria_level == Some(first)
+                        });
                         let use_dom_num = self.cell_buf.is_some()
+                            || own_start
                             || aria_level.is_none_or(|a| a == self.dom_lists.len())
                             || has_attr(attrs, "value");
                         let number = if use_dom_num {
@@ -2536,7 +2567,9 @@ impl<'a> Emitter<'a> {
                         };
                         if let Some(cell) = &mut self.cell_buf {
                             if !cell.parts.is_empty() { self.cell_need_br = true; }
-                            if !list_style_none {
+                            let no_marker = decls.list_style_none
+                                .unwrap_or_else(|| self.dom_lists.last().is_some_and(|l| l.no_marker));
+                            if !no_marker {
                                 let prefix = if ordered {
                                     number.map(|(_, m)| m.trim_end().to_string()).unwrap_or_else(|| "1.".into())
                                 } else {
@@ -2645,7 +2678,7 @@ impl<'a> Emitter<'a> {
                                 if blk.align == Align::Left && st.align != Align::Left { blk.align = st.align; }
                             }
                             self.styles.push(st);
-                            work.push(Step::Leave(LeaveAction::PopStyle));
+                            work.push(Step::Leave(LeaveAction::EndBlockInHeading));
                         } else {
                             if let Some(cell) = &mut self.cell_buf {
                                 if cell.align == Align::Left && st.align != Align::Left { cell.align = st.align; }
@@ -2682,7 +2715,7 @@ impl<'a> Emitter<'a> {
                                 if blk.align == Align::Left && st.align != Align::Left { blk.align = st.align; }
                             }
                             self.styles.push(st);
-                            work.push(Step::Leave(LeaveAction::PopStyle));
+                            work.push(Step::Leave(LeaveAction::EndBlockInHeading));
                         } else {
                             if let Some(cell) = &mut self.cell_buf {
                                 if cell.align == Align::Left && st.align != Align::Left { cell.align = st.align; }
@@ -3626,6 +3659,36 @@ second</code></p>
         let eb = import_cleaned(empty_para);
         assert_eq!(eb.len(), 3, "{eb:?}");
         assert!(eb[1].is_empty() && eb[1].text().is_empty(), "{:?}", eb[1]);
+    }
+
+    #[test]
+    fn r3_list_start_lines_in_headings_and_markers_in_cells() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let lines = |h: &str| import_cleaned(h).iter().map(|b| b.text()).collect::<Vec<_>>();
+        // Word Online: every item in its own list, a sub-item going on after a paragraph
+        let online = "<ol start=\"1\"><li data-aria-level=\"2\"><p>Download</p></li></ol><p>Wait for it.</p><ol start=\"2\"><li data-aria-level=\"2\"><p>Run</p></li></ol>";
+        assert_eq!(lines(online), ["Download", "Wait for it.", "2. Run"]);
+        // a deeper item in a flat list still does not take the outer number
+        let flat = "<ol start=\"4\"><li aria-level=\"1\">Four</li><li aria-level=\"2\">Sub</li><li aria-level=\"1\">Five</li></ol>";
+        let l = lines(flat);
+        assert!(l[0] == "4. Four" && l[1] == "Sub" && l[2] == "5. Five", "{l:?}");
+
+        for (html, want) in [
+            ("<h3><div>Live</div>Headline</h3>", ["Live", "Headline"]),
+            ("<h2>\n<div>01</div>\n<span>Overview</span>\n</h2>", ["01", "Overview"]),
+            ("<h2><div>A</div><div>B</div></h2>", ["A", "B"]),
+            ("<h2><div><p>A</p></div>B</h2>", ["A", "B"]),
+        ] {
+            let b = import_cleaned(html);
+            assert_eq!(b.iter().map(|b| b.text()).collect::<Vec<_>>(), want, "{html}");
+            assert!(b.iter().all(|b| matches!(b.kind, Kind::Heading(_))), "{html}: {b:?}");
+        }
+
+        let id = "<table><tr><td><h2 style='mso-list:l1 level2 lfo3'><![if !supportLists]><span style='mso-list:Ignore'>1.1<span>&nbsp;&nbsp;</span></span><![endif]><o:p>&nbsp;</o:p></h2></td><td>Scope</td></tr></table>";
+        let c = lines(id);
+        assert_eq!(c.iter().map(|c| c.trim()).collect::<Vec<_>>(), ["1.1", "Scope"]);
+        let plain = "<table><tr><td><ol style='list-style:none'><li>1.1 Scope</li></ol></td><td><ul style='list-style-type:none'><li>Menu</li><li style='list-style-type:disc'>Dot</li></ul></td></tr></table>";
+        assert_eq!(lines(plain), ["1.1 Scope", "Menu\n• Dot"]);
     }
 
     #[test]
