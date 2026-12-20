@@ -49,4 +49,9 @@ ditto -c -k --keepParent "$app" "$out/$name.zip"
 mkdir "$scratch/disk"
 mv "$app" "$scratch/disk/"
 ln -s /Applications "$scratch/disk/Applications"
-hdiutil create -quiet -ov -volname mdmail -srcfolder "$scratch/disk" -format UDZO "$out/$name.dmg"
+# hdiutil fails now and then on a busy machine ("Resource busy"); the same command works a moment later.
+for try in 1 2 3 4 5; do
+    if hdiutil create -ov -volname mdmail -srcfolder "$scratch/disk" -format UDZO "$out/$name.dmg"; then break; fi
+    if [ "$try" = 5 ]; then echo "The disk image could not be made." >&2; exit 1; fi
+    sleep $((try * 5))
+done
