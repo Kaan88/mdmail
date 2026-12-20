@@ -113,6 +113,16 @@ planned, or delete it:
   geometry with a real Windows IME.
 - **Font pass (S) [G-092].** Compare font sizes and weights with Bulwark by view on the hidden desktop.
 
+## Owner todos (2026-12-21)
+
+- **Light mode for one message, from the message window.** In the dark theme, a button in the reader (and
+  in a message opened in its own window) shows the open message in light mode, without mdmail's dark
+  conversion, and back. Settings › Reading already has "Always show emails in light mode"
+  (`emailAlwaysLightMode`, `page()` in `src/main.rs`); the owner wants both, so keep that setting and make
+  sure it is easy to find. Suggested: the button works on the open message only and is not saved, as Outlook's
+  "turn the lights on" does; with the setting on, the button shows the dark version instead. Ask before
+  building whether it should be remembered (per message or per sender).
+
 ## Owner todos (2026-12-20)
 
 - **Pasted Excel tables: what is left.** Column widths and cell looks are kept since 0.21.0. Still to do:
