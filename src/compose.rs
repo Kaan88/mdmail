@@ -1345,12 +1345,17 @@ fn start_with_context(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[St
                 let own: Vec<_> = mine.iter().chain(&o.reply.other_addresses).cloned().collect();
                 let fmt = |v: Vec<(String, String)>| -> Vec<String> { v.iter().map(|(n, e)| format_recipient(n, e)).collect() };
                 let shared = shared_clean.as_deref();
+                let (all_to, all_cc) = reply_all_recipients_in(m, &me, &own, shared);
+                let sent = sent_by_me_in(m, &me, &own, shared);
+                // Mail that came in from an own address (a colleague as info@, a contact form) is answered
+                // from the address it reached, not from its writer's.
+                if o.reply.self_sent.as_deref().is_some_and(|s| !sent || all_to.iter().any(|(_, e)| e.trim().eq_ignore_ascii_case(s.trim()))) {
+                    o.reply.self_sent = None;
+                }
                 let (to, cc) = match kind {
-                    ComposeKind::ReplyAll => { let (t, c) = reply_all_recipients_in(m, &me, &own, shared); (fmt(t), fmt(c)) }
+                    ComposeKind::ReplyAll => (fmt(all_to), fmt(all_cc)),
                     // Reply to the user's own message goes to the people it went to (Gmail)
-                    _ if sent_by_me_in(m, &me, &own, shared) => {
-                        (fmt(reply_all_recipients_in(m, &me, &own, shared).0), Vec::new())
-                    }
+                    _ if sent => (fmt(all_to), Vec::new()),
                     _ => {
                         let src = if m["replyTo"].as_array().is_some_and(|a| !a.is_empty()) { &m["replyTo"] } else { &m["from"] };
                         (src.as_array().map(|a| a.iter().map(addr).collect::<Vec<String>>()).unwrap_or_default(), Vec::new())
@@ -3220,19 +3225,30 @@ line two"), "{t:?}");
         let (me, info) = ("me@example.com", "info@example.com");
         let mine = vec![me.to_string(), info.to_string()];
         let both = |m: &Value| [ComposeKind::Reply, ComposeKind::ReplyAll].map(|k| start(k, Some(m), me, &mine).to);
+        let ids = [json!({"email": info}), json!({"email": me})];
+        let from = |m: &Value| [ComposeKind::Reply, ComposeKind::ReplyAll].map(|k| {
+            let i = resolve_reply_identity(&ids, &start(k, Some(m), me, &mine).reply, true, "domain").unwrap().0;
+            ids[i]["email"].as_str().unwrap()
+        });
         let came_in = json!([{"name": "Delivered-To", "value": me}]);
         // a colleague writes as info@
         let m = json!({"from": [{"email": info}], "to": [{"email": me}], "headers": came_in});
         assert_eq!(both(&m), [info, info]);
+        assert_eq!(from(&m), [me, me]);
         // a website's contact form: the visitor gets the answer
         let m = json!({"from": [{"email": info}], "to": [{"email": me}], "replyTo": [{"email": "visitor@other.test"}], "headers": came_in});
         assert_eq!(both(&m), ["visitor@other.test", "visitor@other.test"]);
+        assert_eq!(from(&m), [me, me]);
         // the same form read in the shared mailbox
         let o = start_for_login_in(ComposeKind::Reply, Some(&m), me, &mine, me, Some(info));
         assert_eq!(o.to, "visitor@other.test");
         // the user's own sent copy, from an address with a Reply-To: still its recipients
         let m = json!({"from": [{"email": me}], "to": [{"email": "ann@other.test"}], "replyTo": [{"email": "me@elsewhere.test"}]});
         assert_eq!(both(&m), ["ann@other.test", "ann@other.test"]);
+        assert_eq!(from(&m), [me, me]);
+        // sent as info@ to the own address: the copy in Sent keeps its sender
+        let sent = json!({"from": [{"email": info}], "to": [{"email": me}]});
+        assert_eq!((both(&sent), from(&sent)), ([me.to_string(), me.to_string()], [info, info]));
         // a note to oneself has nobody else to answer
         let m = json!({"from": [{"email": me}], "to": [{"email": me}], "headers": came_in});
         assert_eq!(both(&m), ["", ""]);

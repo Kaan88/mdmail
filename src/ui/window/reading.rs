@@ -2956,8 +2956,8 @@ impl Shell {
         self.compose_for(cx, kind, self.targets(from_list));
     }
 
-    /// Answers (or forwards) message `id`: the open message's full copy when it is that one,
-    /// else the list's.
+    /// Answers (or forwards) message `id`: the open message's full copy when it is that one, else once
+    /// it is fetched. The list's copy has no Reply-To, delivery headers, message id or text.
     fn compose_for(&mut self, cx: &mut Cx<'_, Msg>, kind: Kind, ids: Vec<String>) {
         let [id] = ids.as_slice() else {
             self.status = "Select one message to reply or forward.".as_info();
@@ -2968,10 +2968,12 @@ impl Shell {
         }
         let m = self.rx.msg.as_deref()
             .filter(|m| self.rx.shown_row.as_deref() == Some(id.as_str()) || m["id"] == id.as_str())
-            .cloned()
-            .or_else(|| mail::email(id));
-        let Some(m) = m else { self.status = "Open a message to answer it.".as_info(); return; };
-        self.compose_answer(cx, kind, id, &m);
+            .cloned();
+        match m {
+            Some(m) => self.compose_answer(cx, kind, id, &m),
+            None if mail::email(id).is_some() => self.card_answer_id(cx, kind, id),
+            None => self.status = "Open a message to answer it.".as_info(),
+        }
     }
 
     /// The state the toolbar's buttons act on and their tips name: the open message is

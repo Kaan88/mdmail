@@ -470,7 +470,8 @@ impl Shell {
         self.release_card_pages();
         self.rx.cards.prepared.clear();
         self.rx.cards.images.clear();
-        self.rx.cards.then = None;
+        // an answer asked for while this conversation was still loading waits on
+        self.rx.cards.then.take_if(|(id, _)| conv.index_of(id).is_none());
         self.reader.conv = Some(conv);
         self.reader.open_scroll = true;
         self.reader.anchor = None;

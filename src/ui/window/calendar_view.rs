@@ -420,7 +420,12 @@ fn run_save(c: &jmap::Client, out: &Out, master: Option<&Value>, scope: i32) -> 
         let (acc, _) = calendar::server_ref(c, &form.calendar);
         if acc != c.account_for(calendar::CAL) {
             if let Some(owner) = cal_editor::fetch_account_owner(c, &acc) {
-                form.organizer_on_behalf = cal_editor::organizer_on_behalf_of(&owner, &form.me);
+                let mut on_behalf = cal_editor::organizer_on_behalf_of(&owner, &form.me);
+                // a meeting already organized under another address of the owner keeps it
+                if let (Some(o), Some(now)) = (on_behalf.as_mut(), out.event.as_ref().and_then(cal_editor::event_organizer)) {
+                    if owner.emails.iter().any(|e| e.eq_ignore_ascii_case(now.email.trim())) { o.email = now.email; }
+                }
+                form.organizer_on_behalf = on_behalf;
             }
         }
     }
