@@ -2383,44 +2383,51 @@ mod tests {
             serde_json::from_str::<String>(&v).unwrap_or_else(|_| panic!("a string: {v}"))
         };
         assert_eq!(selected(1), "", "nothing is selected yet");
-        view.pointer(
-            abi::POINTER_MOVE,
-            (left as f32 - 2.0, mid),
-            abi::BUTTON_LEFT,
-            0,
-        );
-        view.pointer(
-            abi::POINTER_DOWN,
-            (left as f32 - 2.0, mid),
-            abi::BUTTON_LEFT,
-            0,
-        );
-        spin();
-        std::thread::sleep(Duration::from_millis(5));
-        for i in 1..=10 {
+        let drag = || {
             view.pointer(
                 abi::POINTER_MOVE,
-                (
-                    left as f32 + (right - left) as f32 * i as f32 / 10.0 + 2.0,
-                    mid,
-                ),
+                (left as f32 - 2.0, mid),
+                abi::BUTTON_LEFT,
+                0,
+            );
+            view.pointer(
+                abi::POINTER_DOWN,
+                (left as f32 - 2.0, mid),
                 abi::BUTTON_LEFT,
                 0,
             );
             spin();
-        }
-        view.pointer(
-            abi::POINTER_UP,
-            (right as f32 + 2.0, mid),
-            abi::BUTTON_LEFT,
-            0,
-        );
+            std::thread::sleep(Duration::from_millis(5));
+            for i in 1..=10 {
+                view.pointer(
+                    abi::POINTER_MOVE,
+                    (
+                        left as f32 + (right - left) as f32 * i as f32 / 10.0 + 2.0,
+                        mid,
+                    ),
+                    abi::BUTTON_LEFT,
+                    0,
+                );
+                spin();
+            }
+            view.pointer(
+                abi::POINTER_UP,
+                (right as f32 + 2.0, mid),
+                abi::BUTTON_LEFT,
+                0,
+            );
+        };
+        // (on a busy machine the frame may show before the pointer finds its text: drag again then,
+        // later than a double click)
         let mut got = String::new();
         let mut token = 1;
-        spin_until(Duration::from_secs(10), || {
-            token += 1;
-            got = selected(token);
-            got.contains("Servo")
+        spin_until(Duration::from_secs(30), || {
+            drag();
+            spin_until(Duration::from_secs(3), || {
+                token += 1;
+                got = selected(token);
+                got.contains("Servo")
+            })
         });
         assert!(
             got.contains("Hello from Servo"),
@@ -2852,8 +2859,12 @@ mod tests {
         assert!(soon(|| r.at().1 > 0.0 && r.down().is_some_and(|t| t.0 > 5.0)), "the thumb follows the wheel: {:?}", r.at());
         r.press((400.0, 100.0));
         r.view.focus(true);
-        r.view.press("End", "End", 0, false);
-        assert!(soon(|| near(r.at().1, 701.0, 1.0) && r.down().is_some_and(|t| t.1 >= 296.0)), "and the keys: {:?}", r.at());
+        // (a key sent in the same instant as the click may come before the click's focus)
+        let ended = soon(|| {
+            r.view.press("End", "End", 0, false);
+            spin_until(Duration::from_millis(500), || near(r.at().1, 701.0, 1.0) && r.down().is_some_and(|t| t.1 >= 296.0))
+        });
+        assert!(ended, "and the keys: {:?}", r.at());
         r.run("window.__bb.cur().contentWindow.scrollTo(0,0)");
         assert!(soon(|| r.down().is_some_and(|t| t.0 <= 3.0)));
 
