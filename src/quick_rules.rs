@@ -31,6 +31,8 @@ pub struct Subject {
     pub senders: Vec<String>,
     pub domain: Option<String>,
     pub list_id: Option<String>,
+    /// True when the source message bypassed Junk via contact or trusted-reply override (#2076).
+    pub include_spam: bool,
 }
 
 pub fn normalize(a: &str) -> String { a.trim().to_lowercase() }
@@ -50,8 +52,19 @@ pub fn extract_list_id(raw: &str) -> Option<String> {
     (!id.is_empty() && !id.chars().any(char::is_whitespace)).then(|| id.to_string())
 }
 
-/// The subject of a single message: its senders (own addresses dropped), their shared domain
-/// and its List-Id.
+/// True when an `X-Spam-Status` header shows Stalwart kept a spam-scoring message out of Junk
+/// because the sender is in the address book (`card-exists`) or answers the user's own mail
+/// (`trusted-reply`). Sieve runs before that override, so move rules from such a message must set
+/// `includeSpam` (Bulwark #2076).
+pub fn is_spam_bypassed_status(raw: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"(?i)\breason\s*=\s*(?:card-exists|trusted-reply)(?:$|[\s,;)])").unwrap());
+    let line = crate::reader::unfold(raw);
+    !line.is_empty() && re.is_match(&line)
+}
+
+/// The subject of a single message: its senders (own addresses dropped), their shared domain,
+/// its List-Id and whether it bypassed spam filtering via contact/trusted-reply override.
 pub fn subject_of(m: &Value, own: &[String]) -> Subject {
     let mut senders: Vec<String> = vec![];
     for f in m["from"].as_array().cloned().unwrap_or_default() {
@@ -67,7 +80,8 @@ pub fn subject_of(m: &Value, own: &[String]) -> Subject {
     }
     let headers = m["headers"].as_array().cloned().unwrap_or_default();
     let list_id = crate::reader::header(&headers, "List-Id").and_then(|h| extract_list_id(&h.replace(['\r', '\n'], " ")));
-    Subject { senders, domain, list_id }
+    let include_spam = crate::reader::header(&headers, "X-Spam-Status").is_some_and(|h| is_spam_bypassed_status(&h));
+    Subject { senders, domain, list_id, include_spam }
 }
 
 /// The Sieve path of a folder: parent names joined with "/", the inbox as "INBOX".
@@ -106,14 +120,14 @@ pub fn preset_rule(p: &Preset, s: &Subject, id: &str) -> Value {
     let sender = sender_name(s);
     let from = json!({"field": "from", "comparator": "address_is", "value": sender_value(s)});
     let (name, cond, action, include_spam) = match p {
-        Preset::MoveSender(f) => (format!("Move from {sender} to {}", f.name), from, move_action(f), false),
+        Preset::MoveSender(f) => (format!("Move from {sender} to {}", f.name), from, move_action(f), s.include_spam),
         Preset::MoveDomain(f) => {
             let d = s.domain.clone().unwrap_or_default();
-            (format!("Move from @{d} to {}", f.name), json!({"field": "from", "comparator": "domain_is", "value": d}), move_action(f), false)
+            (format!("Move from @{d} to {}", f.name), json!({"field": "from", "comparator": "domain_is", "value": d}), move_action(f), s.include_spam)
         }
         Preset::MoveList(f) => {
             let l = s.list_id.clone().unwrap_or_default();
-            (format!("Move list {l} to {}", f.name), json!({"field": "header", "headerName": "List-Id", "comparator": "contains", "value": l}), move_action(f), false)
+            (format!("Move list {l} to {}", f.name), json!({"field": "header", "headerName": "List-Id", "comparator": "contains", "value": l}), move_action(f), s.include_spam)
         }
         Preset::MarkRead => (format!("Mark as read from {sender}"), from, json!({"type": "mark_read"}), false),
         Preset::Tag { id: t, name: n } => (format!("Tag as {n} from {sender}"), from, json!({"type": "add_label", "value": t}), false),
@@ -180,11 +194,14 @@ pub enum Outcome {
 pub fn apply(rules: &[Value], candidate: &Value) -> Outcome {
     let conds = candidate["conditions"].as_array().cloned().unwrap_or_default();
     let acts = candidate["actions"].as_array().cloned().unwrap_or_default();
+    let candidate_spam = candidate["includeSpam"] == true;
     let target = if conds.len() == 1 {
         rules.iter().position(|r| {
             let origin_ok = r["origin"].as_str().is_none_or(|o| o == "bulwark");
             let rc = r["conditions"].as_array().cloned().unwrap_or_default();
-            origin_ok && r["enabled"] != false && !has_period(r) && rc.len() == 1 && same_condition_kind(&rc[0], &conds[0])
+            // Matching includeSpam avoids silently widening or narrowing an existing rule.
+            origin_ok && r["enabled"] != false && !has_period(r) && (r["includeSpam"] == true) == candidate_spam
+                && rc.len() == 1 && same_condition_kind(&rc[0], &conds[0])
                 && same_actions(r["actions"].as_array().map(|a| a.as_slice()).unwrap_or(&[]), &acts)
         })
     } else { None };
@@ -260,7 +277,7 @@ not json
     }
 
     fn subj(s: &[&str]) -> Subject {
-        Subject { senders: s.iter().map(|x| x.to_string()).collect(), domain: Some("acme.com".into()), list_id: Some("news.acme.com".into()) }
+        Subject { senders: s.iter().map(|x| x.to_string()).collect(), domain: Some("acme.com".into()), list_id: Some("news.acme.com".into()), include_spam: false }
     }
     fn news() -> Folder { Folder { id: "m1".into(), path: "INBOX/News".into(), name: "News".into() } }
 
@@ -337,5 +354,66 @@ not json
         let mut timed = rules.clone();
         timed[0]["activeUntil"] = json!("2026-12-01T00:00:00.000Z");
         assert!(matches!(apply(&timed, &bob), Outcome::Created(_)));
+    }
+
+    #[test]
+    fn spam_bypassed_move_rules_set_include_spam_without_widening_or_narrowing_merges() {
+        assert!(is_spam_bypassed_status("No, reason=card-exists"));
+        assert!(is_spam_bypassed_status("No, score=8.2, reason=trusted-reply"));
+        assert!(is_spam_bypassed_status("No, score=8.2,\r\n\treason = CARD-EXISTS"));
+        assert!(!is_spam_bypassed_status("No, score=-0.5"));
+        assert!(!is_spam_bypassed_status("Yes, score=9.0"));
+        assert!(!is_spam_bypassed_status("No, reason=card-exists-other"));
+
+        let bypassed_msg = json!({"from": [{"email": "anna@acme.com"}], "headers": [
+            {"name": "X-Spam-Status", "value": "No, score=7.5, reason=card-exists"},
+            {"name": "List-Id", "value": "<news.acme.com>"},
+        ]});
+        let normal_msg = json!({"from": [{"email": "bob@acme.com"}], "headers": [
+            {"name": "X-Spam-Status", "value": "No, score=-0.5"},
+            {"name": "X-Spam-Status", "value": "No, reason=card-exists"},
+            {"name": "List-Id", "value": "<news.acme.com>"},
+        ]});
+        let bypassed = subject_of(&bypassed_msg, &[]);
+        let normal = subject_of(&normal_msg, &[]);
+        assert!(bypassed.include_spam);
+        assert!(!normal.include_spam, "lower forged X-Spam-Status must not win");
+
+        // Move presets inherit include_spam; MarkRead and Tag do not.
+        for p in [Preset::MoveSender(news()), Preset::MoveDomain(news()), Preset::MoveList(news())] {
+            assert_eq!(preset_rule(&p, &bypassed, "r")["includeSpam"], true);
+            assert!(preset_rule(&p, &normal, "r").get("includeSpam").is_none());
+        }
+        assert!(preset_rule(&Preset::MarkRead, &bypassed, "r").get("includeSpam").is_none());
+        assert!(preset_rule(&Preset::Tag { id: "t".into(), name: "T".into() }, &bypassed, "r").get("includeSpam").is_none());
+
+        // Merging must not silently widen or narrow existing rules.
+        let r_normal = preset_rule(&Preset::MoveSender(news()), &normal, "r-norm");
+        let r_spam = preset_rule(&Preset::MoveSender(news()), &bypassed, "r-spam");
+        let Outcome::Created(rules) = apply(std::slice::from_ref(&r_normal), &r_spam) else {
+            panic!("spam-bypassed candidate must not merge into non-spam rule");
+        };
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0]["id"], "r-spam");
+        assert_eq!(rules[0]["includeSpam"], true);
+        assert!(rules[1].get("includeSpam").is_none(), "existing non-spam rule stays un-widened");
+
+        let Outcome::Created(rules2) = apply(std::slice::from_ref(&r_spam), &r_normal) else {
+            panic!("normal candidate must not merge into includeSpam rule");
+        };
+        assert_eq!(rules2.len(), 2);
+        assert!(rules2[0].get("includeSpam").is_none(), "normal candidate stays un-widened");
+        assert_eq!(rules2[1]["includeSpam"], true, "existing includeSpam rule stays un-narrowed");
+
+        // Two spam-bypassed senders to the same folder DO merge cleanly.
+        let mut bypassed2 = subj(&["carol@acme.com"]);
+        bypassed2.include_spam = true;
+        let r_spam2 = preset_rule(&Preset::MoveSender(news()), &bypassed2, "r-spam2");
+        let Outcome::Merged(merged, _) = apply(std::slice::from_ref(&r_spam), &r_spam2) else {
+            panic!("matching includeSpam rules should merge");
+        };
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0]["includeSpam"], true);
+        assert_eq!(merged[0]["conditions"][0]["value"], json!(["anna@acme.com", "carol@acme.com"]));
     }
 }

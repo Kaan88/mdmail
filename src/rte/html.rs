@@ -1525,35 +1525,50 @@ pub fn html_text(h: &str) -> String {
 /// Text for a reader without a WebView. A link contributes its target once, even when the
 /// label spans several inline elements.
 pub(crate) fn reader_text(html: &str) -> String {
-    fn finish_link(out: &mut String, link: Option<(usize, String)>) {
+    /// `blank`: the line being written has no text yet.
+    fn finish_link(out: &mut String, link: Option<(usize, String)>, blank: &mut bool) {
         let Some((start, url)) = link else { return };
         let label = out[start..].trim();
         if label == url { return; }
         if label.is_empty() {
             out.push_str(&url);
+            *blank = false;
         } else {
             let end = out.trim_end().len();
             out.insert_str(end, &format!(" ({url})"));
         }
     }
 
+    fn new_line(out: &mut String, blank: &mut bool) {
+        if !*blank { out.push('\n'); }
+        *blank = true;
+    }
+
     let mut out = String::new();
     let mut link = None;
+    let mut blank = true;
     for token in tokenize(html) {
         match token {
-            Tok::Text(text) => out.push_str(&text.replace('\u{a0}', " ")),
+            Tok::Text(text) => {
+                let last = text.rsplit_once('\n').map(|(_, last)| last);
+                blank = (blank || last.is_some()) && last.unwrap_or(&text).trim().is_empty();
+                out.push_str(&text.replace('\u{a0}', " "));
+            }
             Tok::Open { name, attrs, .. } if name == "a" => {
-                finish_link(&mut out, link.take());
+                finish_link(&mut out, link.take(), &mut blank);
                 link = attr(&attrs, "href").map(str::trim).filter(|url| !url.is_empty())
                     .map(|url| (out.len(), url.to_owned()));
             }
-            Tok::Close(name) if name == "a" => finish_link(&mut out, link.take()),
-            Tok::Open { name, .. } if matches!(name.as_str(), "br" | "li") => out.push('\n'),
-            Tok::Close(name) if matches!(name.as_str(), "p" | "div" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => out.push('\n'),
+            Tok::Close(name) if name == "a" => finish_link(&mut out, link.take(), &mut blank),
+            Tok::Open { name, .. } if name == "br" => { out.push('\n'); blank = true; }
+            // a block starts a line of its own, also after loose text ("Hello<div>World</div>")
+            Tok::Open { name, .. } | Tok::Close(name) if matches!(name.as_str(), "li" | "ul" | "ol") => new_line(&mut out, &mut blank),
+            Tok::Open { name, .. } if matches!(name.as_str(), "p" | "div" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "pre") => new_line(&mut out, &mut blank),
+            Tok::Close(name) if matches!(name.as_str(), "p" | "div" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => { out.push('\n'); blank = true; }
             _ => {}
         }
     }
-    finish_link(&mut out, link);
+    finish_link(&mut out, link, &mut blank);
     let mut text = String::new();
     for line in out.trim().lines().map(str::trim) {
         if !line.is_empty() || !text.ends_with("\n\n") {

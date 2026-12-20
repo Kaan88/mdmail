@@ -445,8 +445,6 @@ fn identity_form_rows(k: &Cache, out: &mut Vec<SettingRow>) {
         let t: String = crate::identities::text_from_html(&x.f.signature).chars().take(300).collect();
         out.push(row("value", "", "Plain-text version", &t, "", false));
     }
-    let bytes = crate::identities::form_signature_bytes(&x.f, x.old.as_ref(), plain);
-    if let Some(n) = crate::identities::size_note(bytes) { out.push(row("value", "", "Signature size", &n, "", false)); }
     if !x.error.is_empty() { out.push(row("value", "", "Not saved", &x.error, "", false)); }
     out.push(row("button", "server.ident.save", "", "", if editing { "Save changes" } else { "Add address" }, false));
     out.push(row("button", "server.ident.cancel", "", "", if k.confirm_delete == "identcancel" { "Click again to discard what you typed" } else { "Cancel" }, false));
@@ -1830,7 +1828,7 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
             let plain = plain_only();
             let Some(x) = k.id_form.as_mut() else { return Some(None) };
             // a refused form is a failed save (the dialog's Save counts it), with its reason
-            if let Some(e) = ids::validate(&x.f, x.old.as_ref().filter(|_| !x.id.is_empty()), plain) {
+            if let Some(e) = ids::validate(&x.f, x.old.as_ref().filter(|_| !x.id.is_empty())) {
                 x.error = e.clone();
                 return Some(Some(Box::new(move |_, _| Err(e))));
             }

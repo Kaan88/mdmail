@@ -500,7 +500,7 @@ pub fn tasks_view(events: &[Value], cals: &[Value], hidden: &std::collections::H
             id: t["id"].as_str().unwrap_or("").into(),
             tick_target,
             title: t["title"].as_str().filter(|x| !x.is_empty()).unwrap_or("(untitled task)").into(),
-            notes: t["description"].as_str().unwrap_or("").lines().next().unwrap_or("").into(),
+            notes: crate::cal_editor::description_text(&t).lines().next().unwrap_or("").into(),
             due, due_tone: tone,
             done: t["progress"] == "completed",
             finished: t["progress"] == "completed" || t["progress"] == "cancelled",
@@ -575,6 +575,8 @@ pub fn own_lists<'a>(cals: &'a [Value], subs: &[String]) -> Vec<&'a Value> {
 pub struct TaskForm {
     pub title: String,
     pub notes: String,
+    /// The stored task carries `descriptionContentType` (so editing notes writes `text/plain`).
+    pub has_description_type: bool,
     pub due_date: String,
     pub has_time: bool,
     pub due_time: String,
@@ -756,7 +758,8 @@ pub fn task_form(t: Option<&Value>) -> TaskForm {
     });
     TaskForm {
         title: t["title"].as_str().unwrap_or("").into(),
-        notes: t["description"].as_str().unwrap_or("").into(),
+        notes: crate::cal_editor::description_text(t),
+        has_description_type: t["descriptionContentType"].is_string(),
         due_date: due.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default(),
         has_time: timed,
         due_time: due.filter(|_| timed).map(|d| d.format("%H:%M").to_string()).unwrap_or_else(|| "09:00".into()),
@@ -793,6 +796,9 @@ pub fn task_patch(old: &TaskForm, new: &TaskForm, tz: &str) -> Map<String, Value
     let fields = |f: &TaskForm| task_fields(&f.title, &f.notes, &f.due_date, f.has_time.then_some(f.due_time.as_str()), f.priority, f.progress, f.repeat, f.alert, tz).unwrap_or_default();
     let (a, mut b) = (fields(old), fields(new));
     b.retain(|k, v| a.get(k) != Some(v));
+    if b.contains_key("description") && old.has_description_type {
+        b.insert("descriptionContentType".into(), json!("text/plain"));
+    }
     if new.title.trim().is_empty() { b.remove("title"); }
     if new.steps != old.steps {
         b.insert("checklist".into(), if new.steps.is_empty() { Value::Null } else { Value::Array(new.steps.iter().map(|(t, d)| json!({"title": t, "done": d})).collect()) });
@@ -2633,5 +2639,108 @@ mod tests {
         done[0]["progress"] = json!("completed");
         assert!(sub_rows(&done).iter().find(|t| t.id == "c").is_some_and(|t| !t.done && t.depth == 1));
         assert_eq!(listed(&ev[1..]), vec![("c".into(), 0)]);
+    }
+
+    #[test]
+    #[ignore = "requires Stalwart on the configured disposable port"]
+    fn live_ics_utc_z_import() {
+        // Stalwart reads DTSTART:...Z as UTC, also in a file with X-WR-TIMEZONE (1.2.4 and 1.3.1): mdmail
+        // relies on it and corrects nothing itself.
+        let password = std::env::var("MDMAIL_TEST_ALICE_PASSWORD").expect("MDMAIL_TEST_ALICE_PASSWORD");
+        let c = crate::live_stalwart::connect("alice@barbican.test", &password);
+        let acc = c.account_for(CAL);
+        let tag = format!("ics-utc-z-{}", chrono::Utc::now().timestamp_millis());
+        let reply = c.call(json!([["Calendar/set", {"accountId": acc, "create": {"fixture": {"name": &tag}}}, "c"]])).unwrap();
+        let cal_id = reply[0][1]["created"]["fixture"]["id"].as_str().expect("fixture calendar id").to_string();
+        struct Cleanup<'a>(&'a Client, &'a str, &'a str);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.call(json!([["Calendar/set", {"accountId": self.1, "destroy": [self.2], "onDestroyRemoveEvents": true}, "d"]]));
+            }
+        }
+        let _cleanup = Cleanup(&c, &acc, &cal_id);
+
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//mdmail//UTC Z Fixture//EN\r\nX-WR-TIMEZONE:America/Toronto\r\n\
+             BEGIN:VEVENT\r\nUID:{tag}\r\nDTSTAMP:20261201T000000Z\r\nDTSTART:20261226T000000Z\r\nDTEND:20261226T010000Z\r\nSUMMARY:UTC Z Dinner\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        // 1. Inspect raw CalendarEvent/parse output from Stalwart.
+        let (blob, _) = c.upload_to(&acc, ics.clone().into_bytes(), "text/calendar").expect("upload .ics");
+        let raw_parse = c.call(json!([["CalendarEvent/parse", {"accountId": acc, "blobIds": [blob]}, "p"]])).expect("raw CalendarEvent/parse");
+        let raw_ev = &raw_parse[0][1]["parsed"][&blob];
+        eprintln!("Stalwart raw CalendarEvent/parse for DTSTART:20261226T000000Z: {raw_ev}");
+
+        // 2. Parse and import through mdmail's own code.
+        let parsed = parse_ics(&c, ics.into_bytes()).expect("parse_ics");
+        assert_eq!(parsed.len(), 1);
+        eprintln!("mdmail parse_ics: start={}, timeZone={}", parsed[0]["start"], parsed[0]["timeZone"]);
+        let res = import_events(&c, &cal_id, parsed, true).expect("import_events");
+        assert_eq!((res.created, res.failed.len()), (1, 0), "import failed: {}", import_summary(&res));
+
+        // 3. Read back the stored event from Stalwart and check what mdmail displays.
+        let ids = c.query_all("CalendarEvent/query", &acc, json!({"filter": {"uid": &tag}})).expect("query imported event");
+        let stored = c.get_all("CalendarEvent/get", &acc, &ids, None).expect("get imported event").remove(0);
+        eprintln!("Stalwart stored event: start={}, timeZone={}, showWithoutTime={}, utcStart={}",
+            stored["start"], stored["timeZone"], stored["showWithoutTime"], stored["utcStart"]);
+        assert_eq!(stored["start"], "2026-12-26T00:00:00");
+        assert_eq!(stored["timeZone"], "Etc/UTC");
+        assert_ne!(stored["showWithoutTime"], true);
+
+        let from = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let to = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+        let occs = calendar::expand(&[stored], &[], &calendar::cal_prefs(), from, to);
+        assert_eq!(occs.len(), 1);
+        let expected_local = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 12, 26, 0, 0, 0)
+            .single().unwrap().with_timezone(&Local).naive_local();
+        eprintln!("mdmail displayed local start={}, expected local start={} (UTC 2026-12-26T00:00:00Z)", occs[0].start, expected_local);
+        assert_eq!(occs[0].start, expected_local);
+    }
+
+    #[test]
+    fn html_task_notes_show_as_text_and_save_plain_only_when_edited() {
+        let html_task = json!({
+            "id": "t-html", "@type": "Task", "title": "Review spec",
+            "description": "<p>Check <b>section 2</b><br/>and sign &amp; return.</p>",
+            "descriptionContentType": "text/html",
+            "priority": 5, "progress": "needs-action", "calendarIds": {"c1": true}
+        });
+        let (rows, _) = tasks_view(&[html_task.clone()], &[], &Default::default(), 0, None, d("2026-12-20"), &crate::cal_fmt::DateFmt::default());
+        assert_eq!(rows[0].notes, "Check section 2");
+        let old = task_form(Some(&html_task));
+        assert_eq!(old.notes, "Check section 2\nand sign & return.");
+        assert!(old.has_description_type);
+
+        // Editing another field leaves HTML description and its content type untouched.
+        let mut other = old.clone();
+        other.priority = 1;
+        let p = task_patch(&old, &other, "UTC");
+        assert_eq!(p.keys().collect::<Vec<_>>(), ["priority"]);
+        assert!(!p.contains_key("description") && !p.contains_key("descriptionContentType"));
+
+        // Editing the notes writes plain text and switches descriptionContentType to text/plain.
+        let mut edited = old.clone();
+        edited.notes = "Check section 3.".into();
+        let p = task_patch(&old, &edited, "UTC");
+        assert_eq!(p["description"], "Check section 3.");
+        assert_eq!(p["descriptionContentType"], "text/plain");
+
+        // What an edit would save keeps link addresses, lines and letters, and no style text.
+        let rich = json!({"@type": "Task", "descriptionContentType": "text/html",
+            "description": "<style>p{color:red}</style>Hello<div>See <a href=\"https://x.test/a?b=1&amp;c=2\">here</a></div><ul><li>One</li><li>M&#252;ller</li></ul>A<br />B<BR>C"});
+        assert_eq!(task_form(Some(&rich)).notes, "Hello\nSee here (https://x.test/a?b=1&c=2)\nOne\nMüller\nA\nB\nC");
+        // A plain note about HTML stays as typed, whether it says it is plain or says nothing.
+        for kind in [json!("text/plain"), Value::Null] {
+            let code = json!({"@type": "Task", "description": "use <b>x</b>", "descriptionContentType": kind});
+            assert_eq!(task_form(Some(&code)).notes, "use <b>x</b>");
+        }
+
+        // Plain task without descriptionContentType does not add one.
+        let plain = json!({"id": "t-plain", "@type": "Task", "title": "Plain", "description": "Old", "calendarIds": {"c1": true}});
+        let plain_old = task_form(Some(&plain));
+        let mut plain_new = plain_old.clone();
+        plain_new.notes = "New".into();
+        let p = task_patch(&plain_old, &plain_new, "UTC");
+        assert_eq!(p["description"], "New");
+        assert!(!p.contains_key("descriptionContentType"));
     }
 }

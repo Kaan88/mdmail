@@ -29,6 +29,8 @@ struct ListState {
     query_state: Option<String>,
     syncing: bool,
     sync_again: bool,
+    /// Full reloads (`start_reload`) in flight for this list.
+    reloading: usize,
     /// Rows at the top that are the unread-first section (0 = not an unread-first list).
     section: usize,
     /// Unread-first section size for this list, when the Inbox shows unread first.
@@ -2058,6 +2060,8 @@ pub fn start_view(filter: Value, request: crate::mail_scope::Request) -> ListLoa
         l.sync = None;
         l.query_state = None;
         l.loading = true;
+        // a reload still on its way is the previous list's and will not be counted down
+        l.reloading = 0;
         l.unread_first = unread_first_size(&filter);
         (l.generation, l.unread_first)
     });
@@ -2245,6 +2249,9 @@ pub fn start_more() -> Option<MoreLoad> {
     LIST.with(|l| {
         let mut l = l.borrow_mut();
         if l.loading || server_len(&l) >= l.total || tag_write_pending(&l.filter) { return None; }
+        // an emptied list pages from the top without a row to anchor to: once the server has
+        // dropped the rows, or they would come back
+        if l.emails.is_empty() && (l.syncing || l.reloading > 0 || removal_write_pending(l.generation)) { return None; }
         l.loading = true;
         let unified = (l.filter["unified"] == true).then(|| crate::unified::positions(&l.emails));
         let (filter, pos, anchor) = if l.unread_first.is_some() {
@@ -2399,8 +2406,9 @@ pub fn more_loaded(m: &MoreLoad, res: MorePage) -> (MoreLanded, Option<String>) 
             };
             let mut have: HashSet<_> = l.emails.iter().map(identity).collect();
             l.emails.extend(p.emails.into_iter().filter(|m| have.insert(identity(m))));
-            // the page appended after the loaded rows: build only those
-            if m.collapse { MoreLanded::Rebuild } else { MoreLanded::Append(before) }
+            // the page appended after the loaded rows: build only those (when the list was empty,
+            // rebuild so similar-emails groups and previews follow the fresh first page)
+            if m.collapse || before == 0 { MoreLanded::Rebuild } else { MoreLanded::Append(before) }
         };
         if let Some(scope) = p.mail_scope.take() {
             if l.filter["unified"] != true {
@@ -2504,6 +2512,7 @@ pub fn start_reload() -> Option<ReloadJob> {
         let loaded = if l.filter["unified"] == true { l.emails.clone() } else { vec![] };
         let n = l.emails.len().saturating_sub(l.section).max(PAGE);
         l.syncs += 1;
+        l.reloading += 1;
         Some(ReloadJob { filter: l.filter.clone(), n, generation: l.generation, loaded, unread_first: l.unread_first, collapse: l.collapse,
             request: l.request.clone(), seq: l.syncs, removals: l.removals })
     })
@@ -2513,7 +2522,9 @@ pub fn start_reload() -> Option<ReloadJob> {
 pub fn reload_landed(c: &Client, j: &ReloadJob, res: Result<(crate::jmap::ListPage, usize), String>) {
     LIST.with(|l| {
         let mut l = l.borrow_mut();
-        if l.generation != j.generation || l.removals != j.removals { return; }
+        if l.generation != j.generation { return; }
+        l.reloading = l.reloading.saturating_sub(1);
+        if l.removals != j.removals { return; }
         if let Ok((p, section)) = res {
             l.scope = p.mail_scope.clone();
             if l.filter["unified"] != true {
@@ -3273,10 +3284,22 @@ thread_local! {
     /// Keyword values to put back on a row that a move or delete took out of the list while its
     /// mark or tag was on its way: when that move fails too, the row comes back with them.
     static ABSENT: RefCell<HashMap<String, Vec<(String, bool)>>> = RefCell::new(HashMap::new());
+    /// Row-removing writes (move, delete, archive, spam) still in flight: write id -> list
+    /// generation. An emptied list waits for them before it asks for its next page.
+    static PENDING_REMOVALS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
+    static NEXT_WRITE_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
 }
 
 fn tag_write_pending(filter: &Value) -> bool {
     required_tag(filter).is_some_and(|tag| UNCONFIRMED.with(|u| u.borrow().keys().any(|(_, key)| tag_id(key) == Some(tag))))
+}
+
+fn removal_write_pending(generation: u64) -> bool {
+    PENDING_REMOVALS.with(|p| p.borrow().values().any(|&g| g == generation))
+}
+
+fn clear_pending_removal(write_id: u64) {
+    if write_id != 0 { PENDING_REMOVALS.with(|p| { p.borrow_mut().remove(&write_id); }); }
 }
 
 fn set_keyword_value(m: &mut Value, kw: &str, on: bool) {
@@ -3291,6 +3314,7 @@ pub struct Revert {
     /// Rows a move or delete took out: (index, message), for the list of `generation`.
     rows: Arc<Vec<(usize, Value)>>,
     generation: u64,
+    write_id: u64,
 }
 
 /// Before `action` changes `ids` locally (UI thread): what a failure of its write undoes. A mark
@@ -3315,6 +3339,11 @@ pub fn revert_for(ids: &[String], action: &str) -> Revert {
         });
     } else if removes_rows(action) {
         r.rows = Arc::new(listed_rows(ids));
+        if !r.rows.is_empty() {
+            let id = NEXT_WRITE_ID.with(|n| { let id = n.get(); n.set(id.wrapping_add(1).max(1)); id });
+            r.write_id = id;
+            PENDING_REMOVALS.with(|p| { p.borrow_mut().insert(id, r.generation); });
+        }
     }
     r
 }
@@ -3338,6 +3367,7 @@ pub fn settle_partial(r: &Revert, failed: &[String]) {
 
 /// Restore only messages known to have stayed put, keeping a partial thread at its old position.
 pub fn restore_move_rows(r: &Revert, ids: &[String]) -> bool {
+    clear_pending_removal(r.write_id);
     let selected: HashSet<_> = ids.iter().map(String::as_str).collect();
     let mut rows = Vec::new();
     for (index, row) in r.rows.iter() {
@@ -3354,6 +3384,7 @@ pub fn restore_move_rows(r: &Revert, ids: &[String]) -> bool {
 }
 
 pub fn settle(r: &Revert, ok: bool) -> bool {
+    clear_pending_removal(r.write_id);
     let mut changed = false;
     for (id, kw, on) in &r.keys {
         let back = UNCONFIRMED.with(|u| {
@@ -4971,6 +5002,65 @@ mod tests {
         assert!(has_email("other"));
         assert!(has_email("second"));
         assert_eq!(start_more().unwrap().unified.unwrap()["b"], 1);
+    }
+
+    #[test]
+    fn emptied_list_waits_for_removal_write_then_pages_from_zero_and_supports_undo() {
+        let c = test_client();
+        let row = |id: &str| msg(id, "Alice", "2024-06-16T12:00:00Z");
+        let load = start_list(json!({"inMailbox": "mb1"}));
+        let first = crate::jmap::ListPage {
+            emails: vec![row("m1"), row("m2")], total: 4,
+            query_state: Some("q1".into()), email_state: Some("e1".into()), thread_state: Some("t1".into()),
+            can_calculate_changes: true, ..Default::default()
+        };
+        list_loaded(&c, load.generation, Ok((first, 0))).expect("first page").expect("ok");
+        let ids = vec!["m1".to_string(), "m2".to_string()];
+        let undo_rows = listed_rows(&ids);
+        let revert = revert_for(&ids, "delete");
+        remove_local(&ids);
+        assert!(list_ids().is_empty() && has_more());
+        // removal write still in flight: paging waits so it cannot fetch the removed rows
+        assert!(start_more().is_none());
+        settle(&revert, true);
+        // delta sync still in flight: paging waits for the updated query state
+        let SyncStart::Delta(job) = start_sync(&c) else { panic!("expected delta") };
+        assert!(start_more().is_none());
+        let delta = crate::jmap::ListDelta {
+            removed: ids.clone(), total: Some(2),
+            query_state: "q2".into(), email_state: "e2".into(), thread_state: "t2".into(), ..Default::default()
+        };
+        assert_eq!(sync_landed(&c, job, Ok(Some(delta))), (false, false));
+        // now paging starts cleanly at position 0 with no anchor and loads m3, m4
+        let m = start_more().expect("next page after sync");
+        assert_eq!((m.pos(), m.anchor.as_deref()), (0, None));
+        let next = crate::jmap::ListPage {
+            emails: vec![row("m3"), row("m4")], total: 2, query_state: Some("q2".into()), ..Default::default()
+        };
+        let (landed, err) = more_loaded(&m, Ok((next, HashMap::new())));
+        assert_eq!((landed, err), (MoreLanded::Rebuild, None));
+        assert_eq!(list_ids(), ["m3", "m4"]);
+        assert!(!has_more());
+        // undo puts m1, m2 back at 0..2 ahead of m3, m4 with no duplicates
+        assert!(restore_rows(load.generation, &undo_rows));
+        assert_eq!(list_ids(), ["m1", "m2", "m3", "m4"]);
+        assert_eq!(list_counts(), (4, 4));
+        // a list with rows left pages at once, as before, also while a removal is on its way
+        LIST.with(|l| l.borrow_mut().total = 9);
+        let revert = revert_for(&["m1".to_string()], "archive");
+        remove_local(&["m1".to_string()]);
+        assert!(start_more().is_some());
+        settle(&revert, true);
+        // a reload of the list before this one never holds up a later list
+        LIST.with(|l| l.borrow_mut().loading = false);
+        let job = start_reload().expect("reload");
+        let next = start_list(json!({"inMailbox": "mb2"}));
+        reload_landed(&c, &job, Err("gone".into()));
+        let page = crate::jmap::ListPage { emails: vec![row("n1")], total: 2, ..Default::default() };
+        list_loaded(&c, next.generation, Ok((page, 0))).expect("landed").expect("ok");
+        remove_local(&["n1".to_string()]);
+        assert!(list_ids().is_empty() && start_more().is_some());
+        forget_list();
     }
 
     #[test]

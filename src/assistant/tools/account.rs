@@ -158,7 +158,7 @@ fn describe_add(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let plain = plain_only();
     let mut f = Form { email: str_arg(a, "email").to_owned(), ..Form::default() };
     apply_fields(a, &mut f, plain)?;
-    if let Some(e) = ids::validate(&f, None, plain) { return Err(e); }
+    if let Some(e) = ids::validate(&f, None) { return Err(e); }
     a["_target"] = super::super::records::pin(&t);
     a["_form"] = form_json(&f);
     a["_details"] = json!(form_lines(&f));
@@ -212,7 +212,7 @@ fn describe_edit(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let before = ids::form_of(Some(&old), plain);
     let mut f = before.clone();
     apply_fields(a, &mut f, plain)?;
-    if let Some(e) = ids::validate(&f, Some(&old), plain) { return Err(e); }
+    if let Some(e) = ids::validate(&f, Some(&old)) { return Err(e); }
     let patch = ids::update_patch(&old, &f, plain);
     if patch.as_object().is_none_or(|p| p.is_empty()) { return Err("That would not change the address.".into()); }
     a["_target"] = super::super::records::pin(&t);

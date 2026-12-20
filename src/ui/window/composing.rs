@@ -235,13 +235,85 @@ pub struct Sent {
     pub names: crate::rte::spell::Names,
     /// File in folder / Archive after replying, run when the send can no longer be undone.
     pub after: Option<AfterSend>,
+    /// Foreign original (shared account or other login) to mark `$answered` / `$forwarded`.
+    pub foreign_answered: Option<ForeignAnswered>,
+}
+
+/// Foreign original (shared account, or another login's unified row) to mark `$answered` or
+/// `$forwarded` in its own account once the send really went out. Never writes to the sending
+/// account, never blocks or fails the send, and skips without write permission there.
+#[derive(Clone)]
+pub struct ForeignAnswered {
+    client: Arc<jmap::Client>,
+    row_id: String,
+    real_id: String,
+    forwarding: bool,
+    shared: bool,
+    mailboxes: Option<Vec<String>>,
+}
+
+impl ForeignAnswered {
+    fn plan(active: &jmap::Client, target: Arc<jmap::Client>, row_id: &str, forwarding: bool, mailboxes: Option<Vec<String>>) -> Option<Self> {
+        if !crate::mail::foreign(row_id) { return None; }
+        let real_id = crate::unified::real_id(row_id);
+        if real_id.is_empty() { return None; }
+        // Never write a foreign message id into the sending account itself.
+        if target.login_key() == active.login_key() && target.account == active.account { return None; }
+        let shared = crate::shared_mail::is_shared(row_id);
+        Some(Self { client: target, row_id: row_id.into(), real_id: real_id.into(), forwarding, shared, mailboxes })
+    }
+
+    fn apply_now(&self) -> bool {
+        if self.shared {
+            if crate::shared_mail::account_writable(&self.client, &self.client.account).is_err() { return false; }
+        } else if self.client.account_read_only(&self.client.account) == Some(true) {
+            return false;
+        }
+        let mut read = jmap::mark_read_on_reply();
+        if self.shared {
+            let Some(boxes) = crate::unified::row_boxes(&self.row_id)
+                .or_else(|| crate::unified::mailboxes_of(&self.client, &self.client.account).ok())
+            else { return false };
+            let mboxes = match &self.mailboxes {
+                Some(list) if !list.is_empty() => list.clone(),
+                _ => self.client.email_snapshot(std::slice::from_ref(&self.real_id), &["id", "mailboxIds"]).ok()
+                    .and_then(|(_, list)| list.into_iter().next())
+                    .and_then(|m| m["mailboxIds"].as_object().map(|o| o.iter().filter(|(_, v)| **v == true).map(|(k, _)| k.clone()).collect()))
+                    .unwrap_or_default(),
+            };
+            if mboxes.is_empty() { return false; }
+            let mut may_seen = true;
+            for id in &mboxes {
+                let Some(b) = boxes.iter().find(|b| b["id"].as_str() == Some(id.as_str())) else { return false };
+                if b["myRights"]["maySetKeywords"] != true { return false; }
+                if b["myRights"]["maySetSeen"] != true { may_seen = false; }
+            }
+            read &= may_seen;
+        }
+        let patch = jmap::answered_patch(self.forwarding, read);
+        let _ = self.client.call(serde_json::json!([["Email/set", {
+            "accountId": self.client.account,
+            "update": { self.real_id.as_str(): patch }
+        }, "a"]]));
+        true
+    }
+
+    fn run(&self) {
+        let me = self.clone();
+        let guard = FilingGuard::enter();
+        std::thread::spawn(move || {
+            let _guard = guard;
+            me.apply_now();
+        });
+    }
 }
 
 /// Counts a sent message's writing habits once
 /// the send succeeded and can no longer be undone, never for a failed or undone one. What is to
-/// happen to the answered message then (`AfterSend`) runs now too.
+/// happen to the answered message then (`AfterSend`, `ForeignAnswered`) runs now too.
 pub(super) fn learn_style(s: &Sent) {
     enqueue_style_learning(s);
+    if let Some(fa) = &s.foreign_answered { fa.run(); }
     if let Some(after) = &s.after { after.run(); }
 }
 
@@ -252,6 +324,7 @@ pub(super) fn learn_style(s: &Sent) {
 /// awaited by [`drain_filing`].
 pub(super) fn learn_style_on_exit(s: &Sent) {
     enqueue_style_learning(s);
+    if let Some(fa) = &s.foreign_answered { fa.run(); }
     let Some(after) = &s.after else { return };
     if let (Some(c), Some(sent)) = (&after.client, after.sent.as_deref()) {
         if !s.submission.is_empty() {
@@ -403,7 +476,7 @@ struct PendingSend {
 /// The composer's window state that outlives one composer.
 #[derive(Default)]
 pub struct CompState {
-    forward_request: u64,
+    answer_request: u64,
     filing_poll: bool,
     writing_pop: Option<Popover>,
     /// The suggestions' sources (contacts, groups, recent recipients) of this session.
@@ -510,13 +583,20 @@ impl Shell {
         // a body-less draft revision reopens the draft as Drafts does: formatting, quote, inline
         // images and signature as they were; the draft is the one this composer replaces
         let draft = p.get("draftMessage").filter(|m| m.is_object());
+        let raw_of = original.and_then(|m| m["id"].as_str()).unwrap_or_default();
+        let source_row = p["rowId"].as_str()
+            .or_else(|| original.and_then(|m| m["__rowId"].as_str()))
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!raw_of.is_empty()).then_some(raw_of))
+            .map(str::to_owned);
+        let shared = source_row.as_deref().and_then(|r| self.shared_mailbox_email(r));
         let mut opening = match draft {
             Some(m) => {
                 let opening = compose::start_draft(m).0;
                 compose::assistant_take_over();
                 opening
             }
-            None => compose::start_for_login(kind, original, &me, &crate::identity_addresses(), login),
+            None => compose::start_for_login_in(kind, original, &me, &crate::identity_addresses(), login, shared.as_deref()),
         };
         // the revised draft's body is the user's: the identity's signature is not added again
         if draft.is_none() && p["replacesDraft"].is_string() { compose::preserve_signature(); }
@@ -544,12 +624,6 @@ impl Shell {
             ComposeKind::New => "New message", ComposeKind::Reply => "Reply",
             ComposeKind::ReplyAll => "Reply all", ComposeKind::Forward => "Forward",
         };
-        let raw_of = original.and_then(|m| m["id"].as_str()).unwrap_or_default();
-        let source_row = p["rowId"].as_str()
-            .or_else(|| original.and_then(|m| m["__rowId"].as_str()))
-            .filter(|s| !s.is_empty())
-            .or_else(|| (!raw_of.is_empty()).then_some(raw_of))
-            .map(str::to_owned);
         self.open_composer(cx, title, raw_of, opening, true);
         // an account change or a busy dock can keep the composer from opening
         if self.composer.is_none() { return Err("The composer could not be opened.".into()); }
@@ -670,20 +744,21 @@ impl Shell {
         self.compose_answer_in(cx, kind, id, m, true);
     }
 
-    /// A forward from the list opens only when its complete original has arrived and the user
-    /// is still where they requested it. Opening any composer supersedes the request.
-    pub(super) fn forward_message(&mut self, cx: &mut Cx<'_, Msg>, id: &str, cached: Option<Value>) {
-        let kind = actions::Kind::Forward;
+    /// A reply or forward from the list opens only when its original has arrived (a forward: all of
+    /// it) and the user is still where they requested it. Opening any composer supersedes the request.
+    pub(super) fn load_and_answer(&mut self, cx: &mut Cx<'_, Msg>, kind: actions::Kind, id: &str, cached: Option<Value>) {
+        let forward = kind == actions::Kind::Forward;
+        let complete = move |m: &Value| if forward { compose::require_complete_body(m) } else { Ok(()) };
         if self.answer_in_owner_login(cx, kind, id) { return; }
-        self.comp.forward_request = self.comp.forward_request.wrapping_add(1);
-        if let Some(message) = cached.filter(|m| compose::require_complete_body(m).is_ok()) {
+        self.comp.answer_request = self.comp.answer_request.wrapping_add(1);
+        if let Some(message) = cached.filter(|m| complete(m).is_ok()) {
             return self.compose_answer_in(cx, kind, id, &message, false);
         }
         if self.composer_busy(cx) { return; }
-        const LOADING: &str = "Loading the original for forwarding…";
-        self.status = LOADING.as_info();
+        let loading = if forward { "Loading the original for forwarding…" } else { "Loading the message to answer…" };
+        self.status = loading.as_info();
         cx.request_redraw_all();
-        let request = self.comp.forward_request;
+        let request = self.comp.answer_request;
         let generation = crate::autosave::gen();
         let list = mail::list_generation();
         let focus = self.focus.focused();
@@ -692,8 +767,8 @@ impl Shell {
         let id = id.to_string();
         let row = id.clone();
         let landed = move |sh: &mut Shell, cx: &mut Cx<'_, Msg>, result: Result<Value, String>| {
-            if sh.comp.forward_request != request { return; }
-            if sh.status.text() == LOADING { sh.status.clear(); }
+            if sh.comp.answer_request != request { return; }
+            if sh.status.text() == loading { sh.status.clear(); }
             if sh.composer.is_some() || crate::autosave::gen() != generation || sh.view != RailItem::Mail
                 || mail::list_generation() != list || sh.focus.focused() != focus
                 || sh.mlist.single().map(|row| &row.id) != selection.as_ref()
@@ -701,9 +776,10 @@ impl Shell {
             {
                 return cx.request_redraw_all();
             }
-            match result.and_then(|message| compose::require_complete_body(&message).map(|()| message)) {
+            match result.and_then(|message| complete(&message).map(|()| message)) {
                 Ok(message) => sh.compose_answer_in(cx, kind, &row, &message, false),
-                Err(error) => sh.ask_open(super::folder_menu::Ask::RetryForward { row, error }),
+                Err(error) if forward => sh.ask_open(super::folder_menu::Ask::RetryForward { row, error }),
+                Err(error) => sh.status = format!("Could not load the message: {error}").as_error(),
             }
             cx.request_redraw_all();
         };
@@ -737,12 +813,25 @@ impl Shell {
             let real = crate::unified::real_id(&id).to_owned();
             std::thread::spawn(move || {
                 let result = source.ok_or("The message's account is not connected.".into())
-                    .and_then(|source| source.email_full(&real, false));
+                    // a reply takes the reader's copy (cached or on its way), which names a shared account
+                    .and_then(|source| if forward { source.email_full(&real, false) }
+                        else { crate::msgload::fetch_for_open(&source, &id, false).map(|(m, _)| m.as_ref().clone()) });
                 post::hop(move |sh, cx| {
                     if sh.rec_account() == account && !sh.account_transition_active() { landed(sh, cx, result); }
                 });
             });
         }
+    }
+
+    /// Owner email of the shared mailbox holding row `id`, if it is a shared account whose JMAP
+    /// account name is an address (Bulwark #2194).
+    pub(super) fn shared_mailbox_email(&self, id: &str) -> Option<String> {
+        let (_, account, _) = crate::shared_mail::folder_ref(id)?;
+        let name = crate::shared_mail::names().into_iter()
+            .find(|a| a.id == account).map(|a| a.name)
+            .or_else(|| self.row_client(id).and_then(|c| c.session_snapshot()["accounts"][account]["name"].as_str().map(str::to_owned)))?;
+        let trimmed = name.trim();
+        trimmed.contains('@').then(|| trimmed.to_string())
     }
 
     /// `switch`: a message of another signed-in login (the unified view) is answered from that
@@ -772,7 +861,8 @@ impl Shell {
         let (me, _) = self.compose_login();
         let active = self.rec_account();
         let login = crate::other_addresses::login_for_message(id, &active);
-        let o = compose::start_for_login(kind.compose(), Some(m), &me, &crate::identity_addresses(), login);
+        let shared = self.shared_mailbox_email(id);
+        let o = compose::start_for_login_in(kind.compose(), Some(m), &me, &crate::identity_addresses(), login, shared.as_deref());
         let of = m["id"].as_str().unwrap_or("").to_string();
         self.rx.last = format!("compose {} to={} cc={} subject={}", kind.label(), o.to, o.cc, o.subject);
         // Bulwark replyUnderMessage: under the message in the reading pane (not with the pane
@@ -800,7 +890,9 @@ impl Shell {
     /// original's attachments and the quote's inline pictures, blobs of the message's own
     /// account, are carried into this one first (`reader::carry_blob`: downloaded and uploaded
     /// across logins, `Blob/copy` within one); until they are, the composer neither sends nor
-    /// parks. Nothing here is marked answered: the original's id is another message here.
+    /// parks. The sending account does not mark the foreign id answered (`compose::not_answering`);
+    /// instead `ForeignAnswered` marks `$answered`/`$forwarded` in the original's own account once
+    /// the send goes out.
     fn carry_answered(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         compose::not_answering();
         let (atts, inline) = compose::take_carried();
@@ -2903,7 +2995,7 @@ impl Shell {
             let known = k.recipient_spellings(self.comp.rcpt.as_deref());
             crate::rte::spell::observe_names_with_known(&written, &known)
         }).unwrap_or_default();
-        let snap = Sent {
+        let mut snap = Sent {
             style_login: recovery_account.clone(),
             submission: String::new(),
             retry_key: 0,
@@ -2930,12 +3022,21 @@ impl Shell {
             style,
             names,
             after,
+            foreign_answered: None,
         };
         let gen = crate::autosave::begin();
         self.comp.send_seq += 1;
         let seq = self.comp.send_seq;
         k.sending = Some(seq);
         let key = compose::content_key(&k.saved_form());
+        if let (Session::Live { client }, true, Some(row_id)) = (&self.session, o.answering.is_none(), snap.source_row_id.as_deref()) {
+            if crate::mail::foreign(row_id) {
+                let mboxes = mail::email(row_id).or_else(|| mail::conv_message(row_id))
+                    .and_then(|m| m["mailboxIds"].as_object().map(|o| o.iter().filter(|(_, v)| **v == true).map(|(k, _)| k.clone()).collect()));
+                snap.foreign_answered = self.row_client(row_id)
+                    .and_then(|target| ForeignAnswered::plan(client, target, row_id, o.forwarding, mboxes));
+            }
+        }
         let pending = PendingSend { gen, seq, outgoing: o, delay, at, snap, review: None, resending: false, key };
         match &self.session {
             Session::Live { client, .. } => self.run_live_send(cx, client.clone(), pending),
@@ -3083,7 +3184,10 @@ impl Shell {
                     self.timers.cancel(Timer::Autosave);
                 }
                 match sub {
-                    _ if at.is_some() => { self.status = compose::scheduled_toast(at.unwrap_or(0)).into(); }
+                    _ if at.is_some() => {
+                        if let Some(fa) = &snap.foreign_answered { fa.run(); }
+                        self.status = compose::scheduled_toast(at.unwrap_or(0)).into();
+                    }
                     Some(s) if delay > 0 && !late => {
                         snap.submission = s;
                         snap.retry_key = seq;
@@ -4576,6 +4680,7 @@ mod after_send_tests {
             style_login: String::new(),
             names: Default::default(),
             after: Some(after),
+            foreign_answered: None,
         };
 
         learn_style_on_exit(&sent);
@@ -4614,5 +4719,124 @@ mod after_send_tests {
         imm_after.run();
         drain_filing(Duration::from_secs(5));
         assert!(immediate_done.load(Ordering::SeqCst), "drain_filing must wait for in-flight AfterSend worker");
+    }
+
+    #[test]
+    fn foreign_answered_writes_to_owning_account_respects_permissions_and_never_hits_active() {
+        use std::sync::Mutex;
+        let _prefs = crate::settings::CacheScope::new();
+        let active_calls: Arc<Mutex<Vec<Value>>> = Default::default();
+        let shared_calls: Arc<Mutex<Vec<Value>>> = Default::default();
+        let other_calls: Arc<Mutex<Vec<Value>>> = Default::default();
+        let active_log = active_calls.clone();
+        let shared_log = shared_calls.clone();
+        let other_log = other_calls.clone();
+
+        let active = Arc::new(jmap::Client::fake("https://fa-active.test", "own-acc", &["urn:ietf:params:jmap:mail"], move |calls| {
+            active_log.lock().unwrap().extend(calls.as_array().cloned().unwrap_or_default());
+            Ok(vec![json!(["Email/set", {"updated": {}}, "a"])])
+        }));
+        let shared_base = jmap::Client::fake("https://fa-active.test", "own-acc", &["urn:ietf:params:jmap:mail"], move |calls| {
+            shared_log.lock().unwrap().extend(calls.as_array().cloned().unwrap_or_default());
+            Ok(vec![json!(["Email/set", {"updated": {"orig-1": null}, "notUpdated": {}}, "a"])])
+        });
+        shared_base.set_live_session(json!({"accounts": {
+            "own-acc": {"name": "me@example.test", "isReadOnly": false},
+            "team-acc": {"name": "team@example.test", "isReadOnly": false},
+            "ro-acc": {"name": "readonly@example.test", "isReadOnly": true},
+        }}));
+        let other = Arc::new(jmap::Client::fake("https://fa-other.test", "other-acc", &["urn:ietf:params:jmap:mail"], move |calls| {
+            other_log.lock().unwrap().extend(calls.as_array().cloned().unwrap_or_default());
+            Ok(vec![json!(["Email/set", {"updated": {"orig-u": null}, "notUpdated": {}}, "a"])])
+        }));
+        other.set_live_session(json!({"accounts": {"other-acc": {"name": "other@example.test", "isReadOnly": false}}}));
+
+        // 1. Shared mailbox reply with full keyword + seen permissions: sets $answered + $seen in team-acc.
+        let login = active.login_key().to_string();
+        let shared_row = crate::unified::row_id(&login, Some("team-acc"), "orig-1");
+        crate::unified::remember_boxes(&crate::unified::source_key(&login, Some("team-acc")), vec![
+            json!({"id": "mb-in", "myRights": {"maySetKeywords": true, "maySetSeen": true}}),
+            json!({"id": "mb-kw-only", "myRights": {"maySetKeywords": true, "maySetSeen": false}}),
+            json!({"id": "mb-ro", "myRights": {"maySetKeywords": false, "maySetSeen": true}}),
+        ]);
+        let team_client = Arc::new(shared_base.scoped("team-acc"));
+        let fa = ForeignAnswered::plan(&active, team_client.clone(), &shared_row, false, Some(vec!["mb-in".into()])).unwrap();
+        assert!(fa.apply_now());
+        {
+            let calls = shared_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0][0], "Email/set");
+            assert_eq!(calls[0][1]["accountId"], "team-acc");
+            assert_eq!(calls[0][1]["update"]["orig-1"], json!({"keywords/$answered": true, "keywords/$seen": true}));
+        }
+
+        // 2. Shared mailbox forward with maySetKeywords=true, maySetSeen=false: sets $forwarded only (no $seen).
+        shared_calls.lock().unwrap().clear();
+        let fa_fwd = ForeignAnswered::plan(&active, team_client.clone(), &shared_row, true, Some(vec!["mb-kw-only".into()])).unwrap();
+        assert!(fa_fwd.apply_now());
+        {
+            let calls = shared_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0][1]["accountId"], "team-acc");
+            assert_eq!(calls[0][1]["update"]["orig-1"], json!({"keywords/$forwarded": true}));
+        }
+
+        // 3. Shared mailbox folder without maySetKeywords: does nothing.
+        shared_calls.lock().unwrap().clear();
+        let fa_no_kw = ForeignAnswered::plan(&active, team_client.clone(), &shared_row, false, Some(vec!["mb-ro".into()])).unwrap();
+        assert!(!fa_no_kw.apply_now());
+        assert!(shared_calls.lock().unwrap().is_empty());
+
+        // 4. Read-only shared account: does nothing.
+        let ro_row = crate::unified::row_id(&login, Some("ro-acc"), "orig-1");
+        crate::unified::remember_boxes(&crate::unified::source_key(&login, Some("ro-acc")), vec![
+            json!({"id": "mb-in", "myRights": {"maySetKeywords": true, "maySetSeen": true}}),
+        ]);
+        let ro_client = Arc::new(shared_base.scoped("ro-acc"));
+        let fa_ro = ForeignAnswered::plan(&active, ro_client, &ro_row, false, Some(vec!["mb-in".into()])).unwrap();
+        assert!(!fa_ro.apply_now());
+        assert!(shared_calls.lock().unwrap().is_empty());
+
+        // 5. Another login's unified row: writes $answered to other-acc via its own client.
+        let unified_row = crate::unified::row_id("other-login@example.test", None, "orig-u");
+        let fa_other = ForeignAnswered::plan(&active, other.clone(), &unified_row, false, None).unwrap();
+        assert!(fa_other.apply_now());
+        {
+            let calls = other_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0][1]["accountId"], "other-acc");
+            assert_eq!(calls[0][1]["update"]["orig-u"], json!({"keywords/$answered": true, "keywords/$seen": true}));
+        }
+
+        // 6. Safety guards: never accepts non-foreign id or a client pointing at the active account.
+        assert!(ForeignAnswered::plan(&active, team_client.clone(), "plain-id", false, None).is_none());
+        assert!(ForeignAnswered::plan(&active, active.clone(), &shared_row, false, None).is_none());
+        assert!(active_calls.lock().unwrap().is_empty(), "active account must never be written");
+
+        // 7. Delayed / undo-held send: learn_style runs ForeignAnswered and drain_filing waits for it.
+        shared_calls.lock().unwrap().clear();
+        let body = Composer::new("Reply", "orig-1", &compose::Opening::default()).undo_send_body();
+        let sent = Sent {
+            submission: "sub-fa".into(), retry_key: 2, until: Instant::now() + Duration::from_secs(5),
+            title: "Reply".into(), of: "orig-1".into(), source_row_id: Some(shared_row.clone()),
+            fields: Default::default(), body, omitted_image_recovery: None, from_index: 0, priority: 0,
+            classification: None, from_override: None, missing: None, missing_files: Vec::new(),
+            read_receipt: false, request_dsn: false, recovered_html: false, recovered_keywords: Vec::new(),
+            file_in: None, disable_warnings: Vec::new(), state: compose::snapshot(), style: None,
+            style_login: String::new(), names: Default::default(), after: None,
+            foreign_answered: ForeignAnswered::plan(&active, team_client, &shared_row, false, Some(vec!["mb-in".into()])),
+        };
+        learn_style(&sent);
+        drain_filing(Duration::from_secs(5));
+        assert_eq!(shared_calls.lock().unwrap().len(), 1, "learn_style must run ForeignAnswered");
+        assert!(active_calls.lock().unwrap().is_empty());
+
+        // 8. Shell::shared_mailbox_email resolves the shared account's address from its session.
+        let mut shell = Shell::new(true);
+        shell.session = Session::Live { client: Arc::new(shared_base) };
+        let sh_login = match &shell.session { Session::Live { client } => client.login_key().to_string(), _ => unreachable!() };
+        let row_with_email = crate::unified::row_id(&sh_login, Some("team-acc"), "orig-1");
+        assert_eq!(shell.shared_mailbox_email(&row_with_email).as_deref(), Some("team@example.test"));
+        assert_eq!(shell.shared_mailbox_email("plain-id"), None);
     }
 }

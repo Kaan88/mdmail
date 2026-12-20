@@ -638,7 +638,10 @@ fn banners(s: &State) -> Vec<RxBannerData> {
     // the idle state is a quiet "Unsubscribe" link in the message header ([`unsub_link`]), and a
     // finished unsubscribe is a toast: only the confirm step, its busy state and a failure are banners
     if let (Some(u), false) = (&s.unsub, s.unsub_hidden) {
-        if !matches!(s.unsub_step, Step::Idle | Step::Done(_)) { v.push(unsub_banner(u, &s.unsub_step)); }
+        if !matches!(s.unsub_step, Step::Idle | Step::Done(_)) {
+            let how = unsub_how_for(u, &s.id, &s.msg, s.client.as_deref());
+            v.push(unsub_banner(&how, &s.unsub_step));
+        }
     }
     v
 }
@@ -655,24 +658,30 @@ pub fn unsub_link() -> Option<String> {
     })
 }
 
-fn unsub_banner(u: &Unsub, step: &Step) -> RxBannerData {
-    let how = if u.prefers_http() {
-        if u.one_click { "Unsubscribes with one click, without opening a page." } else { "The unsubscribe page opens in your browser." }
-    } else { "An unsubscribe email will be sent from your account." };
+fn unsub_banner(how: &UnsubHow, step: &Step) -> RxBannerData {
+    let text = match how {
+        UnsubHow::Post(_) => "Unsubscribes with one click, without opening a page.",
+        UnsubHow::Browser(_) => "The unsubscribe page opens in your browser.",
+        UnsubHow::Mail { .. } => "An unsubscribe email will be sent from your account.",
+        UnsubHow::Invalid(e) => e.as_str(),
+    };
     match step {
         Step::Confirm | Step::Busy => {
             let busy = *step == Step::Busy;
             // the sender wrote this: show exactly what goes where before anything is sent
-            let (detail, extra) = match (u.prefers_http(), u.mailto.as_deref().and_then(unsubscribe_mailto)) {
-                (false, Some((to, subj, body))) => (format!("To: {to}{}", subj.map(|s| format!("  ·  Subject: {s}")).unwrap_or_default()), body.unwrap_or_default()),
-                _ => (how.to_string(), String::new()),
+            let (detail, extra) = match how {
+                UnsubHow::Mail { to, subject, body } => (
+                    format!("To: {to}{}", subject.as_deref().map(|s| format!("  ·  Subject: {s}")).unwrap_or_default()),
+                    body.clone().unwrap_or_default(),
+                ),
+                _ => (text.to_string(), String::new()),
             };
             banner("unsub", "amber", "\u{E8F8}", "Newsletter", "Unsubscribe from this sender?", &detail, &extra,
                 vec![if busy { act_off("confirm", "Unsubscribing…", 1) } else { act("confirm", "Confirm", 1) }, act("cancel", "Cancel", 0)])
         }
         Step::Done(t) => banner("unsub", "mint", "\u{E73E}", "Newsletter", t, "", "", vec![act("dismiss", "Dismiss", 2)]),
         Step::Failed(e) => banner("unsub", "amber", "\u{E7BA}", "Newsletter", "Unable to unsubscribe", e, "", vec![act("dismiss", "Dismiss", 2)]),
-        Step::Idle => banner("unsub", "neutral", "\u{E715}", "Newsletter", "This message came from a mailing list.", how, "",
+        Step::Idle => banner("unsub", "neutral", "\u{E715}", "Newsletter", "This message came from a mailing list.", text, "",
             vec![act("start", "Unsubscribe", 0), act("dismiss", "Dismiss", 2)]),
     }
 }
@@ -906,25 +915,37 @@ pub enum UnsubHow {
 }
 
 /// How to unsubscribe from the open message's list: one click only when the sender's own aligned
-/// DKIM signature vouches for the message, else the page; a mailto link sends a mail.
+/// DKIM signature vouches for the message; else, when the https link is an unvouched one-click
+/// endpoint and a valid mailto exists, send the mail (opening a POST endpoint with GET often
+/// fails: Bulwark #2211); else the page in the browser.
 pub fn unsub_how() -> Option<UnsubHow> {
     let (unsub, id, m, c) = ST.with(|s| {
         let s = s.borrow();
         (s.unsub.clone(), s.id.clone(), s.msg.clone(), s.client.clone())
     });
     let un = unsub?;
-    let trust = c.map(|c| trust_of(&id, &m, &c)).unwrap_or_default();
-    Some(if un.prefers_http() {
+    Some(unsub_how_for(&un, &id, &m, c.as_deref()))
+}
+
+fn unsub_how_for(un: &Unsub, id: &str, m: &Value, c: Option<&Client>) -> UnsubHow {
+    let trust = c.map(|c| trust_of(id, m, c)).unwrap_or_default();
+    let mailto = || un.mailto.as_deref().filter(|u| valid_unsub_url(u)).and_then(unsubscribe_mailto);
+    if un.prefers_http() {
         let url = un.http.clone().unwrap_or_default();
         if !valid_unsub_url(&url) { UnsubHow::Invalid("The link is not a web address.".into()) }
         else if un.one_click && dkim_pass(&trust, m["from"][0]["email"].as_str().unwrap_or("")) { UnsubHow::Post(url) }
-        else { UnsubHow::Browser(url) }
+        else if un.one_click {
+            match mailto() {
+                Some((to, subject, body)) => UnsubHow::Mail { to, subject, body },
+                None => UnsubHow::Browser(url),
+            }
+        } else { UnsubHow::Browser(url) }
     } else {
-        match un.mailto.as_deref().and_then(unsubscribe_mailto) {
+        match mailto() {
             Some((to, subject, body)) => UnsubHow::Mail { to, subject, body },
             None => UnsubHow::Invalid("The unsubscribe address is not valid.".into()),
         }
-    })
+    }
 }
 
 /// Send the unsubscribe mail for message `m` from the identity the newsletter reached (blocking).
@@ -1772,6 +1793,59 @@ Connection: close
         assert!(is_message_attachment(&json!({"type": "message/rfc822"})));
         assert!(is_message_attachment(&json!({"type": "application/octet-stream", "name": "Fwd.EML"})));
         assert!(!is_message_attachment(&json!({"type": "application/pdf", "name": "a.pdf"})));
+    }
+
+    #[test]
+    fn unsub_prefers_mail_over_unvouched_one_click_and_banner_matches() {
+        let client = Client::fake("https://mail.mine.test", "a", &[], |_| Ok(vec![]));
+        let recv = "from mx.news.example by mx.mine.test (Stalwart) with ESMTPS id 1; Tue, 24 Nov 2026 10:00:00 +0000";
+        let make_msg = |unsub: &str, post: Option<&str>, ar: Option<&str>| {
+            let mut headers = vec![
+                json!({"name": "Received", "value": recv}),
+                json!({"name": "List-Unsubscribe", "value": unsub}),
+            ];
+            if let Some(p) = post { headers.push(json!({"name": "List-Unsubscribe-Post", "value": p})); }
+            if let Some(a) = ar { headers.push(json!({"name": "Authentication-Results", "value": a})); }
+            json!({"id": "u1", "from": [{"email": "list@news.example"}], "headers": headers})
+        };
+        let both = "<https://news.example/unsub?u=1>, <mailto:leave@news.example?subject=Bye&body=Please%20remove>";
+
+        // 1. Aligned DKIM pass + one-click: stays POST and banner says one-click without opening a page
+        let m_post = make_msg(both, Some("List-Unsubscribe=One-Click"), Some(" mx.mine.test; dkim=pass header.d=news.example"));
+        let u_post = parse_unsubscribe(both, Some("List-Unsubscribe=One-Click")).unwrap();
+        let how = unsub_how_for(&u_post, "u1", &m_post, Some(&client));
+        assert_eq!(how, UnsubHow::Post("https://news.example/unsub?u=1".into()));
+        let b = unsub_banner(&how, &Step::Confirm);
+        assert!(b.detail.contains("without opening a page"), "{}", b.detail);
+
+        // 2. One-click without aligned DKIM pass + valid mailto: uses mail with its confirmation
+        let m_unvouched = make_msg(both, Some("List-Unsubscribe=One-Click"), Some(" mx.mine.test; dkim=fail header.d=news.example"));
+        let how = unsub_how_for(&u_post, "u1", &m_unvouched, Some(&client));
+        assert_eq!(how, UnsubHow::Mail { to: "leave@news.example".into(), subject: Some("Bye".into()), body: Some("Please remove".into()) });
+        let b = unsub_banner(&how, &Step::Confirm);
+        assert!(b.detail.contains("To: leave@news.example") && b.detail.contains("Subject: Bye"), "{}", b.detail);
+        assert_eq!(b.extra, "Please remove");
+        assert!(!b.detail.contains("without opening a page"));
+
+        // 3. One-click without aligned DKIM pass and no valid mailto: browser, banner says browser (not one-click)
+        for hdr in ["<https://news.example/unsub?u=1>", "<https://news.example/unsub?u=1>, <mailto:a@news.example,b@news.example>"] {
+            let u = parse_unsubscribe(hdr, Some("List-Unsubscribe=One-Click")).unwrap();
+            let how = unsub_how_for(&u, "u1", &m_unvouched, Some(&client));
+            assert_eq!(how, UnsubHow::Browser("https://news.example/unsub?u=1".into()));
+            let b = unsub_banner(&how, &Step::Confirm);
+            assert!(b.detail.contains("opens in your browser"), "{}", b.detail);
+            assert!(!b.detail.contains("without opening a page"));
+        }
+
+        // 4. Plain https page (no List-Unsubscribe-Post, or unknown token) + mailto: keeps browser
+        for post in [None, Some("unknown")] {
+            let u = parse_unsubscribe(both, post).unwrap();
+            let m = make_msg(both, post, None);
+            let how = unsub_how_for(&u, "u1", &m, Some(&client));
+            assert_eq!(how, UnsubHow::Browser("https://news.example/unsub?u=1".into()));
+            let b = unsub_banner(&how, &Step::Confirm);
+            assert!(b.detail.contains("opens in your browser"), "{}", b.detail);
+        }
     }
 }
 

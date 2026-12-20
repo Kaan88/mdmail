@@ -233,7 +233,7 @@ fn without_stalwart_scopes(scope: &str) -> String {
 /// `invalid_client` without coming back. Nothing is kept; `oauth-clients.json` is no longer used.
 fn client_id(m: &Meta, redirect: &str, fallback: &str, scope: &str, own: Option<&OwnClient>) -> String {
     if let Some(client) = own { return client.id.clone(); }
-    let Some(reg) = &m.registration else { return fallback.to_string() };
+    let Some(reg) = m.registration.as_ref().filter(|r| check_endpoint(r).is_ok()) else { return fallback.to_string() };
     let body = json!({
         "client_name": "mdmail",
         "redirect_uris": [redirect, REDIRECT, "http://127.0.0.1/callback"],
@@ -264,6 +264,8 @@ pub fn sign_in(base: &str, account: &str, fallback_client: &str, own: Option<&Ow
     let cancelled = || !crate::app::is_attempt(gen);
     if cancelled() { return Err("Sign-in cancelled.".into()); }
     let meta = discover_for(base, account, own.is_some())?;
+    check_endpoint(&meta.authorization)?;
+    check_endpoint(&meta.token)?;
     // fixed port so a pre-registered client can list an exact redirect URI
     let listener = TcpListener::bind("127.0.0.1:8791").or_else(|e| {
         if own.is_some() { Err(e) } else { TcpListener::bind("127.0.0.1:0") }
@@ -350,7 +352,15 @@ fn authorize(meta: &Meta, listener: &TcpListener, redirect: &str, client: &str, 
     exchange_code(&meta.token, client, secret, &code, redirect, &verifier, scope)
 }
 
+/// Codes, tokens and client secrets go only to https, or to this computer: the server's own
+/// document can name a sign-in service elsewhere.
+fn check_endpoint(endpoint: &str) -> Result<(), String> {
+    if Url::parse(endpoint).is_ok_and(|u| crate::jmap::secure_or_loopback(&u)) { Ok(()) }
+    else { Err("The server's sign-in address is not https, so nothing was sent. Ask your administrator to correct it.".into()) }
+}
+
 fn token_post(endpoint: &str, secret: Option<&Zeroizing<String>>, params: &[(&str, &str)]) -> Result<reqwest::blocking::Response, String> {
+    check_endpoint(endpoint)?;
     let mut form = params.to_vec();
     if let Some(secret) = secret { form.push(("client_secret", secret)); }
     http().post(endpoint).form(&form).send().map_err(|e| e.to_string())
@@ -1185,6 +1195,45 @@ mod tests {
         assert_eq!(submit("123456").unwrap_err(), WRONG_CODE);
         assert_eq!(submit("123457").unwrap_err(), WRONG_CODE);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn codes_and_tokens_go_only_to_https_or_this_computer() {
+        for ok in ["https://id.example.test/token", "http://127.0.0.1:8080/token", "http://localhost/token", "http://[::1]/token"] {
+            assert!(check_endpoint(ok).is_ok(), "{ok}");
+        }
+        for bad in ["http://id.example.test/token", "http://192.168.1.2/token", "/token", "ftp://localhost/token", ""] {
+            assert!(check_endpoint(bad).is_err(), "{bad}");
+            assert!(token_post(bad, None, &[("code", "fixture")]).unwrap_err().contains("nothing was sent"), "{bad}");
+        }
+    }
+
+    /// The account's discovery document can name a sign-in service elsewhere: one without https
+    /// stops the sign-in before the browser opens, and is never asked for a client id.
+    #[test]
+    fn a_sign_in_service_without_https_is_refused_before_the_browser_opens() {
+        for doc in [
+            r#"{"authorization_endpoint":"http://id.example.test/login","token_endpoint":"https://id.example.test/token"}"#,
+            r#"{"authorization_endpoint":"https://id.example.test/login","token_endpoint":"http://id.example.test/token"}"#,
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                for (status, body) in [("404 Not Found", "{}"), ("404 Not Found", "{}"), ("200 OK", doc)] {
+                    let (mut sock, _) = listener.accept().unwrap();
+                    read_fixture_request(&mut sock);
+                    fixture_reply(&mut sock, status, body);
+                }
+            });
+            let refused = sign_in(&base, "fixture", "mdmail", None, crate::app::attempt_generation(), &|_| panic!("the browser opened"));
+            assert!(refused.unwrap_err().contains("nothing was sent"), "{doc}");
+            server.join().unwrap();
+        }
+        // 0.0.0.0 reaches this computer on Linux, so a request would be counted
+        let (url, n) = fake_registration();
+        let meta = Meta { authorization: String::new(), token: String::new(), registration: Some(url.replace("127.0.0.1", "0.0.0.0")), revocation: None, scope: String::new(), external: true };
+        assert_eq!(client_id(&meta, REDIRECT, "mdmail", "openid", None), "mdmail");
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

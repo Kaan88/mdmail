@@ -32,7 +32,11 @@ const OFFLINE_NOTICE: &str = "Sign in to set an automatic reply";
 const STILL_RUNNING: &str = "server.vacation.retry";
 const REPLY_ON: &str = "server.vacation.isEnabled";
 
-pub(crate) fn rows(k: &Cache, mut out: Vec<SettingRow>) -> Vec<SettingRow> {
+pub(crate) fn rows(k: &Cache, out: Vec<SettingRow>) -> Vec<SettingRow> {
+    rows_at(k, out, chrono::Utc::now(), crate::vacation::user_tz())
+}
+
+fn rows_at(k: &Cache, mut out: Vec<SettingRow>, now: chrono::DateTime<chrono::Utc>, tz: chrono_tz::Tz) -> Vec<SettingRow> {
     use crate::vacation as vac;
     out.push(row("section", "", "Out of office", "Sends an automatic reply to people who write to you while you are away.", "", false));
     // another account's reply is never shown (an edit would write it to this one)
@@ -42,7 +46,6 @@ pub(crate) fn rows(k: &Cache, mut out: Vec<SettingRow>) -> Vec<SettingRow> {
         return out;
     };
     let f = k.vac_filters.clone().unwrap_or_default();
-    let tz = vac::user_tz();
     if k.vac_off_failed && v["isEnabled"] != true && f.includes_vacation {
         // switching off reached the server, but the filters script still includes its vacation
         // script (an edit not written yet is not a failure: the script still has it until then)
@@ -51,7 +54,15 @@ pub(crate) fn rows(k: &Cache, mut out: Vec<SettingRow>) -> Vec<SettingRow> {
     if f.not_running {
         out.push(row("value", "", "Not running yet", "Forwarding or reply recipients are stored, but the server's own vacation script took over. Switch the reply off and on to set it right.", "", false));
     }
-    out.push(row("toggle", "server.vacation.isEnabled", "Automatic reply", "On while the dates below apply (or always, without dates).", "", v["isEnabled"] == true));
+    let period = vac::period_state(v["fromDate"].as_str(), v["toDate"].as_str(), now);
+    let reply_on = v["isEnabled"] == true;
+    let (reply_desc, reply_badge) = match (&period, reply_on) {
+        (vac::PeriodState::Ended(u), true) => (format!("The reply ended on {}.", vac::show_moment(u, tz)), "Ended"),
+        (vac::PeriodState::Scheduled(s), true) => (format!("The reply starts on {}.", vac::show_moment(s, tz)), "Scheduled"),
+        (_, true) => ("On while the dates below apply (or always, without dates).".into(), "Active"),
+        (_, false) => ("On while the dates below apply (or always, without dates).".into(), "Off"),
+    };
+    out.push(row("toggle", "server.vacation.isEnabled", "Automatic reply", &reply_desc, reply_badge, reply_on));
     if f.audience_available && !k.vac_domains.is_empty() {
         let opts = ["Everyone".to_string(), format!("Only people at {}", k.vac_domains.join(", ")), "Only people outside those domains".to_string()];
         let opts: Vec<&str> = opts.iter().map(String::as_str).collect();
@@ -80,7 +91,13 @@ pub(crate) fn rows(k: &Cache, mut out: Vec<SettingRow>) -> Vec<SettingRow> {
     out.push(row("button", PREVIEW, "Reply preview", "See how your reply will look to recipients.", "Show preview", false));
     if f.forward_available {
         out.push(row("section", "", "Forward while away", "Forwards incoming mail during the dates above. Spam is skipped.", "", false));
-        out.push(row("toggle", "server.vacation.forwardEnabled", "Forward messages", "Runs on the server while the dates above apply.", "", k.fwd_enabled));
+        let (fwd_desc, fwd_badge) = match (&period, k.fwd_enabled) {
+            (vac::PeriodState::Ended(u), true) => (format!("Forwarding ended on {}.", vac::show_moment(u, tz)), "Ended"),
+            (vac::PeriodState::Scheduled(s), true) => (format!("Forwarding starts on {}.", vac::show_moment(s, tz)), "Scheduled"),
+            (_, true) => ("Runs on the server while the dates above apply.".into(), "Active"),
+            (_, false) => ("Runs on the server while the dates above apply.".into(), "Off"),
+        };
+        out.push(row("toggle", "server.vacation.forwardEnabled", "Forward messages", &fwd_desc, fwd_badge, k.fwd_enabled));
         let stored = f.forward.as_ref().and_then(|f| f["to"].as_str());
         let dirty = k.fwd_typed && k.fwd_to != stored.unwrap_or("");
         let hint = if dirty && stored.is_none() && !k.fwd_enabled {
@@ -527,9 +544,9 @@ impl Page {
                 }
             } else if matches!(row.key.as_str(), REPLY_ON | FORWARD_ON) {
                 if let Some(control) = self.control_rect_of(i, None) {
-                    let fill = if row.on { mdshared_ui::gfx::mix(card, super::super::tokens::SUCCESS, 0.24) } else { pal.field };
                     // before the switch, in the room the label leaves it (`status_badge_room`)
-                    let text = if row.on { "Active" } else { "Off" };
+                    let text = status_badge_text(row);
+                    let fill = if text == "Active" { mdshared_ui::gfx::mix(card, super::super::tokens::SUCCESS, 0.24) } else { pal.field };
                     let w = badge_width(p, text);
                     draw_badge(p, Rect::new(control.x - 8.0 - w, control.cy() - 9.0, w, 18.0), pal.muted, fill, text);
                 }
@@ -635,11 +652,15 @@ impl Page {
     }
 }
 
-/// The room an automatic reply's or forwarding's Active/Off badge takes before its switch
+fn status_badge_text(row: &SettingRow) -> &str {
+    if !row.on { "Off" } else if row.text.is_empty() { "Active" } else { &row.text }
+}
+
+/// The room an automatic reply's or forwarding's status badge takes before its switch
 /// (its widest word and 8 px), which the row's label leaves it; 0 for other rows.
 pub(super) fn status_badge_room(p: &mut Painter, row: &SettingRow) -> f32 {
     if !matches!(row.key.as_str(), REPLY_ON | FORWARD_ON) { return 0.0; }
-    badge_width(p, "Active").max(badge_width(p, "Off")) + 8.0
+    badge_width(p, status_badge_text(row)).max(badge_width(p, "Active")).max(badge_width(p, "Off")) + 8.0
 }
 
 fn draw_badge(p: &mut Painter, rect: Rect, ink: [u8; 3], fill: [u8; 3], text: &str) {
@@ -945,5 +966,57 @@ mod tests {
                 crate::ui::shot::write_png(&out.join(format!("vacation-preview-{theme}.png")), w, height, &bmp.pixels).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn reply_and_forwarding_outside_their_dates_say_ended_or_starts_in_user_zone() {
+        let shared = live(true);
+        let tz: chrono_tz::Tz = "Europe/Berlin".parse().unwrap();
+        let ts = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc);
+        {
+            let mut cache = shared.lock().unwrap();
+            cache.fwd_enabled = true;
+            // 2026-12-10T23:30:00Z is 2026-12-11 00:30 in Europe/Berlin (next calendar day).
+            cache.vacation.as_mut().unwrap()["fromDate"] = json!("2026-12-10T23:30:00Z");
+            // 2026-12-20T23:00:00Z is midnight 2026-12-21 in Europe/Berlin (day start -> date alone).
+            cache.vacation.as_mut().unwrap()["toDate"] = json!("2026-12-20T23:00:00Z");
+        }
+        let find = |now: &str, key: &str| {
+            let cache = shared.lock().unwrap();
+            rows_at(&cache, vec![], ts(now), tz).into_iter().find(|r| r.key == key).unwrap()
+        };
+
+        // Before start: switch stays on, description and badge say starts/Scheduled in Berlin time.
+        let before = find("2026-12-09T12:00:00Z", REPLY_ON);
+        assert!(before.on, "stored switch remains on");
+        assert_eq!(before.desc, "The reply starts on 2026-12-11 00:30.");
+        assert_eq!(before.text, "Scheduled");
+        let fwd_before = find("2026-12-09T12:00:00Z", FORWARD_ON);
+        assert!(fwd_before.on);
+        assert_eq!(fwd_before.desc, "Forwarding starts on 2026-12-11 00:30.");
+        assert_eq!(fwd_before.text, "Scheduled");
+
+        // Within dates: active description and badge.
+        let during = find("2026-12-15T12:00:00Z", REPLY_ON);
+        assert!(during.on);
+        assert_eq!(during.desc, "On while the dates below apply (or always, without dates).");
+        assert_eq!(during.text, "Active");
+
+        // After end: switch stays on, description and badge say ended/Ended in Berlin time.
+        let after = find("2026-12-21T00:00:00Z", REPLY_ON);
+        assert!(after.on, "stored switch remains on");
+        assert_eq!(after.desc, "The reply ended on 2026-12-21.");
+        assert_eq!(after.text, "Ended");
+        let fwd_after = find("2026-12-21T00:00:00Z", FORWARD_ON);
+        assert!(fwd_after.on);
+        assert_eq!(fwd_after.desc, "Forwarding ended on 2026-12-21.");
+        assert_eq!(fwd_after.text, "Ended");
+
+        // Switched off: keeps default description and Off badge even past end date.
+        shared.lock().unwrap().vacation.as_mut().unwrap()["isEnabled"] = json!(false);
+        let off = find("2026-12-21T00:00:00Z", REPLY_ON);
+        assert!(!off.on);
+        assert_eq!(off.desc, "On while the dates below apply (or always, without dates).");
+        assert_eq!(off.text, "Off");
     }
 }

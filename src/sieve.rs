@@ -32,19 +32,12 @@ pub struct Parsed {
 
 /// Bulwark extractServerRules (lib/sieve/server-rules.ts, 1.22): the first region the mail host
 /// manages, between two marker lines. Returns the script without it and the interior, trimmed;
-/// without an end marker the script is returned as it is.
+/// without an end marker the script is returned as it is. Only a comment line at the script's top
+/// level is a marker (`comment_lines`).
 fn extract_server_rules(content: &str) -> (String, String) {
     let line_end = |at: usize| content[at..].find('\n').map_or(content.len(), |n| at + n + 1);
-    let find = |marker: &str, from: usize| -> Option<usize> {
-        let mut i = from;
-        while let Some(rel) = content[i..].find(marker) {
-            let idx = i + rel;
-            let start = content[..idx].rfind('\n').map_or(0, |n| n + 1);
-            if content[start..line_end(idx)].trim() == marker { return Some(start); }
-            i = idx + marker.len();
-        }
-        None
-    };
+    let lines = comment_lines(content);
+    let find = |marker: &str, from: usize| lines.iter().find(|(at, line)| *at >= from && line.trim() == marker).map(|l| l.0);
     let Some(begin) = find(SERVER_BEGIN, 0) else { return (content.to_string(), String::new()) };
     let interior = line_end(begin);
     let Some(end) = find(SERVER_END, interior) else { return (content.to_string(), String::new()) };
@@ -92,7 +85,7 @@ pub fn parse(script: &str) -> Parsed {
 fn vacation_include_of(rest: &str, has_audience: bool) -> (Option<String>, bool) {
     for b in scan_top_level(rest) {
         let raw = b.raw.as_str();
-        if !raw.lines().any(|l| l.trim_start().strip_prefix('#').is_some_and(|c| c.trim_start().to_lowercase().starts_with("vacation auto-reply"))) { continue; }
+        if !has_vacation_comment(raw) { continue; }
         let mut offset = 0;
         for line in raw.split_inclusive('\n') {
             let t = line.trim();
@@ -117,7 +110,11 @@ fn vacation_include_of(rest: &str, has_audience: bool) -> (Option<String>, bool)
 /// header are dropped, and "include" is kept only when an external block uses it. A script
 /// without metadata is nobody's output but its author's: all of it is kept.
 fn external_blocks(rest: &str, meta: &Value, after_meta: bool, has_region: bool) -> String {
-    let rest: String = if after_meta { rest.lines().filter(|l| l.trim() != EXTERNAL).collect::<Vec<_>>().join("\n") } else { rest.to_string() };
+    let mut rest = rest.to_string();
+    if after_meta {
+        let headers: Vec<_> = comment_lines(&rest).iter().filter(|(_, l)| l.trim() == EXTERNAL).map(|(at, l)| *at..at + l.len()).collect();
+        for line in headers.into_iter().rev() { rest.replace_range(line, ""); }
+    }
     let names: Vec<String> = meta["rules"].as_array().map(|a| a.iter().map(|r| collapse_ws(r["name"].as_str().unwrap_or("")).trim().to_string()).collect()).unwrap_or_default();
     let forward_on = meta["vacationForward"]["enabled"] == true;
     let mut requires: Vec<String> = vec![];
@@ -128,15 +125,15 @@ fn external_blocks(rest: &str, meta: &Value, after_meta: bool, has_region: bool)
             continue;
         }
         let raw = b.raw.as_str();
-        let rule_name = raw.lines().find_map(|l| {
-            let t = l.trim_start();
-            let t = t.strip_prefix('#')?.trim_start();
+        let comments = comment_lines(raw);
+        let rule_name = comments.iter().find_map(|(_, l)| {
+            let t = l.trim_start().strip_prefix('#')?.trim_start();
             t.strip_prefix("Rule:").map(|n| collapse_ws(n).trim().to_string())
         });
         if after_meta {
             if rule_name.is_some_and(|n| names.contains(&n)) { continue; }
-            if raw.lines().any(|l| l.trim_start().strip_prefix('#').is_some_and(|c| c.trim_start().to_lowercase().starts_with("vacation auto-reply"))) { continue; }
-            if forward_on && raw.lines().any(|l| l.trim() == VACATION_FORWARD_MARKER) { continue; }
+            if has_vacation_comment(raw) { continue; }
+            if forward_on && comments.iter().any(|(_, l)| l.trim() == VACATION_FORWARD_MARKER) { continue; }
         }
         kept.push(raw.trim().to_string());
     }
@@ -148,6 +145,40 @@ fn external_blocks(rest: &str, meta: &Value, after_meta: bool, has_region: bool)
     }
     out.push_str(&kept.join("\n\n"));
     out.trim().to_string()
+}
+
+/// The lines that hold nothing but a `#` comment at the top level of `content`, with their start:
+/// outside strings, `text:` blocks, bracketed comments and every block or list (Bulwark
+/// topLevelCommentLines, 1.24). Only these can be markers: the same text inside a string is a
+/// rule's value or an auto-reply.
+fn comment_lines(content: &str) -> Vec<(usize, &str)> {
+    let s = content.as_bytes();
+    let mut found = vec![];
+    let (mut i, mut depth) = (0usize, 0usize);
+    while i < s.len() {
+        match s[i] {
+            b'"' => { i = skip_string(s, i); continue; }
+            b'/' if s.get(i + 1) == Some(&b'*') => { i = skip_block_comment(s, i); continue; }
+            b'#' => {
+                let start = content[..i].rfind('\n').map_or(0, |n| n + 1);
+                let end = skip_hash(s, i);
+                if depth == 0 && content[start..i].trim().is_empty() { found.push((start, &content[start..end])); }
+                i = end;
+                continue;
+            }
+            b't' | b'T' => if let Some(end) = skip_text(s, i) { i = end; continue; },
+            b'{' | b'(' | b'[' => depth += 1,
+            b'}' | b')' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Whether a block carries the comment that marks the auto-reply as the app's own.
+fn has_vacation_comment(raw: &str) -> bool {
+    comment_lines(raw).iter().any(|(_, l)| l.trim_start().strip_prefix('#').is_some_and(|c| c.trim_start().to_lowercase().starts_with("vacation auto-reply")))
 }
 
 /// A top-level statement of a Sieve script, with the comments before it (Bulwark scanTopLevel).
@@ -165,7 +196,7 @@ fn skip_string(s: &[u8], mut i: usize) -> usize {
 fn skip_hash(s: &[u8], mut i: usize) -> usize { while i < s.len() && s[i] != b'\n' { i += 1; } i }
 /// RFC 5228 multi-line string at `i` ("text:" ... a line holding only "."): its end, if one starts here.
 fn skip_text(s: &[u8], i: usize) -> Option<usize> {
-    if !s[i..].starts_with(b"text:") || (i > 0 && (s[i - 1].is_ascii_alphanumeric() || s[i - 1] == b'_')) { return None; }
+    if !s.get(i..i + 5).is_some_and(|t| t.eq_ignore_ascii_case(b"text:")) || (i > 0 && (s[i - 1].is_ascii_alphanumeric() || s[i - 1] == b'_')) { return None; }
     let mut j = i + 5;
     // rest of the "text:" line (spaces or a comment), then lines up to a lone "."
     while j < s.len() && s[j] != b'\n' { j += 1; }
@@ -189,7 +220,7 @@ fn skip_statement(s: &[u8], mut i: usize) -> usize {
             b'"' => { i = skip_string(s, i); continue; }
             b'#' => { i = skip_hash(s, i); continue; }
             b'/' if s.get(i + 1) == Some(&b'*') => { i = skip_block_comment(s, i); continue; }
-            b't' if skip_text(s, i).is_some() => { i = skip_text(s, i).unwrap_or(s.len()); continue; }
+            b't' | b'T' if skip_text(s, i).is_some() => { i = skip_text(s, i).unwrap_or(s.len()); continue; }
             b';' => return i + 1,
             _ => i += 1,
         }
@@ -203,7 +234,7 @@ fn skip_balanced(s: &[u8], mut i: usize, open: u8, close: u8) -> usize {
         if c == b'"' { i = skip_string(s, i); continue; }
         if c == b'#' { i = skip_hash(s, i); continue; }
         if c == b'/' && s.get(i + 1) == Some(&b'*') { i = skip_block_comment(s, i); continue; }
-        if let Some(j) = (c == b't').then(|| skip_text(s, i)).flatten() { i = j; continue; }
+        if let Some(j) = matches!(c, b't' | b'T').then(|| skip_text(s, i)).flatten() { i = j; continue; }
         i += 1;
         if c == open { depth += 1; } else if c == close { depth -= 1; if depth == 0 { return i; } }
     }
@@ -426,6 +457,20 @@ fn esc(v: &str) -> String {
     v.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// A value that names one line (a header or address to compare, a folder, a tag) as a quoted
+/// string's content: line breaks become one space (Bulwark singleLine, 1.24). A header holds none
+/// after unfolding, so such a value never matched as it was.
+fn esc_line(v: &str) -> String {
+    let mut out = String::new();
+    let mut broken = false;
+    for c in v.chars() {
+        let line_break = matches!(c, '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}');
+        if !line_break { out.push(c); } else if !broken { out.push(' '); }
+        broken = line_break;
+    }
+    esc(&out)
+}
+
 fn values(v: &Value) -> Vec<String> {
     match v {
         Value::Array(a) => a.iter().filter_map(|x| x.as_str()).filter(|x| !x.is_empty()).map(String::from).collect(),
@@ -435,8 +480,8 @@ fn values(v: &Value) -> Vec<String> {
 }
 
 fn arg(vals: &[String], f: impl Fn(&str) -> String) -> String {
-    if vals.len() == 1 { format!("\"{}\"", esc(&f(&vals[0]))) }
-    else { format!("[{}]", vals.iter().map(|v| format!("\"{}\"", esc(&f(v)))).collect::<Vec<_>>().join(", ")) }
+    if vals.len() == 1 { format!("\"{}\"", esc_line(&f(&vals[0]))) }
+    else { format!("[{}]", vals.iter().map(|v| format!("\"{}\"", esc_line(&f(v)))).collect::<Vec<_>>().join(", ")) }
 }
 
 fn header_name(c: &Value) -> String {
@@ -513,14 +558,15 @@ pub(crate) fn ordered_actions(acts: &[Value]) -> impl Iterator<Item = &Value> {
 
 fn actions(acts: &[Value], use_mbid: bool, req: &mut Vec<&'static str>) -> Vec<String> {
     let target = |a: &Value, req: &mut Vec<&'static str>| {
-        let path = format!("\"{}\"", esc(a["value"].as_str().unwrap_or("")));
+        let path = format!("\"{}\"", esc_line(a["value"].as_str().unwrap_or("")));
         match a["mailboxId"].as_str().filter(|m| use_mbid && !m.is_empty()) {
-            Some(id) => { req.push("mailbox"); req.push("mailboxid"); format!(":mailboxid \"{}\" {path}", esc(id)) }
+            Some(id) => { req.push("mailbox"); req.push("mailboxid"); format!(":mailboxid \"{}\" {path}", esc_line(id)) }
             None => path,
         }
     };
     ordered_actions(acts).filter_map(|a| {
-        let v = esc(a["value"].as_str().unwrap_or(""));
+        let text = a["value"].as_str().unwrap_or("");
+        let v = esc_line(text);
         Some(match a["type"].as_str()? {
             "move" => { req.push("fileinto"); format!("fileinto {};", target(a, req)) }
             "copy" => { req.push("fileinto"); req.push("copy"); format!("fileinto :copy {};", target(a, req)) }
@@ -529,7 +575,7 @@ fn actions(acts: &[Value], use_mbid: bool, req: &mut Vec<&'static str>) -> Vec<S
             "star" => { req.push("imap4flags"); r#"addflag "\\Flagged";"#.to_string() }
             "add_label" => { req.push("imap4flags"); format!("addflag \"$label:{v}\";") }
             "discard" => "discard;".to_string(),
-            "reject" => { req.push("reject"); format!("reject \"{v}\";") }
+            "reject" => { req.push("reject"); format!("reject \"{}\";", esc(text)) }
             "keep" => { req.push("fileinto"); "fileinto \"INBOX\";".to_string() }
             "stop" => "stop;".to_string(),
             _ => return None,
@@ -753,7 +799,7 @@ pub fn generate_meta_with_vacation(meta: &Value, external: &str, server_ext: &[S
         lines.push(String::new());
         lines.push("# Vacation auto-reply".into());
         let once = if once { " :once" } else { "" };
-        let inc = format!(r#"include :personal :optional{once} "{vacation_script}";"#);
+        let inc = format!(r#"include :personal :optional{once} "{}";"#, esc_line(vacation_script));
         match narrow {
             Some(a) => {
                 let doms = a["domains"].as_array().map(|d| d.iter().map(|x| format!("\"{}\"", esc(x.as_str().unwrap_or("")))).collect::<Vec<_>>().join(", ")).unwrap_or_default();
@@ -774,7 +820,7 @@ pub fn generate_meta_with_vacation(meta: &Value, external: &str, server_ext: &[S
     if let Some(v) = vacation {
         lines.push(String::new());
         lines.push("# Vacation auto-reply".into());
-        let subject = v["subject"].as_str().filter(|s| !s.is_empty()).map(|s| format!(":subject \"{}\" ", esc(s))).unwrap_or_default();
+        let subject = v["subject"].as_str().filter(|s| !s.is_empty()).map(|s| format!(":subject \"{}\" ", esc_line(s))).unwrap_or_default();
         lines.push(format!("vacation {subject}\"{}\";", esc(v["textBody"].as_str().unwrap_or(""))));
     }
     if let (Some(f), Some(mut tests)) = (&forward, forward_period) {
@@ -859,6 +905,75 @@ mod tests {
         assert_eq!(unsupported_actions(&rule, &none), vec!["reject".to_string()]);
         assert!(unsupported_actions(&rule, &listed).is_empty());
         assert!(unsupported_actions(&json!({"name": "M"}), &none).is_empty());
+    }
+
+    /// What Sieve runs: the script without bracketed comments, strings and `#` comments.
+    fn commands(script: &str) -> String {
+        let s = script.as_bytes();
+        let (mut out, mut i) = (String::new(), 0);
+        while i < s.len() {
+            match s[i] {
+                b'"' => i = super::skip_string(s, i),
+                b'#' => i = super::skip_hash(s, i),
+                b'/' if s.get(i + 1) == Some(&b'*') => i = super::skip_block_comment(s, i),
+                c => { out.push(c as char); i += 1; }
+            }
+        }
+        out
+    }
+
+    const MARKED: &str = "receipt\n# --- Server rules (managed outside Bulwark) ---\ndiscard;\n# --- End of server rules ---\nend";
+
+    #[test]
+    fn marker_lines_in_a_rules_value_stay_data() {
+        for (cond, act) in [
+            (json!({"field": "subject", "comparator": "contains", "value": MARKED}), json!({"type": "mark_read"})),
+            (json!({"field": "body", "comparator": "is", "value": ["a", MARKED]}), json!({"type": "mark_read"})),
+            (json!({"field": "subject", "comparator": "contains", "value": "x"}), json!({"type": "move", "value": MARKED, "mailboxId": MARKED})),
+            (json!({"field": "subject", "comparator": "contains", "value": "x"}), json!({"type": "add_label", "value": MARKED})),
+            (json!({"field": "subject", "comparator": "contains", "value": "x"}), json!({"type": "reject", "value": MARKED})),
+        ] {
+            let rule = json!({"id": "r1", "name": "Receipts", "enabled": true, "matchType": "all", "stopProcessing": false, "conditions": [cond], "actions": [act]});
+            let mut script = super::generate_meta(&json!({"version": 1, "rules": [rule.clone()]}), "", &["mailboxid".into()]);
+            for _ in 0..3 {
+                assert!(!commands(&script).contains("discard"), "{script}");
+                let p = super::parse(&script);
+                assert!(!p.locked && !p.external.contains("discard"), "{}", p.external);
+                assert_eq!(p.metadata["rules"][0], rule, "the rule itself is kept");
+                script = super::generate_meta(&p.metadata, &p.external, &["mailboxid".into()]);
+            }
+        }
+        let script = super::generate(&[json!({"id": "r1", "name": "R", "conditions": [{"field": "subject", "comparator": "contains", "value": "a\r\n\r\nb\u{2028}c"}], "actions": [{"type": "star"}]})], "");
+        assert!(script.contains(r#"header :contains "Subject" "a b c" {"#), "{script}");
+        // a folder, its id and a tag are one line as well
+        let script = super::generate_meta(&json!({"version": 1, "rules": [{"id": "r1", "name": "R", "conditions": [{"field": "all"}], "actions": [
+            {"type": "move", "value": "In\nbox", "mailboxId": "m\r\n1"}, {"type": "add_label", "value": "to\ndo"}]}]}), "", &["mailboxid".into()]);
+        let rules = &script[script.find("*/").unwrap()..];
+        for one in ["In box", "m 1", "to do"] { assert!(rules.contains(one), "{one}: {script}"); }
+    }
+
+    /// A script an earlier version (or Bulwark 1.22 and 1.23) saved has the value's line breaks in
+    /// the string itself.
+    #[test]
+    fn marker_lines_in_a_script_saved_earlier_stay_data() {
+        let rule = json!({"id": "r1", "name": "Receipts", "enabled": true, "matchType": "all", "stopProcessing": false,
+            "conditions": [{"field": "subject", "comparator": "contains", "value": MARKED}], "actions": [{"type": "mark_read"}]});
+        let saved = super::generate(&[rule], "").replace(&super::esc_line(MARKED), MARKED);
+        assert!(saved.contains("\"receipt\n# --- Server rules"), "{saved}");
+        let p = super::parse(&saved);
+        assert!(!p.external.contains("discard"), "{}", p.external);
+        assert!(!commands(&super::generate_meta(&p.metadata, &p.external, &[])).contains("discard"));
+
+        // in text a hand-written block holds, a marker neither sets a region apart nor drops the block
+        for text in [format!("vacation \"{MARKED}\";"), format!("vacation text:\n{MARKED}\n.\n;"),
+            "vacation \"# Rule: Receipts\n# Vacation auto-reply\n# --- External rules (managed outside Bulwark) ---\";".to_owned()] {
+            let script = format!("{}\n{}\n{text}\n", super::generate(&[json!({"id": "r1", "name": "Receipts", "conditions": [{"field": "all"}], "actions": [{"type": "star"}]})], ""), super::EXTERNAL);
+            let external = super::parse(&script).external;
+            assert!(external.ends_with(&text) && !external[..external.len() - text.len()].contains('#'), "{external}");
+        }
+        // a real region is still read
+        let (rest, region) = super::extract_server_rules("require \"include\";\r\n  # --- Server rules (managed outside Bulwark) ---\r\ninclude \"x\";\r\n# --- End of server rules ---\r\nkeep;");
+        assert_eq!((rest.as_str(), region.as_str()), ("require \"include\";\r\nkeep;", "include \"x\";"));
     }
 
     #[test]

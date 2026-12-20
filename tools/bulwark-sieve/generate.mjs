@@ -28,6 +28,10 @@ registerHooks({
       const base = new URL(specifier.slice(2), rootUrl).href;
       return { url: base.endsWith('.ts') ? base : base + '.ts', shortCircuit: true };
     }
+    // Relative imports carry no extension either (since 1.23.0).
+    if (/^\.\.?\//.test(specifier) && !/\.(ts|js|mjs|json)$/.test(specifier) && context.parentURL?.startsWith(rootUrl)) {
+      return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
+    }
     return next(specifier, context);
   },
 });

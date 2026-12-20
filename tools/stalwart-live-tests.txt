@@ -9,6 +9,7 @@
 assistant::tools::extras::tests::live_round2_extras_and_denied_routing
 assistant::tools::extras::tests::live_round3_automatic_requires_approval
 cal_extra::tests::live_calendar_feed_refresh_is_read_only_on_the_second_refresh
+cal_extra::tests::live_ics_utc_z_import
 device_sync::remote::live_device_sync_guard_and_push
 files::live_tests::live_files_parity
 files::live_tests::live_large_eml
@@ -37,4 +38,5 @@ reader::live_tests::live_shared_mailbox
 settings_live_tests::settings_live_vacation_recheck
 settings_live_tests::settings_live_review
 settings_sync::tests::live_inbox_metadata_object_parts_round_trip
+ui::window::calendar_view::tests::live_shared_calendar_meeting_organizer
 ui::window::reader_actions::row_source_tests::live_cross_account_writes

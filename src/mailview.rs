@@ -216,11 +216,20 @@ gSL=Object.getOwnPropertyDescriptor(EP,'scrollLeft').get,
 gSW=Object.getOwnPropertyDescriptor(EP,'scrollWidth').get,gCW=Object.getOwnPropertyDescriptor(EP,'clientWidth').get,
 gCH=Object.getOwnPropertyDescriptor(EP,'clientHeight').get,gSH=Object.getOwnPropertyDescriptor(EP,'scrollHeight').get,
 gPE=Object.getOwnPropertyDescriptor(Node.prototype,'parentElement').get,gNT=Object.getOwnPropertyDescriptor(Node.prototype,'nodeType').get,
-gTN=Object.getOwnPropertyDescriptor(EP,'tagName').get;
+gTN=Object.getOwnPropertyDescriptor(EP,'tagName').get,
+gFEC=Object.getOwnPropertyDescriptor(EP,'firstElementChild').get,gNES=Object.getOwnPropertyDescriptor(EP,'nextElementSibling').get,gCSM=EP.computedStyleMap;
 function height(f,asked,content){try{hbFit(f);var d=f.contentDocument,b=gBody.call(d),top=gST.call(gDE.call(d))||0;
 if(!f._sent){var x=mkEl.call(d,'div');x.style.cssText='clear:both;display:block;height:1px;margin:0;padding:0;border:0;visibility:hidden';addC.call(b,x);f._sent=x}
 var cs=gCS(b),h=gBCR.call(f._sent).bottom+top+(parseFloat(cs.paddingBottom)||0)+(parseFloat(cs.borderBottomWidth)||0)+(parseFloat(cs.marginBottom)||0);
-var pos=qsa.call(d,'body *');for(var i=0;i<pos.length&&i<4000;i++){var p=gCS(pos[i]).position;if(p==='absolute'||p==='fixed'){var r=gBCR.call(pos[i]);if(r.height>0)h=Math.max(h,r.bottom+top)}}
+// An out-of-flow box is absent from the sentinel, and so is what it holds. One with both top and bottom
+// set and no height stretches with the frame rather than its content (Bulwark #2197): it is skipped and
+// what it holds carries the height. getComputedStyle gives pixels for an inset that is auto, so only the
+// style map tells them apart (without one the box counts). A box that clips shows nothing past its edge.
+var n=0,st=[[b,false]],stretched=function(el){if(!gCSM)return false;var m=gCSM.call(el);return ''+m.get('top')!=='auto'&&''+m.get('bottom')!=='auto'&&''+m.get('height')==='auto'};
+while(st.length&&n<4000){var it=st.pop(),out=it[1];for(var el=gFEC.call(it[0]);el&&n<4000;el=gNES.call(el)){n++;
+var s=gCS(el),pos=s.position==='absolute'||s.position==='fixed',str=pos&&stretched(el);
+if((out||pos)&&!str){var r=gBCR.call(el);if(r.height>0)h=Math.max(h,r.bottom+top)}
+if(gFEC.call(el)&&(str||!(out||pos)||s.overflowY==='visible'))st.push([el,out||pos])}}
 // a page wider than its view also carries the horizontal scrollbar under it
 var de=gDE.call(d);if(gSW.call(de)>gCW.call(de)+1)h+=hbRGB?(f._hb?HB:0):Math.max(0,gCH.call(f)-gCH.call(de));
 // and whatever still overflows the view it has now is room it needs, over the height asked for
@@ -2373,6 +2382,21 @@ mod gtk_post_tests {
         assert!(SHELL_JS.contains("function vTo(f,y){var e=gDE.call(f.contentDocument);f.contentWindow.scrollTo(gSL.call(e)||0,y)}"));
         assert!(SHELL_JS.contains("vTo(f,atY)") && SHELL_JS.contains("vTo(cur,y)"));
         assert!(!SHELL_JS.contains("scrollTo(0,y)") && !SHELL_JS.contains("scrollTo(0,atY)"));
+    }
+
+    #[test]
+    fn conversation_height_measures_descendants_of_stretched_out_of_flow_boxes() {
+        // Bulwark #2197: a positioned wrapper with both top and bottom set stretches with the frame
+        // rather than its content; height() skips that box and measures its descendants through
+        // saved prototype getters so conversation frames neither clip nor grow step by step.
+        assert!(SHELL_JS.contains("gFEC=Object.getOwnPropertyDescriptor(EP,'firstElementChild').get"));
+        assert!(SHELL_JS.contains("gNES=Object.getOwnPropertyDescriptor(EP,'nextElementSibling').get"));
+        let h = &SHELL_JS[SHELL_JS.find("function height(f,asked,content)").unwrap()..SHELL_JS.find("// only the vertical position").unwrap()];
+        // the computed style has pixels for an auto inset: every positioned box would count as stretched
+        assert!(h.contains("str=pos&&stretched(el)") && !h.contains("s.bottom"), "{h}");
+        assert!(h.contains("if((out||pos)&&!str)"), "{h}");
+        assert!(h.contains("st.push([el,out||pos])"), "{h}");
+        assert!(!h.contains("qsa.call(d,'body *')"), "flat scan misses non-positioned descendants: {h}");
     }
 
     #[test]

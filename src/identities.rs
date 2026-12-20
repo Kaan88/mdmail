@@ -18,10 +18,6 @@ use serde_json::{json, Map, Value};
 
 pub const KEY_PREFERRED: &str = "preferredIdentityIds";
 pub const KEY_SUB_TAGS: &str = "subAddressTags";
-/// Stalwart's Identity/set caps each signature field at 2047 UTF-8 bytes (signature-editor.tsx:13).
-pub const SIGNATURE_MAX_BYTES: usize = 2047;
-/// The size shows from here on, before the limit is reached (signature-editor.tsx:15).
-pub const SIGNATURE_SHOW_SIZE_FROM: usize = SIGNATURE_MAX_BYTES * 9 / 10;
 
 // ---------------- the account key and the order ----------------
 
@@ -215,24 +211,11 @@ pub fn has_html_content(html: &str) -> bool {
     !clean.is_empty() && (!crate::rte::html::html_text(&clean).trim().is_empty() || clean.to_lowercase().contains("<img"))
 }
 
-/// signatureBytes: the bytes the larger of the two fields takes as a save sends them.
-pub fn signature_bytes(html: &str, text: &str, plain_only: bool) -> usize {
-    if plain_only { return text.len(); }
-    text.len().max(clean_signature_html(html).len())
-}
-
 /// getPlainTextSignature: the text signature, else the text of the formatted one.
 pub fn plain_signature(identity: &Value) -> String {
     let t = identity["textSignature"].as_str().unwrap_or("");
     if !t.trim().is_empty() { return t.trim().to_string(); }
     text_from_html(identity["htmlSignature"].as_str().unwrap_or(""))
-}
-
-/// The size line under the signature (signature_size / signature_too_long), when it shows.
-pub fn size_note(bytes: usize) -> Option<String> {
-    if bytes > SIGNATURE_MAX_BYTES { Some(format!("Too long: {bytes} of {SIGNATURE_MAX_BYTES} bytes. Shorten it to save.")) }
-    else if bytes >= SIGNATURE_SHOW_SIZE_FROM { Some(format!("{bytes} of {SIGNATURE_MAX_BYTES} bytes")) }
-    else { None }
 }
 
 // ---------------- the form ----------------
@@ -296,40 +279,17 @@ pub fn signature_edited(old: &Value, f: &Form, plain_only: bool) -> bool {
     f.signature != was.signature || f.html != was.html
 }
 
-/// The bytes the form's signature takes: as stored when it was not edited (it is not sent
-/// again), else as a save would send it (a formatted one after the sanitiser, whose output
-/// carries inline styling and so can be larger than what was typed).
-pub fn form_signature_bytes(f: &Form, old: Option<&Value>, plain_only: bool) -> usize {
-    match old {
-        Some(o) if !signature_edited(o, f, plain_only) => {
-            let text = o["textSignature"].as_str().unwrap_or("").len();
-            if plain_only { text } else { text.max(o["htmlSignature"].as_str().unwrap_or("").len()) }
-        }
-        _ if f.html => signature_bytes(&f.signature, &text_from_html(&f.signature), false),
-        _ => f.signature.len(),
-    }
-}
-
 /// The form's errors (IdentityForm validate), joined; None when it can be saved. `old`: the
-/// identity being edited (its address is fixed and not checked again, and a signature left as
-/// it is is not measured: it is not sent).
-pub fn validate(f: &Form, old: Option<&Value>, plain_only: bool) -> Option<String> {
+/// identity being edited (its address is fixed and not checked again). A signature's length is left
+/// to the server, which does not tell its limit (Stalwart: 2047 bytes up to 1.2.1, 100 KB by default
+/// since; Bulwark #2032).
+pub fn validate(f: &Form, old: Option<&Value>) -> Option<String> {
     let mut errs: Vec<String> = vec![];
     if old.is_none() { if let Some(e) = email_error(f.email.trim()) { errs.push(e.into()); } }
     let bad = invalid_in_list(&f.reply_to);
     if !bad.is_empty() { errs.push(format!("Reply-to: these addresses are not valid: {}", bad.join(", "))); }
     let bad = invalid_in_list(&f.bcc);
     if !bad.is_empty() { errs.push(format!("Bcc: these addresses are not valid: {}", bad.join(", "))); }
-    if old.is_none_or(|o| signature_edited(o, f, plain_only)) {
-        let bytes = form_signature_bytes(f, None, plain_only);
-        if bytes > SIGNATURE_MAX_BYTES {
-            errs.push(if f.html {
-                format!("The signature is too long ({bytes} of {SIGNATURE_MAX_BYTES} bytes as it would be saved; the formatting adds some size).")
-            } else {
-                format!("The signature is too long ({bytes} of {SIGNATURE_MAX_BYTES} bytes).")
-            });
-        }
-    }
     if errs.is_empty() { None } else { Some(errs.join(" ")) }
 }
 
@@ -383,8 +343,28 @@ pub fn hint(i: &Value) -> String {
 /// The account identities live in.
 pub fn account(c: &crate::jmap::Client) -> String { c.account_for("urn:ietf:params:jmap:submission") }
 
+/// Whether a SetError is the server refusing a signature field (Bulwark #2032, signature-error.ts).
+pub fn is_signature_refusal(err: &Value) -> bool {
+    err["type"] == "invalidProperties" && err["properties"].as_array().is_some_and(|props|
+        props.iter().any(|p| matches!(p.as_str(), Some("htmlSignature" | "textSignature"))))
+}
+
+fn signature_refusal_message(bytes: Option<usize>) -> String {
+    match bytes.filter(|&n| n > 0) {
+        Some(n) => format!("The server did not accept a signature this long ({n} bytes). Make it shorter."),
+        None => "The server did not accept this signature (it may be too long). Make it shorter.".into(),
+    }
+}
+
+fn sent_signature_bytes(obj: &Value) -> Option<usize> {
+    let text = obj.get("textSignature").and_then(Value::as_str).map(str::len);
+    let html = obj.get("htmlSignature").and_then(Value::as_str).map(str::len);
+    text.into_iter().chain(html).max().filter(|&n| n > 0)
+}
+
 /// What a SetError means here (client.ts createIdentity / updateIdentity / deleteIdentity).
 pub fn set_failure(err: &Value, what: &str) -> String {
+    if is_signature_refusal(err) { return signature_refusal_message(None); }
     match (err["type"].as_str().unwrap_or(""), what) {
         ("forbidden", "create") | ("forbiddenFrom", "create") => "You are not authorized to send from this email address.".into(),
         ("forbidden", "update") => "You are not authorized to change this address.".into(),
@@ -399,11 +379,18 @@ pub fn set_failure(err: &Value, what: &str) -> String {
 /// the created id for a create, an error message for a SetError, a method error or an answer
 /// that does not say it was done.
 pub fn set_outcome(resp: &[Value], what: &str, key: &str) -> Result<Option<String>, String> {
+    set_outcome_sized(resp, what, key, None)
+}
+
+fn set_outcome_sized(resp: &[Value], what: &str, key: &str, sig_bytes: Option<usize>) -> Result<Option<String>, String> {
     let r = resp.first().ok_or("The server sent no answer.")?;
     if r[0] == "error" { return Err(crate::jmap::method_error(&r[1])); }
     if r[0] != "Identity/set" { return Err("The server sent an unexpected answer.".into()); }
     let (bad, good) = match what { "create" => ("notCreated", "created"), "update" => ("notUpdated", "updated"), _ => ("notDestroyed", "destroyed") };
-    if let Some(e) = r[1][bad].get(key) { return Err(set_failure(e, what)); }
+    if let Some(e) = r[1][bad].get(key) {
+        if is_signature_refusal(e) { return Err(signature_refusal_message(sig_bytes)); }
+        return Err(set_failure(e, what));
+    }
     match what {
         "create" => r[1][good][key]["id"].as_str().map(|s| Some(s.to_string())).ok_or_else(|| "The server did not say the address was added; reload.".into()),
         "update" => if r[1][good].get(key).is_some() { Ok(None) } else { Err("The server did not say the address was saved; reload.".into()) },
@@ -412,14 +399,17 @@ pub fn set_outcome(resp: &[Value], what: &str, key: &str) -> Result<Option<Strin
 }
 
 pub fn create(c: &crate::jmap::Client, f: &Form) -> Result<String, String> {
-    let r = c.request(json!([["Identity/set", {"accountId": account(c), "create": {"new-identity": create_object(f)}}, "0"]]))?;
-    set_outcome(&r, "create", "new-identity").map(|id| id.unwrap_or_default())
+    let obj = create_object(f);
+    let sig_bytes = sent_signature_bytes(&obj);
+    let r = c.request(json!([["Identity/set", {"accountId": account(c), "create": {"new-identity": obj}}, "0"]]))?;
+    set_outcome_sized(&r, "create", "new-identity", sig_bytes).map(|id| id.unwrap_or_default())
 }
 
 pub fn update(c: &crate::jmap::Client, id: &str, patch: Value) -> Result<(), String> {
     if patch.as_object().is_some_and(|o| o.is_empty()) { return Ok(()); }
+    let sig_bytes = sent_signature_bytes(&patch);
     let r = c.request(json!([["Identity/set", {"accountId": account(c), "update": { id: patch }}, "0"]]))?;
-    set_outcome(&r, "update", id).map(|_| ())
+    set_outcome_sized(&r, "update", id, sig_bytes).map(|_| ())
 }
 
 pub fn destroy(c: &crate::jmap::Client, id: &str) -> Result<(), String> {
@@ -694,23 +684,18 @@ mod tests {
     }
 
     #[test]
-    fn a_signature_left_as_it_is_is_not_measured_again() {
-        // made in Bulwark: under the limit as stored, over it once the sanitiser has styled it
+    fn a_long_signature_is_for_the_server_to_judge() {
         let html: String = (0..190).map(|i| format!("<p>{}</p>", i % 10)).collect();
-        assert!(html.len() < SIGNATURE_MAX_BYTES && clean_signature_html(&html).len() > SIGNATURE_MAX_BYTES, "{} / {}", html.len(), clean_signature_html(&html).len());
+        assert!(html.len() < 2047 && clean_signature_html(&html).len() > 2047, "{} / {}", html.len(), clean_signature_html(&html).len());
         let old = json!({"id": "i", "email": "a@example.test", "name": "Ann", "textSignature": "", "htmlSignature": html});
-        // a name change is accepted, and the size shown is the stored one
+        // a name change is accepted
         let f = Form { name: "Ann B".into(), ..form_of(Some(&old), false) };
-        assert_eq!(validate(&f, Some(&old), false), None);
-        assert_eq!(form_signature_bytes(&f, Some(&old), false), html.len());
-        // an edited one is measured as it would be saved
+        assert_eq!(validate(&f, Some(&old)), None);
+        // an edited signature over 2047 bytes is still allowed locally so the server decides (#2032)
         let f = Form { signature: format!("{html}<p>x</p>"), ..f };
-        let e = validate(&f, Some(&old), false).unwrap();
-        assert!(e.contains("too long") && e.contains("formatting adds"), "{e}");
-        assert!(form_signature_bytes(&f, Some(&old), false) > SIGNATURE_MAX_BYTES);
-        // the same for a new address
+        assert_eq!(validate(&f, Some(&old)), None);
         let f = Form { email: "b@example.test".into(), signature: html.clone(), html: true, ..Default::default() };
-        assert!(validate(&f, None, false).is_some());
+        assert_eq!(validate(&f, None), None);
     }
 
     #[test]
@@ -736,20 +721,63 @@ mod tests {
     }
 
     #[test]
-    fn validation_and_the_size_limit() {
+    fn validation_lets_server_decide_signature_length_and_reports_refusal() {
         let ok = Form { email: "a@example.test".into(), ..Default::default() };
-        assert_eq!(validate(&ok, None, false), None);
+        assert_eq!(validate(&ok, None), None);
         let bad = Form { email: "nope".into(), bcc: "x".into(), ..Default::default() };
-        let e = validate(&bad, None, false).unwrap();
+        let e = validate(&bad, None).unwrap();
         assert!(e.contains("valid email") && e.contains("Bcc"), "{e}");
         // editing: the fixed address is not checked
-        assert_eq!(validate(&Form { email: "whatever".into(), ..Default::default() }, Some(&json!({"email": "whatever"})), false), None);
-        let long = Form { email: "a@example.test".into(), signature: "é".repeat(1100), ..Default::default() };
-        assert!(validate(&long, None, false).unwrap().contains("too long"));
-        assert_eq!(size_note(10), None);
-        assert!(size_note(1900).unwrap().starts_with("1900 of 2047"));
-        assert!(size_note(2048).unwrap().starts_with("Too long"));
-        assert_eq!(signature_bytes("<p>abc</p>", "abcdefghijklmnopqrstuvwxyz", true), 26);
+        assert_eq!(validate(&Form { email: "whatever".into(), ..Default::default() }, Some(&json!({"email": "whatever"}))), None);
+        // signatures over 2047 bytes (plain text and inline-image HTML) pass local validation (#2032)
+        let long_plain = Form { email: "a@example.test".into(), signature: "é".repeat(1500), ..Default::default() };
+        assert_eq!(validate(&long_plain, None), None);
+        let inline_logo = format!(r#"<p>Ann</p><img src="data:image/png;base64,{}" alt="Logo">"#, "A".repeat(4000));
+        let long_html = Form { email: "a@example.test".into(), signature: inline_logo.clone(), html: true, ..Default::default() };
+        assert_eq!(validate(&long_html, None), None);
+        assert!(has_html_content(&inline_logo));
+        assert!(clean_signature_html(&inline_logo).contains("data:image/png;base64,"));
+
+        // Server accepting a >2047-byte signature succeeds.
+        let accept = crate::jmap::Client::fake("https://sig-ok.test", "acc", &["urn:ietf:params:jmap:submission"], |_| {
+            Ok(vec![json!(["Identity/set", {"created": {"new-identity": {"id": "id-long"}}}, "0"])])
+        });
+        assert_eq!(create(&accept, &long_html).unwrap(), "id-long");
+
+        // Server refusing with invalidProperties on htmlSignature/textSignature produces a clear byte-counted error.
+        let refuse = crate::jmap::Client::fake("https://sig-no.test", "acc", &["urn:ietf:params:jmap:submission"], |_| {
+            Ok(vec![json!(["Identity/set", {"notUpdated": {"i1": {"type": "invalidProperties", "properties": ["htmlSignature"]}}}, "0"])])
+        });
+        let old = json!({"id": "i1", "email": "a@example.test", "name": "Ann", "textSignature": "", "htmlSignature": ""});
+        let patch = update_patch(&old, &long_html, false);
+        let sent_len = patch["htmlSignature"].as_str().unwrap().len();
+        assert!(sent_len > 2047);
+        let err = update(&refuse, "i1", patch).unwrap_err();
+        assert!(err.contains(&format!("{sent_len} bytes")) && err.contains("shorter"), "{err}");
+
+        // Non-signature invalidProperties keeps jmap::set_error wording.
+        let other = json!({"type": "invalidProperties", "properties": ["replyTo"]});
+        assert!(!is_signature_refusal(&other));
+        assert!(set_failure(&other, "update").contains("replyTo"));
+
+        // End-to-end form save: server refusal keeps the typed text and shows the refusal at the signature.
+        let _prefs = crate::settings::CacheScope::new();
+        let cache = crate::server_settings::demo_identities();
+        let reject_plain = crate::jmap::Client::fake("https://sig-form.test", "acc", &["urn:ietf:params:jmap:submission"], |_| {
+            Ok(vec![json!(["Identity/set", {"notUpdated": {"i1": {"type": "invalidProperties", "properties": ["textSignature"]}}}, "0"])])
+        });
+        cache.lock().unwrap().owner = reject_plain.state_key();
+        crate::server_settings::button("server.ident.edit:i1", &cache);
+        let typed = "x".repeat(3000);
+        crate::server_settings::edit("server.ident.f.sig", &json!(typed), &cache);
+        let job = crate::server_settings::button("server.ident.save", &cache).expect("save job");
+        let err = job(&reject_plain, &cache).unwrap_err();
+        assert!(err.contains("3000 bytes") && err.contains("shorter"), "{err}");
+        let rows = crate::server_settings::rows("addresses", &cache, &crate::settings::Settings::with_prefs(Default::default())).unwrap();
+        let sig_row = rows.iter().position(|r| r.key == "server.ident.f.sig").expect("signature field stays open");
+        assert_eq!(rows[sig_row].text, typed, "typed signature text must be kept");
+        let err_row = rows.iter().position(|r| r.label == "Not saved").expect("refusal row shown");
+        assert!(err_row > sig_row && rows[err_row].desc.contains("3000 bytes"), "{:?}", rows[err_row]);
     }
 
     #[test]

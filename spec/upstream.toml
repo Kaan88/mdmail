@@ -1,12 +1,12 @@
 # Upstream releases mdmail was last checked against. Bumping a version here is the human
 # "checked" step: do it after reading the release and seeing the Upstream workflow pass for it
 # (docs/UPSTREAM.md). The workflow opens an issue for every newer release.
-checked = "2026-12-09"
+checked = "2026-12-20"
 
 [stalwart]
 repo = "stalwartlabs/stalwart"
-version = "v1.2.4"
+version = "v1.3.1"
 
 [bulwark]
 repo = "bulwarkmail/webmail"
-version = "1.22.2"
+version = "1.24.0"

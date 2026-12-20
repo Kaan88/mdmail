@@ -489,37 +489,17 @@ Low or unlikely findings from the Neon and Opus reviews of #157 and #158 that di
 
 ## Upstream fixes that apply to mdmail (Bulwark 1.23 and 1.24, Stalwart 1.3, checked 2026-12-20)
 
-Found by reading the code at `ef3de76b`, nothing run. "Read twice" = checked a second time. The numbers are
-Bulwark's issues. Most serious first.
+The 13 bugs found by that comparison are fixed (branch `fx-upstream-bugs`). An `.ics` time ending in `Z` was never
+one: Stalwart 1.2.4 and 1.3.1 read it as UTC (`live_ics_utc_z_import`). What is left:
 
-- **Meeting in someone else's shared calendar (#2158, read twice, M):** the organizer is always the signed-in
-  address (`me[0]`, `src/cal_editor.rs:138`; saved at `run_save`, `src/ui/window/calendar_view.rs:410`), so
-  guests may get no invitation. That Stalwart sends only for the calendar owner's address is Bulwark's word:
-  try it on 1.3.1 first, with the login and then the owner as organizer.
-- **Emptied list (#2036, read twice, S):** select all loaded rows of a long folder and delete or move them: the
-  list shows empty though older mail is left, until the folder is opened again. `near_end()`
-  (`src/ui/list.rs:485`) is false without rows; the exception (`src/ui/window.rs:2209`) is for the demo only.
-- **Replies in a shared mailbox (#2194, M):** the mailbox's own address does not count as ours
-  (`src/compose.rs:1177`, `:712`, `:1236`), so a reply to mail we sent can go to the mailbox itself. A reply to a
-  shared account's message never marks it answered (`src/ui/window/composing.rs:805`, on purpose today).
-- **Move rules and the spam guard (#2076, read twice, S):** "Always move from sender" skips mail that scored as
-  spam but reached the Inbox because the sender is a contact (`src/quick_rules.rs:104`). "Include spam" in
-  Filters is the way round.
-- **Unsubscribe (#2211, read twice, S):** where mail and one click are offered and DKIM does not vouch for the
-  sender, the one-click address opens in the browser, where it often fails; use the mail (`src/reader.rs:909`).
-- **Task notes written as HTML (Stalwart 1.3.0, read twice, S):** tasks from Outlook would show raw tags, and a
-  save leaves `descriptionContentType` as it was (`src/cal_extra.rs:503`, `:759`).
-- **Contact search (#2070, read twice, S):** names and email addresses only, not company, department, title or
-  address (`src/contacts.rs:158`).
-- **Trusted senders (#2108, S):** their cards fill All contacts and can show in Duplicates (`src/contacts.rs:375`).
-- **Signature length (#2032, S):** over 2047 bytes is refused here; Stalwart has taken 100 KB since 1.2.2
-  (`src/identities.rs:22`; M3 in `docs/bulwark-1.22.2/stalwart-1.2.4-check.md`).
-- **Rare or cosmetic (S):** two of our addresses invited and the other one answered still asks (#1793,
-  `src/calendar.rs:1202`); "Automatic reply" looks on after its end date (#2219,
-  `src/ui/settings_page/vacation.rs:54`).
-- **To try:** an `.ics` time ending in `Z` on Stalwart 1.3.1 (`recurrence.rs:33` drops a `Z` left in `start`); a
-  mail in a `position:absolute;top:0;bottom:0` box inside a conversation may be cut off (#2197,
-  `src/mailview.rs:220`).
+- **Left over from the reviews of those fixes (S each):** a shared mailbox whose account name is not an address
+  still counts as nobody's, so a reply there can go to the mailbox (`shared_mailbox_email`,
+  `src/ui/window/composing.rs`; the calendar asks `Principal/get`). Forward of mail that came in from one of the
+  user's own addresses goes out from that address (Reply no longer does). When `Principal/get` fails, a meeting in
+  a shared calendar is organised by the user without a word, and guests may get no invitation. Two servers with the
+  same short account id could give the wrong shared address. Any refusal of a signature field reads "too long".
+- **An answer from a conversation card that is still loading** (`rx.cards.then`, `src/ui/window/thread_web.rs`)
+  opens even when the user has started something else meanwhile; `load_and_answer` has the checks it lacks.
 - **Bulwark 1.24 plugin sections (found in the review of #162, S):** a filter save in mdmail drops a `require`
   above the metadata and the section's `# END` line, so Bulwark no longer knows the section and the server may
   refuse the script (`parse`, `external_blocks`, `src/sieve.rs`). Traced on our side only.
