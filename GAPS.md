@@ -115,15 +115,13 @@ planned, or delete it:
 
 ## Owner todos (2026-12-20)
 
-- **Pasted Excel tables that look as in Excel (as Gmail does).** Today every column gets the same share of the
-  editor (`column()` in `src/ui/composer_rich.rs`), so long text wraps and the table gets tall, and the cells'
-  look is dropped. After 0.19.1, in this order:
-  1. Column widths from `<col>`/`width`, in proportion, shrunk to fit the editor, and written to the sent HTML.
-  2. Cell look: background and text colour, bold, font size, borders, alignment, kept through editing, drafts and
-     sending, and readable in dark mode. Excel puts most of it in `<style>` classes (`.xl65`) outside the copied
-     fragment, and the clipboard code hands over only the fragment, so read the whole "HTML Format" data.
-     `Kind::Cell` has no place for a cell's look yet.
-  3. Merged cells that really span (a later step).
+- **Pasted Excel tables: what is left.** Column widths and cell looks are kept since 0.21.0. Still to do:
+  - Merged cells that really span. The places a merge covers get no look, so Excel's "Merge & Center" title
+    row shows one coloured cell and then blank ones with mdmail's own frame.
+  - Clear formatting leaves a cell's look; there is no way to remove one. Plain text in a dark cell reads well in
+    the dark editor but is sent black on dark.
+  - Not yet tried with real copies: a hidden Excel column (widths may move one column over), and whether
+    Outlook takes a cell's style width (20 px narrower) over its `width` attribute.
 - **Cache avatars better.** mdmail already keeps sender pictures on disk for each account
   (`src/avatars.rs`, `src/avatars/disk.rs`): photos and favicons for 14 days, brand logos (BIMI) and "no
   picture" answers for 1 day, up to 32 MB. What still makes a known sender show initials first, from

@@ -92,6 +92,35 @@ impl ImageSize {
     }
 }
 
+/// One side of a table cell's border: thickness in px (1..=3) and RGB colour.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Border {
+    pub width: u8,
+    pub color: [u8; 3],
+}
+
+/// Visual look of a table cell (from Excel, Word or styled HTML), kept in `Option<Arc<CellLook>>`
+/// on `Kind::Cell` so plain cells and other blocks add zero bytes.
+#[derive(Clone, Default, PartialEq, Eq, Hash, Debug)]
+pub struct CellLook {
+    pub bg: Option<[u8; 3]>,
+    /// Per-side borders `[top, right, bottom, left]`. `None` uses mdmail's default grid;
+    /// `Some([None; 4])` is explicitly borderless (e.g. Excel screen gridlines).
+    pub borders: Option<[Option<Border>; 4]>,
+    /// Cell-level text defaults (carried when empty or matching all runs).
+    pub color: Option<[u8; 3]>,
+    pub bold: bool,
+    pub italic: bool,
+    pub size: Option<u8>,
+}
+
+impl CellLook {
+    pub fn is_empty(&self) -> bool {
+        self.bg.is_none() && self.borders.is_none() && self.color.is_none()
+            && !self.bold && !self.italic && self.size.is_none()
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
     Para,
@@ -100,7 +129,8 @@ pub enum Kind {
     Code,
     Bullet,
     Ordered,
-    Cell { table: u32, row: u32, col: u32, header: bool },
+    /// `width` is the column width in px (0 = unset); `look` is the cell's visual styling.
+    Cell { table: u32, row: u32, col: u32, header: bool, width: u16, look: Option<Arc<CellLook>> },
     Image(ImageData),
     /// The quoted original of a reply/forward: kept as HTML, shown collapsed.
     /// `cite` = reply quote (blockquote, "> " in text/plain); false = forwarded body.
@@ -109,10 +139,19 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub fn cell(table: u32, row: u32, col: u32, header: bool) -> Self {
+        Kind::Cell { table, row, col, header, width: 0, look: None }
+    }
     pub fn is_atomic(&self) -> bool { matches!(self, Kind::Image(_) | Kind::Quoted { .. } | Kind::Rule) }
     pub fn is_list(&self) -> bool { matches!(self, Kind::Bullet | Kind::Ordered) }
     pub fn is_cell(&self) -> bool { matches!(self, Kind::Cell { .. }) }
     pub fn table(&self) -> Option<u32> { if let Kind::Cell { table, .. } = self { Some(*table) } else { None } }
+    pub fn cell_look(&self) -> Option<&CellLook> {
+        if let Kind::Cell { look: Some(l), .. } = self { Some(l) } else { None }
+    }
+    pub fn cell_width(&self) -> u16 {
+        if let Kind::Cell { width, .. } = self { *width } else { 0 }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -235,10 +274,21 @@ impl Block {
             if o == 0 && acc == 0 { last = Some(r.marks.clone()); break; }
             acc += r.text.len();
         }
-        let mut m = last.unwrap_or_default();
+        let mut m = last.unwrap_or_else(|| self.cell_default_marks());
         // a link does not extend past its start
         if o == 0 { m.link = None; }
         m
+    }
+
+    fn cell_default_marks(&self) -> Marks {
+        let Some(look) = self.kind.cell_look() else { return Marks::default(); };
+        Marks {
+            bold: look.bold,
+            italic: look.italic,
+            color: look.color.map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")),
+            size: look.size,
+            ..Marks::default()
+        }
     }
 
     /// Runs overlapping byte range a..b (for "is the mark on everywhere" checks).
@@ -645,8 +695,11 @@ impl Doc {
         let mut cells = vec![];
         for (ri, row) in grid.into_iter().enumerate() {
             for (ci, mut c) in row.into_iter().enumerate() {
-                let header = matches!(c.kind, Kind::Cell { header: true, .. });
-                c.kind = Kind::Cell { table: t, row: ri as u32, col: ci as u32, header };
+                let (header, width, look) = match c.kind {
+                    Kind::Cell { header, width, look, .. } => (header, width, look),
+                    _ => (false, 0, None),
+                };
+                c.kind = Kind::Cell { table: t, row: ri as u32, col: ci as u32, header, width, look };
                 cells.push(c);
             }
         }
@@ -659,7 +712,15 @@ impl Doc {
 
     pub fn table_grid(&self, r: &std::ops::Range<usize>) -> Vec<Vec<Block>> {
         let (rows, cols) = self.table_dims(r);
-        let mut grid = vec![vec![Block::new(Kind::Cell { table: 0, row: 0, col: 0, header: false }); cols as usize]; rows as usize];
+        let mut col_widths = vec![0u16; cols as usize];
+        for b in &self.blocks[r.clone()] {
+            if let Kind::Cell { col, width, .. } = b.kind {
+                if width > 0 && col_widths[col as usize] == 0 { col_widths[col as usize] = width; }
+            }
+        }
+        let mut grid: Vec<Vec<Block>> = (0..rows).map(|_| {
+            col_widths.iter().map(|&w| Block::new(Kind::Cell { table: 0, row: 0, col: 0, header: false, width: w, look: None })).collect()
+        }).collect();
         for b in &self.blocks[r.clone()] {
             if let Kind::Cell { row, col, .. } = b.kind { grid[row as usize][col as usize] = b.clone(); }
         }
@@ -676,7 +737,7 @@ mod tests {
     #[test]
     fn lines_around_tables_only_in_the_formatted_editor_and_never_inside_a_signature() {
         let cell = |table, col, signature| {
-            let mut b = Block::new(Kind::Cell { table, row: 0, col, header: false });
+            let mut b = Block::new(Kind::cell(table, 0, col, false));
             b.runs = vec![Run { text: format!("{table}{col}"), marks: Marks::default() }];
             b.signature = signature;
             b
@@ -758,7 +819,7 @@ mod tests {
 
     #[test]
     fn a_table_pasted_into_a_cell_goes_in_as_text() {
-        let cell = |row, col, text| Block::with_text(Kind::Cell { table: 0, row, col, header: false }, text, Marks::default());
+        let cell = |row, col, text| Block::with_text(Kind::cell(0, row, col, false), text, Marks::default());
         let mut d = Doc { blocks: vec![cell(0, 0, "in"), Block::para("after")] };
         let p = d.insert_blocks(Pos::new(0, 2), vec![cell(0, 0, "a"), cell(0, 1, "b"), cell(1, 0, "c"), cell(1, 1, "d")]);
         assert_eq!(d.blocks.iter().filter(|b| b.kind.is_cell()).count(), 1);
@@ -770,7 +831,7 @@ mod tests {
     fn delete_keeps_table_shape() {
         let mut d = Doc { blocks: vec![Block::para("before")] };
         for (r, c) in [(0, 0), (0, 1)] {
-            d.blocks.push(Block::with_text(Kind::Cell { table: 0, row: r, col: c, header: false }, "cell", Marks::default()));
+            d.blocks.push(Block::with_text(Kind::cell(0, r, c, false), "cell", Marks::default()));
         }
         d.blocks.push(Block::para("after"));
         d.delete(Pos::new(1, 2), Pos::new(2, 2));
@@ -786,5 +847,27 @@ mod tests {
         assert!(b.marks_at(1).bold);
         assert!(!b.marks_at(2).bold);
         assert!(b.marks_at(0).bold);
+    }
+
+    #[test]
+    fn cell_look_does_not_grow_kind_and_empty_cell_inherits_look_marks() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        assert!(std::mem::size_of::<Kind>() <= std::mem::size_of::<ImageData>() + 16);
+        let look = CellLook {
+            bg: Some([0x44, 0x72, 0xc4]),
+            borders: Some([None, None, Some(Border { width: 2, color: [0, 0, 0] }), None]),
+            color: Some([255, 255, 255]),
+            bold: true,
+            italic: true,
+            size: Some(18),
+        };
+        let a = Doc { blocks: vec![Block::new(Kind::Cell { table: 0, row: 0, col: 0, header: false, width: 120, look: Some(Arc::new(look.clone())) })] };
+        let b = Doc { blocks: vec![Block::new(Kind::Cell { table: 0, row: 0, col: 0, header: false, width: 120, look: Some(Arc::new(look)) })] };
+        assert_eq!(a, b);
+        let hash = |d: &Doc| { let mut h = DefaultHasher::new(); d.hash(&mut h); h.finish() };
+        assert_eq!(hash(&a), hash(&b));
+        let m = a.blocks[0].marks_at(0);
+        assert!(m.bold && m.italic && m.color.as_deref() == Some("#ffffff") && m.size == Some(18));
     }
 }

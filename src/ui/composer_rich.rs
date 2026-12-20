@@ -123,8 +123,12 @@ struct Projection {
     text: String,
     starts: Vec<usize>,
     revisions: Vec<u64>,
-    /// Where each table cell sits: its column, its table's column count and its row's blocks.
+    /// Where each table cell sits: its table, column, table's column count and its row's blocks.
     cells: Vec<Option<CellSpan>>,
+    /// Column widths in px for each table (`None` = unsized equal columns).
+    table_widths: Vec<Option<Vec<u16>>>,
+    /// Cached `(left, width)` per column for sized tables at the last editor `room` width.
+    table_cols: RefCell<(f32, Vec<Vec<(f32, f32)>>)>,
     quote_regions: OnceCell<Arc<[String]>>,
     quote_key: u64,
 }
@@ -160,6 +164,19 @@ impl Projection {
         while i < doc.blocks.len() {
             let Some(range) = doc.table_range(i) else { i += 1; continue; };
             let (_, cols) = doc.table_dims(&range);
+            let cols_n = cols.max(1) as usize;
+            let mut widths = vec![0u16; cols_n];
+            for j in range.clone() {
+                if let Kind::Cell { col, width, .. } = doc.blocks[j].kind {
+                    if width > 0 && widths[col as usize] == 0 { widths[col as usize] = width; }
+                }
+            }
+            let has_widths = widths.iter().any(|&w| w > 0);
+            let mut wh = DefaultHasher::new();
+            if has_widths { widths.hash(&mut wh); }
+            let widths_hash = wh.finish();
+            let table_idx = out.table_widths.len() as u32;
+            out.table_widths.push(has_widths.then_some(widths));
             let row = |k: usize| match doc.blocks[k].kind { Kind::Cell { row, .. } => row, _ => u32::MAX };
             let (mut first, mut last) = (range.start, range.start);
             for j in range.clone() {
@@ -171,10 +188,10 @@ impl Projection {
                     while last + 1 < range.end && row(last + 1) == row(j) { last += 1; }
                 }
                 let (col, header) = match doc.blocks[j].kind { Kind::Cell { col, header, .. } => (col, header), _ => (0, false) };
-                out.cells[j] = Some(CellSpan { col, cols: cols.max(1), first, last, header });
-                // a cell's width follows its table's column count
+                out.cells[j] = Some(CellSpan { table_idx, col, cols: cols.max(1), first, last, header });
+                // a cell's width follows its table's column count and column widths
                 let mut hash = DefaultHasher::new();
-                (out.revisions[j], cols).hash(&mut hash);
+                (out.revisions[j], cols, widths_hash).hash(&mut hash);
                 out.revisions[j] = hash.finish();
             }
             i = range.end;
@@ -203,9 +220,53 @@ impl Projection {
     }
 }
 
-/// A table cell's place: column `col` of `cols`, in the row made of blocks `first..=last`.
+/// A table cell's place: its table index, column `col` of `cols`, in the row made of blocks `first..=last`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct CellSpan { col: u32, cols: u32, first: usize, last: usize, header: bool }
+struct CellSpan { table_idx: u32, col: u32, cols: u32, first: usize, last: usize, header: bool }
+
+/// Minimum width of a sized table column in px, so no column becomes unreadably narrow.
+const MIN_COL_W: f32 = 32.0;
+
+/// Compute `(left, width)` for each column of a sized table inside `avail` px. Takes its natural
+/// width when it fits, shrinks in proportion when it does not, and keeps every column readable.
+fn layout_table_columns(widths: &[u16], avail: f32) -> Vec<(f32, f32)> {
+    let n = widths.len().max(1);
+    let known: Vec<f32> = widths.iter().copied().filter(|&w| w > 0).map(f32::from).collect();
+    if known.is_empty() {
+        let w = avail / n as f32;
+        return (0..n).map(|i| (i as f32 * w, w)).collect();
+    }
+    let avg = (known.iter().sum::<f32>() / known.len() as f32).clamp(MIN_COL_W, 120.0);
+    let floor = MIN_COL_W.min(avail / n as f32);
+    let mut col: Vec<f32> = widths.iter().map(|&w| if w > 0 { f32::from(w) } else { avg }.max(floor)).collect();
+    let sum: f32 = col.iter().sum();
+    if sum > avail {
+        let mut pinned = vec![false; n];
+        let mut budget = avail;
+        loop {
+            let free_sum: f32 = col.iter().enumerate().filter(|&(i, _)| !pinned[i]).map(|(_, &w)| w).sum();
+            if free_sum <= 0.0 { break; }
+            let scale = budget / free_sum;
+            let mut newly_pinned = false;
+            for i in 0..n {
+                if !pinned[i] && col[i] * scale < floor {
+                    col[i] = floor;
+                    pinned[i] = true;
+                    budget = (budget - floor).max(0.0);
+                    newly_pinned = true;
+                }
+            }
+            if !newly_pinned {
+                for i in 0..n {
+                    if !pinned[i] { col[i] *= scale; }
+                }
+                break;
+            }
+        }
+    }
+    let mut left = 0.0;
+    col.into_iter().map(|w| { let l = left; left += w; (l, w) }).collect()
+}
 
 #[derive(Clone, Copy)]
 struct Style {
@@ -230,6 +291,53 @@ fn shown_ink(color: Option<Rgb>, highlight: Option<Rgb>, plain: Rgb, paper: Rgb)
     if color.is_some() && highlight.is_some() { return color; }
     let ink = if contrast(under, WHITE) >= contrast(under, BLACK) { WHITE } else { BLACK };
     Some(color.map_or(ink, |color| readable_tint(color, ink, &[under])))
+}
+
+/// Border colour shown in the editor: unchanged on light paper; on dark paper a dark border on a
+/// dark background is lightened so it stays visible while the sent HTML stays untouched.
+fn shown_border(color: Rgb, bg: Option<Rgb>, paper: Rgb) -> Rgb {
+    use super::calendar_page::contrast;
+    const BLACK: Rgb = [0; 3];
+    const WHITE: Rgb = [255; 3];
+    if contrast(paper, WHITE) < contrast(paper, BLACK) { return color; }
+    let under = bg.unwrap_or(paper);
+    if contrast(color, under) >= 3.0 { return color; }
+    let ink = if contrast(under, WHITE) >= contrast(under, BLACK) { WHITE } else { BLACK };
+    let mut t = 0.1f32;
+    while t < 1.0 {
+        let out = mdshared_ui::gfx::mix(color, ink, t);
+        if contrast(out, under) >= 3.0 { return out; }
+        t += 0.1;
+    }
+    ink
+}
+
+/// Queue a cell's borders into `out` as `(rect, color, priority)`. Every `None` side gets a faint
+/// 1 px editor-only guide line (priority 0) so borderless Excel/Word/web cells remain visible while
+/// editing; real borders (priority 1..=3) sort after and draw over any guide at a shared seam.
+fn cell_border_edges(
+    rx: f32,
+    y: f32,
+    width: f32,
+    row_h: f32,
+    borders: [Option<crate::rte::model::Border>; 4],
+    cell_bg: Option<Rgb>,
+    palette: &Palette,
+    out: &mut Vec<(Rect, Rgb, u8)>,
+) {
+    let guide = mdshared_ui::gfx::mix(palette.page, palette.line, 0.5);
+    let edge = |side: usize, t: f32| match side {
+        0 => Rect::new(rx, y, width + 1.0, t),
+        1 => Rect::new(rx + width + 1.0 - t, y, t, row_h + 1.0),
+        2 => Rect::new(rx, y + row_h + 1.0 - t, width + 1.0, t),
+        _ => Rect::new(rx, y, t, row_h + 1.0),
+    };
+    for (side, border) in borders.into_iter().enumerate() {
+        match border {
+            Some(b) => out.push((edge(side, f32::from(b.width)), shown_border(b.color, cell_bg, palette.page), b.width)),
+            None => out.push((edge(side, 1.0), guide, 0)),
+        }
+    }
 }
 
 struct Row {
@@ -769,11 +877,25 @@ impl RichBody {
 
     fn cell(&self, index: usize) -> Option<CellSpan> { self.projected.cells.get(index).copied().flatten() }
 
-    /// A cell's column: its left edge and width in the body. A table spans the text width
-    /// (at most `CONTENT_MAX`), its columns equal.
+    /// A cell's column: its left edge and width in the body. A table with widths takes its natural
+    /// width when it fits and shrinks in proportion when it does not; one without widths spans the
+    /// text width (at most `CONTENT_MAX`) with equal columns.
     fn column(&self, style: Style, cell: CellSpan) -> (f32, f32) {
-        let width = (style.area.rect.w - 8.0).min(CONTENT_MAX).max(1.0) / cell.cols as f32;
-        (cell.col as f32 * width, width)
+        let ti = cell.table_idx as usize;
+        if self.projected.table_widths.get(ti).and_then(Option::as_ref).is_none() {
+            let width = (style.area.rect.w - 8.0).min(CONTENT_MAX).max(1.0) / cell.cols as f32;
+            return (cell.col as f32 * width, width);
+        }
+        let room = (style.area.rect.w - 8.0).max(1.0);
+        let mut cache = self.projected.table_cols.borrow_mut();
+        if (cache.0 - room).abs() > 0.25 || cache.1.len() != self.projected.table_widths.len() {
+            cache.0 = room;
+            cache.1 = self.projected.table_widths.iter().map(|w| match w {
+                Some(widths) => layout_table_columns(widths, room),
+                None => Vec::new(),
+            }).collect();
+        }
+        cache.1.get(ti).and_then(|cols| cols.get(cell.col as usize)).copied().unwrap_or((0.0, room / cell.cols as f32))
     }
 
     /// The table cell in `index`'s row whose column holds `x` (from the body's left edge).
@@ -834,14 +956,22 @@ impl RichBody {
         // a header cell is sent bold (`th`), so it is drawn bold
         let strong = heading || matches!(paragraph.kind, Kind::Cell { header: true, .. });
         let mask = ghost.is_some_and(|ghost| ghost.mask);
-        let (ink, link) = if mask { ([0; 3], [0; 3]) } else { (style.colors.text, style.link) };
+        let cell_bg = paragraph.kind.cell_look().and_then(|l| l.bg);
+        let paper = style.paper;
+        let (ink, link) = if mask {
+            ([0; 3], [0; 3])
+        } else {
+            (
+                shown_ink(None, cell_bg, style.colors.text, paper).unwrap_or(style.colors.text),
+                shown_ink(None, cell_bg, style.link, paper).unwrap_or(style.link),
+            )
+        };
         let mut base = BlockStyle::new(self.row_size(style, index), ink, link)
             .line_height(if heading { 1.3 } else { super::composer::BODY_LINE })
             .align(align);
         if self.in_code(index) { base = base.mono().line_height(1.45); }
         let mut spans = Vec::new();
         let mut stamp = DefaultHasher::new();
-        let paper = style.paper;
         paper.hash(&mut stamp);
         for b in index..=end {
             self.projected.revisions[b].hash(&mut stamp);
@@ -873,8 +1003,9 @@ impl RichBody {
                         style = style.link(1).ink(Ink::Link);
                     }
                     let highlight = m.highlight.as_deref().and_then(rgb);
+                    let under = highlight.or(cell_bg);
                     let plain = if m.link.is_some() { link } else { ink };
-                    if let Some(color) = shown_ink(m.color.as_deref().and_then(rgb), highlight, plain, paper) {
+                    if let Some(color) = shown_ink(m.color.as_deref().and_then(rgb), under, plain, paper) {
                         style = style.ink(Ink::Rgb(color));
                     }
                     if let Some(highlight) = highlight {
@@ -1103,6 +1234,7 @@ impl RichBody {
         let candidate = ime::candidate_area(active.ime_area().map_or(rect, |r| translate(r, active_x, y)), view);
         let mut rows = Vec::new();
         let mut images = Vec::new();
+        let mut table_borders: Vec<(Rect, Rgb, u8)> = Vec::new();
         let (selection_pal, hc) = super::selection::palette(palette, hc);
         let colors = BlockColors::from_palette(palette).high_contrast(&selection_pal, hc);
         let hidden = self.composition_rows();
@@ -1114,9 +1246,24 @@ impl RichBody {
             // every cell keeps its borders, also one whose text an input method is composing over
             if let Some(cell) = self.cell(i) {
                 let (left, width) = self.column(style, cell);
-                let rect = Rect::new(view.x + left, y, width + 1.0, self.row_bottom(i) - self.tops[i] + 1.0);
-                let fill = if cell.header { mdshared_ui::gfx::mix(palette.page, palette.text, 0.05) } else { palette.page };
-                p.frame(rect, CELL_RADIUS, fill, palette.line);
+                let row_h = self.row_bottom(i) - self.tops[i];
+                let rx = view.x + left;
+                let look = self.editor.doc.blocks[i].kind.cell_look();
+                let cell_bg = look.and_then(|l| l.bg);
+                let fill = cell_bg.unwrap_or_else(|| {
+                    if cell.header { mdshared_ui::gfx::mix(palette.page, palette.text, 0.05) } else { palette.page }
+                });
+                if let Some(borders) = look.and_then(|l| l.borders) {
+                    if cell_bg.is_some() || cell.header {
+                        p.fill(Rect::new(rx, y, width, row_h), fill);
+                    }
+                    // Queue faint guides (priority 0) and explicit borders (1..=3) so adjacent fills
+                    // do not cover shared seams and real/thicker sides always draw over guides.
+                    cell_border_edges(rx, y, width, row_h, borders, cell_bg, palette, &mut table_borders);
+                } else {
+                    let rect = Rect::new(rx, y, width + 1.0, row_h + 1.0);
+                    p.frame(rect, CELL_RADIUS, fill, palette.line);
+                }
             }
             if hidden.is_some_and(|(start, end)| i > start && i <= end) {
                 continue;
@@ -1215,6 +1362,10 @@ impl RichBody {
             block::draw(p, &layout, x, y, &colors, selected, (focused && i == index).then_some((caret, on)));
             if let Some(clip) = cell_clip { p.restore(clip); }
             rows.push(Row { range, x, y, layout, clip: cell_rect.map(|r| (r.x, r.right())) });
+        }
+        if !table_borders.is_empty() {
+            table_borders.sort_by_key(|(_, _, w)| *w);
+            for (rect, color, _) in table_borders { p.fill(rect, color); }
         }
         let pill_y = match self.quote_index() {
             Some(q) => {
@@ -1869,6 +2020,7 @@ fn finalize_clipboard_blocks(mut blocks: Vec<Block>, excel: bool) -> (Vec<Block>
             // whatever its alignment
             let single = i - start == 1;
             for block in &mut blocks[start..i] {
+                drop_dark_cell_ink(block);
                 block.kind = Kind::Para;
                 if single { block.align = Align::Left; }
             }
@@ -1910,6 +2062,7 @@ fn copied_cells(mut doc: Doc) -> (Doc, bool) {
         if range.len() == 1 {
             // one cell's text is text: it takes the alignment of the line it is pasted into
             // (a right-aligned number would split a sentence into its own paragraph)
+            drop_dark_cell_ink(&mut doc.blocks[i]);
             doc.blocks[i].kind = Kind::Para;
             doc.blocks[i].align = Align::Left;
         } else {
@@ -1927,6 +2080,19 @@ fn copied_cells(mut doc: Doc) -> (Doc, bool) {
         i = doc.table_range(i).map_or(i + 1, |r| r.end);
     }
     (doc, tables)
+}
+
+/// When a cell with a kept dark background turns into an ordinary paragraph (e.g. a single copied
+/// cell or a layout table), drop light text colours that relied on that dark cell background.
+fn drop_dark_cell_ink(block: &mut Block) {
+    if block.kind.cell_look().and_then(|l| l.bg).is_none() { return; }
+    for run in &mut block.runs {
+        if run.marks.highlight.is_none()
+            && run.marks.color.as_deref().and_then(rgb).is_some_and(|c| super::calendar_page::contrast(c, [255; 3]) < 3.0)
+        {
+            run.marks.color = None;
+        }
+    }
 }
 
 /// Copied blocks as text, a table's rows as tab-separated cells (as a spreadsheet copies them).
@@ -2842,10 +3008,10 @@ mod tests {
         ];
         // Table with header row and a merged cell representation (spanned empty neighbor cell)
         let mut table_blocks = vec![
-            Block::with_text(Kind::Cell { table: 0, row: 0, col: 0, header: true }, "Col A", Marks::default()),
-            Block::with_text(Kind::Cell { table: 0, row: 0, col: 1, header: true }, "Col B", Marks::default()),
-            Block::with_text(Kind::Cell { table: 0, row: 1, col: 0, header: false }, "Merged", Marks::default()),
-            Block::with_text(Kind::Cell { table: 0, row: 1, col: 1, header: false }, "", Marks::default()),
+            Block::with_text(Kind::cell(0, 0, 0, true), "Col A", Marks::default()),
+            Block::with_text(Kind::cell(0, 0, 1, true), "Col B", Marks::default()),
+            Block::with_text(Kind::cell(0, 1, 0, false), "Merged", Marks::default()),
+            Block::with_text(Kind::cell(0, 1, 1, false), "", Marks::default()),
         ];
         table_blocks[2].align = Align::Right;
 
@@ -2940,5 +3106,130 @@ mod tests {
         let table = tsv_table("Item\tQty\nApples\t3").expect("TSV grid");
         assert!(body.insert_pasted(table, false));
         assert_eq!(cells(&body), ["Item", "Qty", "Apples", "3"]);
+    }
+
+    #[test]
+    fn table_column_widths_natural_proportional_shrink_floor_and_unsized() {
+        let approx = |a: f32, b: f32| (a - b).abs() < 0.05;
+        // Natural width when it fits the editor
+        let natural = layout_table_columns(&[64, 64, 80], 600.0);
+        assert!(approx(natural[0].0, 0.0) && approx(natural[0].1, 64.0));
+        assert!(approx(natural[1].0, 64.0) && approx(natural[1].1, 64.0));
+        assert!(approx(natural[2].0, 128.0) && approx(natural[2].1, 80.0));
+        // Shrinks in proportion when it does not fit
+        let shrunk = layout_table_columns(&[400, 200, 200], 400.0);
+        assert!(approx(shrunk[0].1, 200.0) && approx(shrunk[1].1, 100.0) && approx(shrunk[2].1, 100.0));
+        // Keeps a readable floor on narrow columns while fitting inside avail
+        let floored = layout_table_columns(&[10, 1000], 500.0);
+        assert!(approx(floored[0].1, MIN_COL_W) && approx(floored[1].1, 500.0 - MIN_COL_W));
+        assert!(approx(floored[1].0 + floored[1].1, 500.0));
+        // Very narrow column in a fitting table still stays readable
+        let narrow_fit = layout_table_columns(&[8, 120], 600.0);
+        assert!(approx(narrow_fit[0].1, MIN_COL_W) && approx(narrow_fit[1].1, 120.0));
+        // Unsized table keeps equal columns capped at CONTENT_MAX as today
+        let plain = RichBody::new(Doc { blocks: vec![
+            Block::with_text(Kind::cell(0, 0, 0, false), "A", Default::default()),
+            Block::with_text(Kind::cell(0, 0, 1, false), "B", Default::default()),
+        ] });
+        let style = Style {
+            area: Area::new(Rect::new(0.0, 0.0, 900.0, 400.0), mdshared_ui::gfx::Face::Ui, 14.0, 1.0),
+            colors: AreaColors::from_palette(&mdshared_ui::theme::LIGHT),
+            link: mdshared_ui::theme::LIGHT.accent,
+            paper: mdshared_ui::theme::LIGHT.page,
+        };
+        let first = plain.editor.doc.blocks.iter().position(|b| b.kind.is_cell()).unwrap();
+        let c0 = plain.column(style, plain.cell(first).unwrap());
+        let c1 = plain.column(style, plain.cell(first + 1).unwrap());
+        assert!(approx(c0.1, CONTENT_MAX / 2.0) && approx(c1.0, CONTENT_MAX / 2.0));
+        // Sized table takes its natural width when it fits and shrinks when narrow
+        let sized = RichBody::new(Doc { blocks: vec![
+            Block::with_text(Kind::Cell { table: 0, row: 0, col: 0, header: false, width: 200, look: None }, "A", Default::default()),
+            Block::with_text(Kind::Cell { table: 0, row: 0, col: 1, header: false, width: 100, look: None }, "B", Default::default()),
+        ] });
+        let f = sized.editor.doc.blocks.iter().position(|b| b.kind.is_cell()).unwrap();
+        assert!(approx(sized.column(style, sized.cell(f).unwrap()).1, 200.0));
+        assert!(approx(sized.column(style, sized.cell(f + 1).unwrap()).1, 100.0));
+        let narrow = Style { area: Area::new(Rect::new(0.0, 0.0, 158.0, 400.0), mdshared_ui::gfx::Face::Ui, 14.0, 1.0), ..style };
+        assert!(approx(sized.column(narrow, sized.cell(f).unwrap()).1, 100.0));
+        assert!(approx(sized.column(narrow, sized.cell(f + 1).unwrap()).1, 50.0));
+    }
+
+    #[test]
+    fn cell_colours_and_borders_keep_contrast_in_dark_mode() {
+        use crate::ui::calendar_page::contrast;
+        let (dark, light) = (mdshared_ui::theme::DARK, mdshared_ui::theme::LIGHT);
+        let (yellow, light_blue, navy, dark_red, black, white) = (
+            [255, 255, 0], [0xd9, 0xe2, 0xf3], [0x1f, 0x38, 0x64], [0x9c, 0x00, 0x06], [0, 0, 0], [255, 255, 255],
+        );
+        // Plain text on light cell fills switches to dark ink in dark mode
+        for bg in [yellow, light_blue] {
+            let ink = shown_ink(None, Some(bg), dark.text, dark.page).expect("dark ink on light cell");
+            assert!(contrast(ink, bg) >= 4.5, "{ink:?} on {bg:?}");
+        }
+        // White text on dark navy cell stays white
+        assert_eq!(shown_ink(Some(white), Some(navy), dark.text, dark.page), Some(white));
+        // Dark red text on uncoloured cell is lightened in dark mode, unchanged in light mode
+        let tint = shown_ink(Some(dark_red), None, dark.text, dark.page).unwrap();
+        assert!(contrast(tint, dark.page) >= 4.5);
+        assert_eq!(shown_ink(Some(dark_red), None, light.text, light.page), Some(dark_red));
+        // Black borders on dark page are lightened so they show, while on yellow cells or light mode they stay black
+        let b_dark = shown_border(black, None, dark.page);
+        assert!(contrast(b_dark, dark.page) >= 3.0 && b_dark != black, "{b_dark:?}");
+        assert_eq!(shown_border(black, Some(yellow), dark.page), black);
+        assert_eq!(shown_border(black, None, light.page), black);
+    }
+
+    #[test]
+    fn copied_excel_table_inside_mdmail_keeps_widths_and_looks() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let excel = "Version:1.0\r\nStartHTML:0000000105\r\nEndHTML:0000000900\r\nStartFragment:0000000250\r\nEndFragment:0000000800\r\n\
+            <html><head><style><!--td{border:none;}.h{background:#4472C4;color:white;font-weight:700;border-bottom:2px solid #000000;}--></style></head>\
+            <body><table><!--StartFragment--><col width=150><col width=75>\
+            <tr><td class=h>Item</td><td class=h>Qty</td></tr>\
+            <tr><td>Apples</td><td align=right>3</td></tr>\
+            <!--EndFragment--></table></body></html>";
+        let mut a = RichBody::new(Doc::default());
+        assert!(a.paste_html(excel));
+        a.select(0..a.text().len());
+        let copied = a.copied_html().expect("copied html");
+        let mut b = RichBody::new(Doc::default());
+        assert!(b.paste_html(&copied));
+        let cells_of = |body: &RichBody| body.editor.doc.blocks.iter().filter(|x| x.kind.is_cell()).cloned().collect::<Vec<_>>();
+        assert_eq!(cells_of(&b), cells_of(&a));
+        assert_eq!(cells_of(&b)[0].kind.cell_width(), 150);
+        assert_eq!(cells_of(&b)[1].kind.cell_width(), 75);
+        assert_eq!(cells_of(&b)[0].kind.cell_look().and_then(|l| l.bg), Some([0x44, 0x72, 0xc4]));
+    }
+
+    #[test]
+    fn borderless_cells_get_faint_editor_guides_under_real_borders_without_changing_export() {
+        use crate::rte::model::{Border, CellLook};
+        let _rich = crate::compose::RichEditorScope::enabled();
+        for pal in [&mdshared_ui::theme::LIGHT, &mdshared_ui::theme::DARK] {
+            let guide = mdshared_ui::gfx::mix(pal.page, pal.line, 0.5);
+            // Borderless Excel cell: all 4 sides get 1 px faint guides at priority 0
+            let mut edges = Vec::new();
+            cell_border_edges(0.0, 0.0, 80.0, 24.0, [None; 4], None, pal, &mut edges);
+            assert_eq!(edges.len(), 4);
+            assert!(edges.iter().all(|(_, c, prio)| *c == guide && *prio == 0));
+
+            // Shared seam: left cell has a 2 px right border, right cell has border-left:none ->
+            // after sorting by priority, the real border draws after (over) the faint guide.
+            let mut seam = Vec::new();
+            let real = Some(Border { width: 2, color: [0, 0, 0] });
+            cell_border_edges(0.0, 0.0, 80.0, 24.0, [None, real, None, None], None, pal, &mut seam);
+            cell_border_edges(80.0, 0.0, 80.0, 24.0, [None; 4], None, pal, &mut seam);
+            seam.sort_by_key(|(_, _, w)| *w);
+            assert_eq!(seam.last().unwrap().2, 2);
+            assert_eq!(seam.last().unwrap().1, shown_border([0, 0, 0], None, pal.page));
+        }
+        // Sent HTML still emits border:none (no editor guide lines in exported mail)
+        let look = Some(Arc::new(CellLook { borders: Some([None; 4]), ..Default::default() }));
+        let doc = Doc { blocks: vec![
+            Block::with_text(Kind::Cell { table: 0, row: 0, col: 0, header: false, width: 80, look: look.clone() }, "A", Default::default()),
+            Block::with_text(Kind::Cell { table: 0, row: 0, col: 1, header: false, width: 80, look }, "B", Default::default()),
+        ] };
+        let html = crate::rte::html::export(&doc);
+        assert!(html.contains("border:none;") && !html.contains("1px solid"), "{html}");
     }
 }

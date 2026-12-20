@@ -7,10 +7,11 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-The filter under the pointer is readable again, and Save on the AI Assistant page stands right under its settings.
+Tables pasted from Excel keep their column widths and cell looks, the filter under the pointer is readable again, and Save on the AI Assistant page stands right under its settings.
 
-- Settings › Filters: pointing at a filter tints its box a little. It turned almost black in the light theme, with its name unreadable.
-- Settings › AI Assistant: Save stands right under the last box instead of at the bottom of the window. It stays at the bottom only while the page is too long to show whole.
+- Settings › Filters: pointing at a filter tints its box a little. It turned almost black in the light theme and almost white in the dark one, with its name unreadable.
+- Settings › AI Assistant: Save stands right under the last box, or under the list of connections when that is longer, instead of at the bottom of the window. It stays at the bottom only while the page is too long to show whole.
+- Composer: tables pasted from Excel keep their column widths, cell colours, bold and italic text, text sizes, alignment and borders, through editing, undo, drafts and sending. Cells without borders show faint guide lines while you write; they are not sent. In dark mode the cells are shown so that you can read them, and the mail keeps Excel's colours.
 - Security: a specially made web address can no longer close mdmail (RUSTSEC-2026-0592, in a library mdmail uses).
 
 ## 0.20.0 — 2026-12-20
