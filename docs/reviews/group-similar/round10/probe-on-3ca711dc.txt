@@ -1,12 +1,12 @@
 FAIL palette_star_after_text_click
 Traceback (most recent call last):
-  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1279, in <module>
+  File "C:\Users\<user>\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1279, in <module>
     scenario(run)
     ~~~~~~~~^^^^^
-  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1216, in palette_star_after_text_click
+  File "C:\Users\<user>\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1216, in palette_star_after_text_click
     command_then_menu(r, True, "palette")
     ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
-  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1201, in command_then_menu
+  File "C:\Users\<user>\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1201, in command_then_menu
     assert "Pin" in menu and "Select all" not in menu, menu
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 AssertionError: ['Select all', 'Reply', 'Reply all', 'Forward', 'Mark as unread', 'Star', 'Move to…', 'Archive', 'Report spam', 'Delete', 'Copy to', 'Find emails from no.reply']
@@ -14,13 +14,13 @@ AssertionError: ['Select all', 'Reply', 'Reply all', 'Forward', 'Mark as unread'
 ok   palette_star_control
 FAIL ctrl_u_after_text_click
 Traceback (most recent call last):
-  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1279, in <module>
+  File "C:\Users\<user>\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1279, in <module>
     scenario(run)
     ~~~~~~~~^^^^^
-  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1226, in ctrl_u_after_text_click
+  File "C:\Users\<user>\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1226, in ctrl_u_after_text_click
     command_then_menu(r, True, "ctrl-u")
     ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
-  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1201, in command_then_menu
+  File "C:\Users\<user>\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1201, in command_then_menu
     assert "Pin" in menu and "Select all" not in menu, menu
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 AssertionError: ['Select all', 'Reply', 'Reply all', 'Forward', 'Mark as unread', 'Star', 'Move to…', 'Archive', 'Report spam', 'Delete', 'Copy to', 'Find emails from no.reply']
@@ -28,10 +28,10 @@ AssertionError: ['Select all', 'Reply', 'Reply all', 'Forward', 'Mark as unread'
 ok   ctrl_u_control
 FAIL unread_sticks_on_shown_card
 Traceback (most recent call last):
-  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1279, in <module>
+  File "C:\Users\<user>\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1279, in <module>
     scenario(run)
     ~~~~~~~~^^^^^
-  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1246, in unread_sticks_on_shown_card
+  File "C:\Users\<user>\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1246, in unread_sticks_on_shown_card
     assert r.keywords(M8).get("$seen") is not True, r.keywords(M8)
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 AssertionError: {'$label:pink': True, '$seen': True}

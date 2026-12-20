@@ -5,7 +5,7 @@ GitHub release, its first line is the note Hub shows, and a release is refused w
 has no section here. Before tagging, rename "Unreleased" to the version and the date, for
 example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
-## 0.19.1 — 2026-12-20
+## 0.19.2 — 2026-12-20
 
 Cells copied from Excel paste as a table; with the Servo reader, long and wide messages show scrollbars and Copy code works; the AI assistant can do much more of what you can: write and revise mail, plan repeating events with guests, and manage contacts, Files, filters and calendars, always asking before it emails anyone or deletes mail, events, contacts or files; attachments open in mdmail's own preview; and on Windows, notifications no longer fill up memory and the Servo reader shows emoji in colour. Includes everything from 0.19.0.
 

@@ -113,6 +113,32 @@ planned, or delete it:
   geometry with a real Windows IME.
 - **Font pass (S) [G-092].** Compare font sizes and weights with Bulwark by view on the hidden desktop.
 
+## Owner todos (2026-12-20)
+
+- **Pasted Excel tables that look as in Excel (as Gmail does).** Today every column gets the same share of the
+  editor (`column()` in `src/ui/composer_rich.rs`), so long text wraps and the table gets tall, and the cells'
+  look is dropped. After 0.19.1, in this order:
+  1. Column widths from `<col>`/`width`, in proportion, shrunk to fit the editor, and written to the sent HTML.
+  2. Cell look: background and text colour, bold, font size, borders, alignment, kept through editing, drafts and
+     sending, and readable in dark mode. Excel puts most of it in `<style>` classes (`.xl65`) outside the copied
+     fragment, and the clipboard code hands over only the fragment, so read the whole "HTML Format" data.
+     `Kind::Cell` has no place for a cell's look yet.
+  3. Merged cells that really span (a later step).
+- **Paste from Word and web pages with a real HTML parser (owner, 2026-12-20: for the release after 0.19.1).**
+  Pasting only: `html5ever` reads the copied page and its styles, and hands clean HTML to today's importer.
+  Drafts, quotes and signatures keep the importer as it is.
+- **Cache avatars better.** mdmail already keeps sender pictures on disk for each account
+  (`src/avatars.rs`, `src/avatars/disk.rs`): photos and favicons for 14 days, brand logos (BIMI) and "no
+  picture" answers for 1 day, up to 32 MB. What still makes a known sender show initials first, from
+  reading the code (the owner sees the initials for a moment, 2026-12-20; how long is not measured):
+  - An expired picture is dropped and fetched again, and the start-up sweep deletes it, so initials show
+    until the new one arrives, or for as long as the PC is offline. Keep showing the old picture and
+    replace it in the background (a brand logo not past its certificate's end).
+  - After a restart each sender's sources are tried one after another (brand logo, Gravatar, favicon),
+    each on a worker thread, and the web sources wait until contacts have loaded. Remember which source
+    answered last, and read the disk cache before the first list is drawn.
+  - Junk, failed-DMARC and the remote content settings must still decide first, before any kept picture.
+
 ## Owner todos (2026-12-18)
 
 - Later (#137 review): the composer test accepts "Send later" already lit by the pointer without
@@ -460,6 +486,54 @@ Low or unlikely findings from the Neon and Opus reviews of #157 and #158 that di
 - **Servo pointer (#158):** a button held while the view is loaded again or the engine is switched stays in
   `View::down` until its next press (`src/ui/webview/servo.rs`); in a view about 60 px wide a release outside
   can count as a click.
+
+## Upstream fixes that apply to mdmail (Bulwark 1.23 and 1.24, Stalwart 1.3, checked 2026-12-20)
+
+Found by reading the code at `ef3de76b`, nothing run. "Read twice" = checked a second time. The numbers are
+Bulwark's issues. Most serious first.
+
+- **Meeting in someone else's shared calendar (#2158, read twice, M):** the organizer is always the signed-in
+  address (`me[0]`, `src/cal_editor.rs:138`; saved at `run_save`, `src/ui/window/calendar_view.rs:410`), so
+  guests may get no invitation. That Stalwart sends only for the calendar owner's address is Bulwark's word:
+  try it on 1.3.1 first, with the login and then the owner as organizer.
+- **Emptied list (#2036, read twice, S):** select all loaded rows of a long folder and delete or move them: the
+  list shows empty though older mail is left, until the folder is opened again. `near_end()`
+  (`src/ui/list.rs:485`) is false without rows; the exception (`src/ui/window.rs:2209`) is for the demo only.
+- **Replies in a shared mailbox (#2194, M):** the mailbox's own address does not count as ours
+  (`src/compose.rs:1177`, `:712`, `:1236`), so a reply to mail we sent can go to the mailbox itself. A reply to a
+  shared account's message never marks it answered (`src/ui/window/composing.rs:805`, on purpose today).
+- **Move rules and the spam guard (#2076, read twice, S):** "Always move from sender" skips mail that scored as
+  spam but reached the Inbox because the sender is a contact (`src/quick_rules.rs:104`). "Include spam" in
+  Filters is the way round.
+- **Unsubscribe (#2211, read twice, S):** where mail and one click are offered and DKIM does not vouch for the
+  sender, the one-click address opens in the browser, where it often fails; use the mail (`src/reader.rs:909`).
+- **Task notes written as HTML (Stalwart 1.3.0, read twice, S):** tasks from Outlook would show raw tags, and a
+  save leaves `descriptionContentType` as it was (`src/cal_extra.rs:503`, `:759`).
+- **Contact search (#2070, read twice, S):** names and email addresses only, not company, department, title or
+  address (`src/contacts.rs:158`).
+- **Trusted senders (#2108, S):** their cards fill All contacts and can show in Duplicates (`src/contacts.rs:375`).
+- **Signature length (#2032, S):** over 2047 bytes is refused here; Stalwart has taken 100 KB since 1.2.2
+  (`src/identities.rs:22`; M3 in `docs/bulwark-1.22.2/stalwart-1.2.4-check.md`).
+- **Rare or cosmetic (S):** two of our addresses invited and the other one answered still asks (#1793,
+  `src/calendar.rs:1202`); "Automatic reply" looks on after its end date (#2219,
+  `src/ui/settings_page/vacation.rs:54`).
+- **To try:** an `.ics` time ending in `Z` on Stalwart 1.3.1 (`recurrence.rs:33` drops a `Z` left in `start`); a
+  mail in a `position:absolute;top:0;bottom:0` box inside a conversation may be cut off (#2197,
+  `src/mailview.rs:220`).
+- **Bulwark 1.24 plugin sections (found in the review of #162, S):** a filter save in mdmail drops a `require`
+  above the metadata and the section's `# END` line, so Bulwark no longer knows the section and the server may
+  refuse the script (`parse`, `external_blocks`, `src/sieve.rs`). Traced on our side only.
+- **Small leftovers from the Neon review of #162 (traced only, S each):** `skip_if` (`src/sieve.rs`) does not skip
+  a `text:` string in an `if` test, so a hand-written rule with a brace inside one is cut in two on a save
+  (Bulwark 1.24 has the same); `vacation_include_of` reads an `include` line inside the auto-reply's own text
+  where no include block comes first; `post()` in `tools/upstream_watch.py` can cut a long issue inside a code
+  block, which then shows the hidden marker.
+- **Ideas from the same releases, picked by the owner (2026-12-20):** "Did you mean gmail.com?" for a misspelt
+  mail domain; "You replied on ..." above an answered message; drag a message out as `.eml` (may need `winit`
+  0.31, see `docs/CRATES-PLAN.md`); a reply marks the conversation's earlier unread mail read.
+- **Calendar ideas, for later with the other Bulwark items (owner, 2026-12-20):** show and edit event categories;
+  a mark on private events; "this event is in the past, guests are not notified"; new task from a right-click on
+  a day. The 68 others are in [docs/MISSING-FEATURES-2026-12.md](docs/MISSING-FEATURES-2026-12.md).
 
 ## Later (0.19.0 reviews, 2026-12-19)
 

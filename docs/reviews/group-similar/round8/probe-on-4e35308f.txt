@@ -1,29 +1,29 @@
 FAIL text_menu_scrolled
 Traceback (most recent call last):
-  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1112, in <module>
+  File "C:\Users\<user>\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1112, in <module>
     scenario(run)
     ~~~~~~~~^^^^^
-  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1027, in text_menu_scrolled
+  File "C:\Users\<user>\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1027, in text_menu_scrolled
     assert flagged == [M6, M7, M8], (res, flagged)
            ^^^^^^^^^^^^^^^^^^^^^^^
 AssertionError: ('ok star a0-inbox-m8 ok', ['a0-inbox-m8'])
 
 FAIL text_click_then_ring
 Traceback (most recent call last):
-  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1112, in <module>
+  File "C:\Users\<user>\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1112, in <module>
     scenario(run)
     ~~~~~~~~^^^^^
-  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1056, in text_click_then_ring
+  File "C:\Users\<user>\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1056, in text_click_then_ring
     assert ids[3] in res and ids[0] not in res, res
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 AssertionError: ok delete a0-inbox-m20 ok
 
 FAIL more_tab_then_p
 Traceback (most recent call last):
-  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1112, in <module>
+  File "C:\Users\<user>\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1112, in <module>
     scenario(run)
     ~~~~~~~~^^^^^
-  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1075, in more_tab_then_p
+  File "C:\Users\<user>\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1075, in more_tab_then_p
     assert ring["on"] and ring["card"] == 0, ring
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 AssertionError: {'on': False, 'card': None}
