@@ -1,11 +1,11 @@
 use super::{card_fill, draw_card_bottom_edge, draw_card_box, draw_card_top_edge, Act, Page, CARD_RADIUS, SCROLLBAR_LANE};
 use crate::filters_x::SummarySpan;
-use crate::ui::{icons, press::Press, states::mix, tips::{FILTER_SUMMARY_TIP, FILTER_TIP}, tokens};
+use crate::ui::{icons, press::Press, tips::{FILTER_SUMMARY_TIP, FILTER_TIP}, tokens};
 use mdshared_ui::{
     anim::{fluent, Animator, Id, Motion},
     controls::button,
     cursor::Cursor,
-    gfx::{Face, Painter, Rect, Rgb},
+    gfx::{mix, Face, Painter, Rect, Rgb},
     keys::{KeyName, Mods},
     theme::Palette,
     toggle::{self, Toggle},
@@ -711,7 +711,7 @@ impl Page {
             let note_w = (rect.w - 20.0).max(0.0);
             let layout = warning_layout(p, &rule.text, note_w, small);
             let note = Rect::new(rect.x + 10.0, top, note_w, (card.warning_bottom + card.offset - top - 8.0).clamp(18.0, layout.height.max(24.0)));
-            p.frame(note, tokens::RADIUS, pal.warn_bg, mix(pal.warn, pal.warn_bg, 0.52));
+            p.frame(note, tokens::RADIUS, pal.warn_bg, mix(pal.warn_bg, pal.warn, 0.52));
             let text = Action::Above.title();
             if layout.stacked {
                 // the whole warning, wrapped, then its fix under it

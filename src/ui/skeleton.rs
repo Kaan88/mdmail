@@ -11,8 +11,7 @@
 use crate::ui::tokens as tk;
 use super::metrics::{Colours, Metrics};
 use mdshared_ui::anim::Periodic;
-use super::states::mix;
-use mdshared_ui::gfx::{Painter, Rect, Rgb};
+use mdshared_ui::gfx::{mix, Painter, Rect, Rgb};
 use mdshared_ui::theme::Palette;
 use std::time::Duration;
 
@@ -65,7 +64,7 @@ pub fn row_geo(r: Rect, m: &Metrics) -> RowGeo {
 /// The fill of a skeleton shape: `--skeleton` (7% of the text colour over the page), breathing
 /// between 5% and 10% with the pulse's phase.
 pub fn fill(pal: &Palette, phase: f32) -> Rgb {
-    mix(pal.text, pal.page, 0.05 + 0.05 * phase.clamp(0.0, 1.0))
+    mix(pal.page, pal.text, 0.05 + 0.05 * phase.clamp(0.0, 1.0))
 }
 
 /// A bar of height `h` centred on `cy`.
@@ -166,7 +165,7 @@ pub fn contact_rows(p: &mut Painter, cols: &Colours, area: Rect, head_h: f32, ro
 /// line under it, the button row and the first cards (`contacts_page::draw_contact`).
 pub fn contact_detail(p: &mut Painter, cols: &Colours, x: f32, y: f32, w: f32, phase: f32) {
     let c = fill(&cols.pal, phase);
-    let card = mix(cols.pal.text, cols.pal.page, 0.035);
+    let card = mix(cols.pal.page, cols.pal.text, 0.035);
     let av = Rect::new(x, y, 80.0, 80.0);
     p.rbox(av, (av.w * 0.23).round(), c);
     let tx = av.right() + 18.0;

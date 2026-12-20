@@ -1,0 +1,28 @@
+# Known security problems (RUSTSEC) in both lockfiles, once a week and when one of them changes.
+# A failed weekly run is mailed by GitHub; the rules are in deny.toml.
+name: Advisories
+on:
+  schedule:
+    - cron: "41 5 * * 1"
+  pull_request:
+    paths: ["**/Cargo.lock", "deny.toml", ".github/workflows/advisories.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest: [Cargo.toml, engines/servo/Cargo.toml]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: ${{ matrix.manifest }}
+          command: check
+          command-arguments: advisories
+          arguments: --all-features

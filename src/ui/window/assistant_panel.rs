@@ -1335,8 +1335,8 @@ impl Shell {
         let Some(log::Entry { row: Row::Approval { card, .. }, .. }) = self.ai.log.rows.get(index) else { return; };
         let (pal, m) = (self.col.pal, self.m);
         let clip = p.clip(row);
-        let fill = states::mix(pal.accent, pal.page, 0.09);
-        let border = states::mix(pal.accent, pal.line, 0.30);
+        let fill = mdshared_ui::gfx::mix(pal.page, pal.accent, 0.09);
+        let border = mdshared_ui::gfx::mix(pal.line, pal.accent, 0.30);
         p.fill(row, fill);
         p.fill(Rect::new(row.x, row.bottom() - 1.0, row.w, 1.0), border);
         let icon_x = row.x + 14.0 + 7.5;
