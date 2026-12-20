@@ -1566,8 +1566,6 @@ pub struct View {
     size: Cell<(f32, f32, f32)>,
     /// The buttons held in the page, and where each went down ([`held_point`]).
     down: RefCell<Vec<(u32, (f32, f32))>>,
-    /// The pointer left while a button was held: told once it is let go.
-    left: Cell<bool>,
 }
 
 /// Where a pointer event of a button held in the page goes when the pointer has left the view
@@ -1630,7 +1628,6 @@ impl View {
             serial: Cell::new(0),
             size: Cell::new((width as f32, height as f32, scale)),
             down: RefCell::default(),
-            left: Cell::new(false),
         }
     }
 
@@ -1687,22 +1684,23 @@ impl View {
             Mouse::Pointer { kind, button } => {
                 let mut down = self.down.borrow_mut();
                 let up = kind == abi::POINTER_UP;
+                let (w, h, _) = self.size.get();
+                let inside = within(at, (w, h));
+                // another button pressed outside during a drag is not the page's, nor its release
                 if kind == abi::POINTER_DOWN {
+                    if !inside && !down.is_empty() { return; }
                     down.retain(|(b, _)| *b != button);
                     down.push((button, at));
                 }
-                if kind == abi::POINTER_LEAVE {
-                    // a drag goes on outside the window: the page hears of the leave after it
-                    self.left.set(!down.is_empty());
-                    if !down.is_empty() { return; }
-                }
-                let (w, h, _) = self.size.get();
-                if within(at, (w, h)) { self.left.set(false); }
+                if up && !down.iter().any(|(b, _)| *b == button) { return; }
+                // a drag goes on outside the window: the page hears of the leave after it
+                if kind == abi::POINTER_LEAVE && !down.is_empty() { return; }
                 let held = down.iter().find(|(b, _)| !up || *b == button).map(|(_, p)| *p);
                 if up { down.retain(|(b, _)| *b != button); }
                 let to = held.map_or(at, |p| held_point(at, p, self.size.get(), up));
                 self.pointer(kind, to, button, mods);
-                if up && down.is_empty() && self.left.take() {
+                // let go outside the view, the pointer is over nothing in it
+                if up && down.is_empty() && !inside {
                     self.pointer(abi::POINTER_LEAVE, at, button, mods);
                 }
             }
@@ -2906,6 +2904,47 @@ mod tests {
         for x in 0..10 { r.mouse(MouseKind::Move, 0, (40.0 - x as f32 * 3.0, 45.0)); idle(20); }
         assert!(picked().contains("line9"), "let go outside, it is over: {:?}", picked());
 
+        // let go outside, the pointer is over nothing in the message: no link shows its address,
+        // whether it left the window, came back and went again, or was let go over another pane
+        r.show(9, "<a href=\"https://example.com/a\" style=\"display:block;height:299px;background:#fff\">a link</a>");
+        let tip = || r.read::<bool>("[].some.call(document.body.children,function(d){return d.style.borderRadius==='999px'&&d.style.display!=='none'})");
+        idle(200);
+        r.mouse(MouseKind::Move, 0, (400.0, 200.0));
+        assert!(soon(tip), "a link under the pointer shows its address");
+        for window_left in [true, false] {
+            r.mouse(MouseKind::Move, 0, (400.0, 296.0));
+            r.mouse(MouseKind::Down(Btn::Left), 0, (400.0, 296.0));
+            r.mouse(MouseKind::Move, 0, (400.0, 310.0));
+            if window_left { r.mouse(MouseKind::Leave, 0, (400.0, 310.0)); }
+            r.mouse(MouseKind::Move, 0, (410.0, 250.0));
+            r.mouse(MouseKind::Move, 0, (410.0, 310.0));
+            r.mouse(MouseKind::Up(Btn::Left), 0, (410.0, 310.0));
+            idle(1000);
+            assert!(!tip(), "let go outside, window left {window_left}");
+        }
+        // a second button pressed and let go outside meanwhile opens no menu
+        r.mouse(MouseKind::Move, 0, (400.0, 200.0));
+        r.mouse(MouseKind::Down(Btn::Left), 0, (400.0, 200.0));
+        r.mouse(MouseKind::Move, 0, (400.0, 310.0));
+        r.mouse(MouseKind::Down(Btn::Right), 0, (400.0, 310.0));
+        r.mouse(MouseKind::Up(Btn::Right), 0, (400.0, 310.0));
+        r.mouse(MouseKind::Up(Btn::Left), 0, (400.0, 310.0));
+        idle(300);
+        assert!(!r.began("ctx:"), "{:?}", r.heard.borrow());
+
+        // where two bars were there for each other, neither is left over
+        r.show(10, "<div style=\"width:795px;height:400px\"></div>");
+        assert!(soon(|| r.across().is_some() && r.down().is_some()), "the one beside it makes the other");
+        r.run("window.__bb.conv(true)");
+        assert!(soon(|| r.across().is_none() && r.down().is_none() && near(r.inner(), 800.0, 0.1)), "none in a conversation: {:?}", r.across());
+        r.run("window.__bb.conv(false)");
+        r.show(11, "<div style=\"width:750px;height:298px\"></div>");
+        r.view.resize(700, 300, 1.0);
+        assert!(soon(|| near(r.inner(), 688.0, 0.1)), "both: {}", r.inner());
+        r.view.resize(900, 300, 1.0);
+        assert!(soon(|| near(r.inner(), 900.0, 0.1)), "and none in a wider view: {}", r.inner());
+        r.view.resize(800, 300, 1.0);
+
         // a page that fits, or one that hides what is longer, has none
         r.show(2, "<div style=\"height:100px\"></div>");
         assert!(soon(|| r.down().is_none()) && near(r.inner(), 800.0, 0.1), "none where the page fits");
@@ -2981,7 +3020,8 @@ mod tests {
         let away = crate::ui::webview::layer_input::AWAY;
         for scale in [1.0f32, 1.25, 1.5, 2.0, 3.0] {
             let (w, h) = (800.0 * scale, 300.0 * scale);
-            for down in [(100.0, 294.0), (795.0, 294.0), (3.0, 2.0), (400.0, 299.0)] {
+            // (the last two: the view shrank since the press)
+            for down in [(100.0, 294.0), (795.0, 294.0), (3.0, 2.0), (400.0, 299.0), (804.0, 290.0), (1200.0, 500.0)] {
                 let down = (down.0 * scale, down.1 * scale);
                 let mut outs = vec![(away.0 as f32, away.1 as f32), (down.0, h + 4.0), (down.0 + 15.0 * scale, h + 1.0), (w + 2.0, down.1), (down.0, -1.0)];
                 outs.retain(|p| !within(*p, (w, h)));

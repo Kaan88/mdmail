@@ -270,27 +270,30 @@ var on=function(o){return o!=='hidden'&&o!=='clip'};return [on(c.overflowX),!con
 function hbOver(f){var e=gDE.call(f.contentDocument);return [gSW.call(e)-gCW.call(e),gSH.call(e)-gCH.call(e)]}
 // (the frame's own box is read, so that its document has the new size for what is read next)
 function hbSet(f,h,v){f._hb=h;f._vb=v;f.style.height=h?'calc(100% - '+HB+'px)':'100%';f.style.width=v?'calc(100% - '+HB+'px)':'100%';gCW.call(f)}
-// Gives the frame the strips its page needs, in one go, as Chromium does: a bar is added where the
-// page overflows, and the page laid out again beside it. A bar the page stopped needing goes only
-// if the page still fits without it, so one that is taller when wider does not flip. Nothing is
-// tried again until the page or its view changes size. Answers whether a strip came or went.
+// Gives the frame the strips its page needs, in one go: from none, a bar is added where the page
+// overflows, and the page laid out again beside it. So each size has one answer, whatever the bars
+// were before, and nothing is tried again until the page or its view changes size. Answers whether
+// a strip came or went.
 // A page that outgrew a slot it could have more of (the reader sizes a short mail's to its page,
 // hbRoom is the most it had) waits a moment for that room before the vertical bar.
 function hbFit(f){if(!hbRGB)return false;try{var w=window.innerWidth,r=window.innerHeight,e=gDE.call(f.contentDocument),h=f._hb||0,v=f._vb||0,
 sig=function(){return [w,r,conv,gSW.call(e),gSH.call(e),gCW.call(e),gCH.call(e)].join()};
 if(hbRoomW!==w){hbRoomW=w;hbRoom=0}if(!conv)hbRoom=Math.max(hbRoom,r);if(f._hbSig===sig())return false;
-var ways=hbWays(f),o=hbOver(f),wait=false,nh=ways[0]&&o[0]>1?1:0,nv=ways[1]&&o[1]>1?1:0;
-if(h&&v&&nh&&nv&&o[0]<=HB&&o[1]<=HB)nh=nv=0;
-if(nv&&!v&&o[1]+gCH.call(e)<=hbRoom-(h||nh?HB:0)){var live=f===cur||f===nxt;if(live&&!f._hbT){f._hbT=Date.now();setTimeout(hbSoon,160)}
-if(!live||Date.now()-f._hbT<150){nv=0;wait=true}else hbRoom=r}else f._hbT=0;
-var x=gSL.call(e)||0,y=gST.call(e)||0;if(nh<h||nv<v||nh>h||nv>v)hbSet(f,nh,nv);
-for(var i=0;i<2;i++){o=hbOver(f);var mh=nh||(ways[0]&&o[0]>1?1:0),mv=nv||(ways[1]&&o[1]>1&&!wait?1:0);if(mh===nh&&mv===nv)break;nh=mh;nv=mv;hbSet(f,nh,nv)}
-if((gSL.call(e)||0)!==x||(gST.call(e)||0)!==y){f._exp=y;f.contentWindow.scrollTo(x,y)}
+var ways=hbWays(f),wait=false,nh=0,nv=0,x=gSL.call(e)||0,y=gST.call(e)||0;if(h||v)hbSet(f,0,0);
+for(var i=0;i<3;i++){var o=hbOver(f),mh=nh||(ways[0]&&o[0]>1?1:0),mv=nv||(ways[1]&&o[1]>1?1:0);
+if(mv&&!nv&&!v&&gSH.call(e)<=hbRoom-(mh?HB:0)&&!hbWaited(f)){mv=0;wait=true}
+if(mh===nh&&mv===nv)break;nh=mh;nv=mv;hbSet(f,nh,nv)}
+if(!wait)f._hbT=0;if((gSL.call(e)||0)!==x||(gST.call(e)||0)!==y){f._exp=y;hbGo(f,x,y)}
 if(nh&&f._hbBack===undefined)f._hbBack=hbBack(f);f._hbSig=wait?null:sig();return nh!==h||nv!==v}catch(x){return false}}
+// 150 ms since the page on screen was first asked about (asked again once they are over)
+function hbWaited(f){if(f!==cur)return false;var t=performance.now();if(!f._hbT)f._hbT=t||1;var left=150-(t-f._hbT);if(left<=0){hbRoom=window.innerHeight;return true}
+if(!f._hbA){f._hbA=1;setTimeout(function(){f._hbA=0;hbSoon()},left+10)}return false}
+// (at once, whatever `scroll-behavior` the message has)
+function hbGo(f,x,y){f.contentWindow.scrollTo({left:x,top:y,behavior:'instant'})}
 // the page runs to the left of where it starts (right to left): whether it scrolls below 0, as the
 // root's and the body's directions may differ
-function hbBack(f){var d=f.contentDocument,e=gDE.call(d),x=gSL.call(e)||0,y=gST.call(e)||0,w=f.contentWindow;if(x)return x<0;
-if(gCS(e).direction!=='rtl'&&gCS(gBody.call(d)).direction!=='rtl')return false;f._exp=y;w.scrollTo(-1,y);var on=gSL.call(e)<0;w.scrollTo(x,y);return on}
+function hbBack(f){var d=f.contentDocument,e=gDE.call(d),x=gSL.call(e)||0,y=gST.call(e)||0;if(x)return x<0;
+if(gCS(e).direction!=='rtl'&&gCS(gBody.call(d)).direction!=='rtl')return false;f._exp=y;hbGo(f,-1,y);var on=gSL.call(e)<0;hbGo(f,x,y);return on}
 // CSS px for one unit of a wheel event (Servo's pixels are the screen's)
 function wheelPx(e){return e.deltaMode===1?40:e.deltaMode===2?400:1/(window.devicePixelRatio||1)}
 function hbHide(){hbEnd();if(hb)hb.forEach(function(b){b.hot=false;b.s.style.display='none';b.s.style.opacity=''})}
@@ -301,7 +304,7 @@ function hbAt(f,v){var d=f.contentDocument,e=gDE.call(d),n=(v?gCH:gCW).call(e),a
 rtl=!v&&!!f._hbBack,len=Math.min(n,Math.max(28,Math.round(n*n/all)));
 return {n:n,max:max,rtl:rtl,p:Math.min(max,Math.max(0,rtl?max+x:x)),len:len,room:n-len}}
 function hbTo(f,v,a,p){var e=gDE.call(f.contentDocument);p=Math.min(a.max,Math.max(0,p));
-f.contentWindow.scrollTo(v?gSL.call(e)||0:a.rtl?p-a.max:p,v?p:gST.call(e)||0);noteEng(f);hbPlace()}
+hbGo(f,v?gSL.call(e)||0:a.rtl?p-a.max:p,v?p:gST.call(e)||0);noteEng(f);hbPlace()}
 function hbLook(b){var on=b.hot||hbDrag&&hbDrag.b===b,w=on?1:6;b.t.style.borderWidth=b.v?'0 3px 0 '+w+'px':w+'px 0 3px 0';
 b.t.style.backgroundColor='rgba('+hbRGB[b.dark?1:0]+','+(on?'.85':'.55')+')'}
 function hbEnd(){var g=hbDrag;hbDrag=null;if(hbCover)hbCover.style.display='none';if(g)hbLook(g.b)}
@@ -318,7 +321,7 @@ if(x>=a.n)return;if(x<l||x>=l+a.len){hbTo(f,v,a,a.p+(x<l?-1:1)*Math.max(a.n*.875
 hbDrag={f:f,b:b,x:x,p:a.p};document.body.appendChild(hbCover);hbCover.style.display='block';hbLook(b)}catch(x){}});
 // the wheel over the bar scrolls the message (up and down in a conversation is the reader's: wh)
 b.s.addEventListener('wheel',function(e){var f=cur;if(e.defaultPrevented||!f)return;e.preventDefault();var k=wheelPx(e);
-try{f.contentWindow.scrollBy(e.deltaX*k,e.deltaY*k)}catch(x){}},{passive:false});
+try{f.contentWindow.scrollBy({left:e.deltaX*k,top:conv?0:e.deltaY*k,behavior:'instant'})}catch(x){}},{passive:false});
 b.s.appendChild(b.t);document.body.appendChild(b.s);return b}
 function hbBuild(){hb=[hbMake(0),hbMake(1)];
 // over the whole view during a drag: the moves come here, not to the message under the pointer
@@ -2358,7 +2361,7 @@ mod gtk_post_tests {
         assert!(super::shell_html().contains("hbRGB=null,"));
         #[cfg(feature = "servo-reader")]
         {
-            let servo = super::servo_shell_html("n", false);
+            let servo = super::servo_shell_html(&crate::ui::webview::servo::token().unwrap(), false);
             assert!(servo.contains("frameRO=true,hbRGB=[\"138,138,138\",\"154,154,154\"],") && !servo.contains("hbRGB=null"));
         }
     }
