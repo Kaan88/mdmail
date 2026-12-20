@@ -520,6 +520,11 @@ Bulwark's issues. Most serious first.
 - **Bulwark 1.24 plugin sections (found in the review of #162, S):** a filter save in mdmail drops a `require`
   above the metadata and the section's `# END` line, so Bulwark no longer knows the section and the server may
   refuse the script (`parse`, `external_blocks`, `src/sieve.rs`). Traced on our side only.
+- **Small leftovers from the Neon review of #162 (traced only, S each):** `skip_if` (`src/sieve.rs`) does not skip
+  a `text:` string in an `if` test, so a hand-written rule with a brace inside one is cut in two on a save
+  (Bulwark 1.24 has the same); `vacation_include_of` reads an `include` line inside the auto-reply's own text
+  where no include block comes first; `post()` in `tools/upstream_watch.py` can cut a long issue inside a code
+  block, which then shows the hidden marker.
 - **Ideas from the same releases, picked by the owner (2026-12-20):** "Did you mean gmail.com?" for a misspelt
   mail domain; "You replied on ..." above an answered message; drag a message out as `.eml` (may need `winit`
   0.31, see `docs/CRATES-PLAN.md`); a reply marks the conversation's earlier unread mail read.
