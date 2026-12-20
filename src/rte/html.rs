@@ -1537,6 +1537,11 @@ pub(crate) fn reader_text(html: &str) -> String {
         }
     }
 
+    fn new_line(out: &mut String) {
+        let text = out.trim_end_matches([' ', '\t']);
+        if !text.is_empty() && !text.ends_with('\n') { out.push('\n'); }
+    }
+
     let mut out = String::new();
     let mut link = None;
     for token in tokenize(html) {
@@ -1548,7 +1553,10 @@ pub(crate) fn reader_text(html: &str) -> String {
                     .map(|url| (out.len(), url.to_owned()));
             }
             Tok::Close(name) if name == "a" => finish_link(&mut out, link.take()),
-            Tok::Open { name, .. } if matches!(name.as_str(), "br" | "li") => out.push('\n'),
+            Tok::Open { name, .. } if name == "br" => out.push('\n'),
+            // a block starts a line of its own, also after loose text ("Hello<div>World</div>")
+            Tok::Open { name, .. } | Tok::Close(name) if matches!(name.as_str(), "li" | "ul" | "ol") => new_line(&mut out),
+            Tok::Open { name, .. } if matches!(name.as_str(), "p" | "div" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "pre") => new_line(&mut out),
             Tok::Close(name) if matches!(name.as_str(), "p" | "div" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => out.push('\n'),
             _ => {}
         }

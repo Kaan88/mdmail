@@ -57,9 +57,11 @@ pub fn method_from_ics(raw: &str) -> Method {
     Method::Unknown
 }
 
-fn norm_addr(v: &str) -> String {
+/// An address as it is compared: without mailto:, lowercased. It can be any text an outside
+/// organizer wrote, also one with a letter of several bytes where the prefix would end.
+pub(crate) fn norm_addr(v: &str) -> String {
     let v = v.trim();
-    let v = if v.len() >= 7 && v[..7].eq_ignore_ascii_case("mailto:") { &v[7..] } else { v };
+    let v = if v.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("mailto:")) { &v[7..] } else { v };
     v.to_lowercase()
 }
 

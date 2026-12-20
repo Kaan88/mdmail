@@ -604,7 +604,7 @@ fn expand_in_budget(events: &[Value], people: &[Value], cp: &CalPrefs, from: Nai
             continue;
         }
         let all_day = e["showWithoutTime"] == true;
-        let zone = recurrence::event_zone(e["start"].as_str(), e["timeZone"].as_str(), all_day);
+        let zone = if all_day { None } else { e["timeZone"].as_str().filter(|z| !z.is_empty()) };
         // the window on the event's own clock, a day wider for zones far from the user's
         let (zf, zt) = (recurrence::local_to_zone(f, zone) - Duration::days(1), recurrence::local_to_zone(t, zone) + Duration::days(1));
         let id = e["id"].as_str().unwrap_or("").to_string();
@@ -1196,11 +1196,7 @@ pub fn set_call(c: &Client, method: &str, args: Value) -> Result<(), String> {
 pub fn participation_in(e: &Value, mine: &[String]) -> Option<(String, String)> {
     let ps = e["participants"].as_object()?;
     let lower: Vec<String> = mine.iter().map(|m| m.trim().to_lowercase()).collect();
-    let strip = |s: &str| {
-        let s = s.trim();
-        let s = if s.len() >= 7 && s[..7].eq_ignore_ascii_case("mailto:") { &s[7..] } else { s };
-        s.to_lowercase()
-    };
+    let strip = crate::invite::norm_addr;
     let matches = |p: &Value, addr: &str| {
         p["email"].as_str().is_some_and(|e| strip(e) == addr)
             || p["calendarAddress"].as_str().is_some_and(|e| strip(e) == addr)
@@ -1758,6 +1754,13 @@ mod glance_tests {
         // When none answered, the address earlier in `mine` wins (even if listed later in the map).
         let mut open = ev;
         open["participants"]["b_me"]["participationStatus"] = json!("needs-action");
+        // an address whose seventh byte is inside a letter (it crashed here), with and without mailto:
+        for address in ["info@müller.example", "MAILTO:info@müller.example"] {
+            let guest = json!({"participants": {"g": {"email": address, "roles": {"attendee": true}}}});
+            assert_eq!(participation_in(&guest, &mine), None);
+            assert_eq!(participation_in(&guest, &["info@müller.example".into()]), Some(("g".into(), "needs-action".into())));
+            assert_eq!(crate::invite::my_participant(&guest, &["info@müller.example".into()]), Some(("g".into(), "needs-action".into())));
+        }
         assert_eq!(participation_in(&open, &["me@example.com".into(), "team@example.com".into()]), Some(("b_me".into(), "needs-action".into())));
         assert_eq!(participation_in(&open, &["team@example.com".into(), "me@example.com".into()]), Some(("a_team".into(), "needs-action".into())));
     }

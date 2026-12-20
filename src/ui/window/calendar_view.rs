@@ -414,7 +414,9 @@ fn plan_save_for(master: &Value, rid: &str, data: &serde_json::Map<String, Value
 fn run_save(c: &jmap::Client, out: &Out, master: Option<&Value>, scope: i32) -> Result<usize, String> {
     let mut form = out.form.clone();
     // Stalwart only sends invitations when the organizer is an address of the calendar's owner (#2158).
-    if form.organizer_on_behalf.is_none() && form.organizer && !form.attendees.is_empty() {
+    // Asked here also when the account's name is an address: only the server tells a group, for
+    // which nobody is named as the sender.
+    if form.organizer && !form.attendees.is_empty() {
         let (acc, _) = calendar::server_ref(c, &form.calendar);
         if acc != c.account_for(calendar::CAL) {
             if let Some(owner) = cal_editor::fetch_account_owner(c, &acc) {
@@ -4904,6 +4906,26 @@ mod tests {
         assert_eq!(org["email"], "alice@barbican.test");
         assert_eq!(org["sentBy"], "mailto:bob@barbican.test");
 
+        // A group named by its address organizes as itself: no delegate is written.
+        let group_captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let group_log = group_captured.clone();
+        let group_fake = jmap::Client::fake("https://mx.test", "bob-acc", &[calendar::CAL, "urn:ietf:params:jmap:principals"], move |calls| {
+            group_log.lock().unwrap().push(calls.clone());
+            let body = if calls[0][0] == "Principal/get" {
+                json!({"list": [{"id": "team-acc", "type": "group", "name": "team@barbican.test", "description": "Team", "email": "team@barbican.test"}]})
+            } else { json!({"created": {"e": {"id": "ev3"}}}) };
+            Ok(vec![json!([calls[0][0], body, calls[0][2]])])
+        });
+        let team_cal = json!({"id": "team-acc~c-team", "_acc": "team-acc", "_rid": "c-team", "_shared": true, "_owner": "team@barbican.test", "name": "Team", "myRights": rights});
+        let mut group_ed = Editor::new_event(start, end, false, &[own_cal.clone(), team_cal], me.clone(), "Etc/UTC".into(), Some("team-acc~c-team"));
+        group_ed.set_title("Team meeting");
+        group_ed.add_guest_text("carol@barbican.test").unwrap();
+        run_save(&group_fake, &group_ed.save_out().unwrap(), None, 0).unwrap();
+        let group_calls = group_captured.lock().unwrap();
+        let team = &group_calls.last().unwrap()[0][1]["create"]["e"];
+        assert_eq!(team["organizerCalendarAddress"], "mailto:team@barbican.test");
+        assert!(team["participants"].as_object().unwrap().values().all(|p| p.get("sentBy").is_none()));
+
         // Own calendar: no Principal/get call, organized by bob with no sentBy.
         let own_captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let own_log = own_captured.clone();
@@ -5070,6 +5092,8 @@ mod tests {
         eprintln!("NEW ORGANIZER (mdmail run_save): stored in alice's cal: uid={created_uid}, organizerCalendarAddress={}, isOrigin={}, participants={}",
             created["organizerCalendarAddress"], created["isOrigin"], created["participants"]);
         assert_eq!(created["organizerCalendarAddress"].as_str().map(|s| s.to_lowercase()), Some("mailto:alice@barbican.test".into()));
+        assert_eq!(created["isOrigin"], true);
+        assert!(cal_editor::user_organizes(created, &cal_editor::me(&bob)), "Bob can change it later and tell the guests");
 
         // Wait for the iTIP invitation email to arrive in Bob's mailbox and check its organizer.
         let mut invite_email: Option<Value> = None;

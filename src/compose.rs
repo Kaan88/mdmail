@@ -678,11 +678,10 @@ pub(crate) fn reply_all_recipients_in(m: &Value, me: &str, mine: &[String], shar
         let is_shared = |e: &str| matches_address_or_base(e, shared, &delim);
         let own = own_in(m, me, mine);
         let is_own = |e: &str| is_shared(e) || own.iter().any(|o| matches_address_or_base(e, o, &delim));
-        let self_sent = m["from"].as_array().is_some_and(|a| a.iter().any(|x| x["email"].as_str().is_some_and(is_shared)));
-        let ext_reply_to = m["replyTo"].as_array().is_some_and(|a| a.iter().any(|x| x["email"].as_str().is_some_and(|e| !e.is_empty() && !is_own(e))));
+        let self_sent = sent_by_me_in(m, me, mine, Some(shared));
         let mut to: Vec<(String, String)> = vec![];
         let mut cc: Vec<(String, String)> = vec![];
-        if self_sent && !ext_reply_to {
+        if self_sent {
             // Sent by the shared mailbox (Bulwark #2194): answer its recipients, dropping only the
             // mailbox itself so mail from the mailbox to the user's personal address keeps them.
             for x in m["to"].as_array().cloned().unwrap_or_default() {
@@ -714,7 +713,7 @@ pub(crate) fn reply_all_recipients_in(m: &Value, me: &str, mine: &[String], shar
     }
     let own = own_in(m, me, mine);
     let mine_addr = |e: &str| own.iter().any(|o| o == &e.trim().to_lowercase());
-    let self_sent = m["from"].as_array().is_some_and(|a| a.iter().any(|x| x["email"].as_str().is_some_and(|e| !e.is_empty() && mine_addr(e))));
+    let self_sent = sent_by_me(m, me, mine);
     let mut to: Vec<(String, String)> = vec![];
     let mut cc: Vec<(String, String)> = vec![];
     if !self_sent {
@@ -728,14 +727,17 @@ pub(crate) fn reply_all_recipients_in(m: &Value, me: &str, mine: &[String], shar
         let e = x["email"].as_str().unwrap_or("");
         if !e.is_empty() && !mine_addr(e) && !seen(&to, e) { to.push(pair(&x)); }
     }
-    // Self-sent mail addressed only to another of our own identities (e.g. me@ -> info@ in
-    // personal Sent, Bulwark #2194): keep those recipients rather than opening with an empty To.
+    // Mail between two of our own addresses: the copy in Sent (me@ -> info@, Bulwark #2194) is
+    // answered to its recipients; one delivered here (a colleague writing as info@) to its sender.
     if self_sent && to.is_empty() {
-        let is_sender = |e: &str| m["from"].as_array().is_some_and(|a| a.iter().any(|x|
-            x["email"].as_str().is_some_and(|f| f.trim().eq_ignore_ascii_case(e.trim()))));
-        for x in m["to"].as_array().cloned().unwrap_or_default() {
+        let delivered = trusted_delivery(m);
+        let (list, own_end) = match &delivered {
+            Some(at) => (&m["from"], vec![at.clone()]),
+            None => (&m["to"], m["from"].as_array().map(|a| a.iter().filter_map(|x| x["email"].as_str().map(|e| e.trim().to_lowercase())).collect()).unwrap_or_default()),
+        };
+        for x in list.as_array().cloned().unwrap_or_default() {
             let e = x["email"].as_str().unwrap_or("");
-            if !e.is_empty() && !is_sender(e) && !seen(&to, e) { to.push(pair(&x)); }
+            if !e.is_empty() && !own_end.contains(&e.trim().to_lowercase()) && !seen(&to, e) { to.push(pair(&x)); }
         }
     }
     for x in m["cc"].as_array().cloned().unwrap_or_default() {
@@ -776,6 +778,14 @@ fn own_in(m: &Value, me: &str, mine: &[String]) -> Vec<String> {
     own
 }
 
+/// Whether `m` came in asking for answers at someone else's address, as a website's contact form
+/// does (From the site's own address, Reply-To the visitor). The user's own sent copy does not
+/// count: an identity's Reply-To can be another address of theirs.
+fn delivered_for_other_reply_to(m: &Value, is_own: impl Fn(&str) -> bool) -> bool {
+    trusted_delivery(m).is_some()
+        && m["replyTo"].as_array().is_some_and(|a| a.iter().any(|x| x["email"].as_str().is_some_and(|e| !e.trim().is_empty() && !is_own(e))))
+}
+
 /// Whether the user (or, in a shared mailbox, that mailbox) sent `m` themselves.
 fn sent_by_me_in(m: &Value, me: &str, mine: &[String], shared_mailbox: Option<&str>) -> bool {
     if let Some(shared) = shared_mailbox.map(str::trim).filter(|s| s.contains('@')) {
@@ -783,8 +793,7 @@ fn sent_by_me_in(m: &Value, me: &str, mine: &[String], shared_mailbox: Option<&s
         let is_shared = |e: &str| matches_address_or_base(e, shared, &delim);
         let own = own_in(m, me, mine);
         let is_own = |e: &str| is_shared(e) || own.iter().any(|o| matches_address_or_base(e, o, &delim));
-        let ext_reply_to = m["replyTo"].as_array().is_some_and(|a| a.iter().any(|x| x["email"].as_str().is_some_and(|e| !e.is_empty() && !is_own(e))));
-        return !ext_reply_to && m["from"].as_array().is_some_and(|a| a.iter().any(|x| x["email"].as_str().is_some_and(is_shared)));
+        return !delivered_for_other_reply_to(m, is_own) && m["from"].as_array().is_some_and(|a| a.iter().any(|x| x["email"].as_str().is_some_and(is_shared)));
     }
     sent_by_me(m, me, mine)
 }
@@ -792,7 +801,8 @@ fn sent_by_me_in(m: &Value, me: &str, mine: &[String], shared_mailbox: Option<&s
 /// Whether the user sent `m` themselves (Reply and Reply all then answer its recipients).
 fn sent_by_me(m: &Value, me: &str, mine: &[String]) -> bool {
     let own = own_in(m, me, mine);
-    m["from"].as_array().is_some_and(|a| a.iter().any(|x| x["email"].as_str().is_some_and(|e| !e.is_empty() && own.iter().any(|o| o.eq_ignore_ascii_case(e.trim())))))
+    let is_own = |e: &str| !e.is_empty() && own.iter().any(|o| o.eq_ignore_ascii_case(e.trim()));
+    !delivered_for_other_reply_to(m, is_own) && m["from"].as_array().is_some_and(|a| a.iter().any(|x| x["email"].as_str().is_some_and(is_own)))
 }
 
 /// Addresses in Delivered-To and the like (Bulwark deliveryAddresses), in header priority: they
@@ -3201,6 +3211,31 @@ line two"), "{t:?}");
         let (to, cc) = reply_all_recipients(&m, "me@x.test", &[]);
         assert_eq!(to.iter().map(|(_, e)| e.as_str()).collect::<Vec<_>>(), ["list@x.test", "b@x.test"]);
         assert_eq!(cc.iter().map(|(_, e)| e.as_str()).collect::<Vec<_>>(), ["c@x.test"]);
+    }
+
+    /// Mail from one of the user's own addresses that was delivered here is not their own sent copy:
+    /// the answer goes to whoever wrote it, never back to the user.
+    #[test]
+    fn mail_from_an_own_address_that_came_in_is_answered_to_its_writer() {
+        let (me, info) = ("me@example.com", "info@example.com");
+        let mine = vec![me.to_string(), info.to_string()];
+        let both = |m: &Value| [ComposeKind::Reply, ComposeKind::ReplyAll].map(|k| start(k, Some(m), me, &mine).to);
+        let came_in = json!([{"name": "Delivered-To", "value": me}]);
+        // a colleague writes as info@
+        let m = json!({"from": [{"email": info}], "to": [{"email": me}], "headers": came_in});
+        assert_eq!(both(&m), [info, info]);
+        // a website's contact form: the visitor gets the answer
+        let m = json!({"from": [{"email": info}], "to": [{"email": me}], "replyTo": [{"email": "visitor@other.test"}], "headers": came_in});
+        assert_eq!(both(&m), ["visitor@other.test", "visitor@other.test"]);
+        // the same form read in the shared mailbox
+        let o = start_for_login_in(ComposeKind::Reply, Some(&m), me, &mine, me, Some(info));
+        assert_eq!(o.to, "visitor@other.test");
+        // the user's own sent copy, from an address with a Reply-To: still its recipients
+        let m = json!({"from": [{"email": me}], "to": [{"email": "ann@other.test"}], "replyTo": [{"email": "me@elsewhere.test"}]});
+        assert_eq!(both(&m), ["ann@other.test", "ann@other.test"]);
+        // a note to oneself has nobody else to answer
+        let m = json!({"from": [{"email": me}], "to": [{"email": me}], "headers": came_in});
+        assert_eq!(both(&m), ["", ""]);
     }
 
     #[test]

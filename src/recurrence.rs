@@ -93,17 +93,6 @@ pub fn elapsed_duration_string(secs: i64) -> String {
 
 pub fn tz_of(name: &str) -> Option<chrono_tz::Tz> { name.parse::<chrono_tz::Tz>().ok() }
 
-/// Effective time zone of an event: its `timeZone`, or `Etc/UTC` when a timed `start` still
-/// carries a trailing `Z` (bulwarkmail/desktop#14). All-day and floating events return `None`.
-pub fn event_zone<'a>(start: Option<&str>, time_zone: Option<&'a str>, all_day: bool) -> Option<&'a str> {
-    if all_day { return None; }
-    match time_zone.filter(|z| !z.is_empty()) {
-        Some(z) => Some(z),
-        None if start.is_some_and(|s| s.trim().ends_with(['Z', 'z'])) => Some("Etc/UTC"),
-        None => None,
-    }
-}
-
 /// A wall clock in `zone` (None or unknown: floating) as the user's local wall clock.
 pub fn zone_to_local(wall: NaiveDateTime, zone: Option<&str>) -> NaiveDateTime {
     let Some(z) = zone.and_then(tz_of) else { return wall };
@@ -500,8 +489,7 @@ fn event_occurrence(e: &Value, seed: NaiveDateTime, rid: Option<NaiveDateTime>, 
     let default = if all_day { Duration::days(1) } else { Duration::hours(1) };
     let dur = raw.and_then(duration_secs).and_then(Duration::try_seconds).unwrap_or(default);
     let dur = if all_day && dur <= Duration::zero() { default } else { dur.max(Duration::zero()) };
-    let raw_start = patch.and_then(|p| p["start"].as_str()).or_else(|| e["start"].as_str());
-    let zone = event_zone(raw_start, get("timeZone").as_str(), all_day).filter(|z| tz_of(z).is_some());
+    let zone = get("timeZone").as_str().filter(|z| !all_day && tz_of(z).is_some());
     let (end, utc_span) = if let Some(zone) = zone {
         // JSCalendar adds weeks/days on the wall clock and hours/minutes/seconds as elapsed time.
         let days = raw.filter(|s| duration_secs(s).is_some_and(|n| n > 0))
@@ -556,7 +544,7 @@ fn collect_occurrences(e: &Value, from: NaiveDateTime, to: NaiveDateTime, limit:
     if rules.is_empty() && excluded.is_empty() && overrides.is_empty() {
         return (event_occurrence(e, start, None, None).filter(overlap).into_iter().collect(), limited);
     }
-    let pad = if event_zone(e["start"].as_str(), e["timeZone"].as_str(), e["showWithoutTime"] == true).is_some() && dur > Duration::zero() { Duration::days(1) } else { Duration::zero() };
+    let pad = if e["timeZone"].is_string() && dur > Duration::zero() { Duration::days(1) } else { Duration::zero() };
     let lower = from.checked_sub_signed(dur).and_then(|d| d.checked_sub_signed(pad)).unwrap_or(NaiveDateTime::MIN);
     let expand = |rule: &Value, seed| {
         let (starts, bounded) = bounded_rule_starts(start, &Rule::parse(rule), lower, to, limit, seed, deadline);
@@ -790,19 +778,5 @@ mod tests {
         assert_eq!(zone_to_local(wall, None), wall);
         assert!(search_zones("new york", 5).contains(&"America/New_York".to_string()));
         assert_eq!(search_zones("berlin", 5)[0], "Europe/Berlin");
-    }
-
-    #[test]
-    fn start_ending_in_z_without_time_zone_is_treated_as_utc() {
-        let utc_ev = json!({"start": "2026-12-26T00:00:00Z", "duration": "PT1H"});
-        let occ = occurrence_at(&utc_ev, None).unwrap();
-        let expected_start = dt("2026-12-26T00:00:00").and_utc().timestamp_millis();
-        let expected_end = dt("2026-12-26T01:00:00").and_utc().timestamp_millis();
-        assert_eq!(occ.utc_span, Some((expected_start, expected_end)));
-        // Floating (no Z, no zone) and all-day events stay floating.
-        let floating = json!({"start": "2026-12-26T00:00:00", "duration": "PT1H"});
-        assert_eq!(occurrence_at(&floating, None).unwrap().utc_span, None);
-        let all_day = json!({"start": "2026-12-26T00:00:00Z", "duration": "P1D", "showWithoutTime": true});
-        assert_eq!(occurrence_at(&all_day, None).unwrap().utc_span, None);
     }
 }

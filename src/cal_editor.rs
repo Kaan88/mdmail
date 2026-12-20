@@ -570,17 +570,17 @@ pub fn meeting_link_of(e: &Value) -> String {
     e["virtualLocations"].as_object().and_then(|o| o.values().find_map(|l| l["uri"].as_str().filter(|u| !u.is_empty()))).unwrap_or("").to_string()
 }
 
-/// An event's description as the editor shows it (HTML as its text).
+/// An event's or task's description as the editor shows it: HTML as its text, links with their
+/// address, since an edit saves this text in its place. A description that says it is plain is never
+/// read as HTML, nor a task's that does not say; an event's is when it looks like HTML (calendars
+/// import Google's that way).
 pub fn description_text(e: &Value) -> String {
     let d = e["description"].as_str().unwrap_or("");
-    if e["descriptionContentType"].as_str().is_some_and(|t| t.contains("html")) || (d.contains("</") && d.contains('>')) {
-        let mut out = String::new();
-        let mut tag = false;
-        for ch in d.replace("<br>", "\n").replace("<br/>", "\n").replace("</p>", "\n").chars() {
-            match ch { '<' => tag = true, '>' => tag = false, c if !tag => out.push(c), _ => {} }
-        }
-        out.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").trim().to_string()
-    } else { d.to_string() }
+    let html = match e["descriptionContentType"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => t.to_ascii_lowercase().contains("html"),
+        None => !calendar::is_task(e) && d.contains("</") && d.contains('>'),
+    };
+    if html { crate::rte::html::reader_text(d) } else { d.to_string() }
 }
 
 // ---------------- series edits (Bulwark lib/recurrence-scope-edit.ts) ----------------
