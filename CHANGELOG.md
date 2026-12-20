@@ -7,7 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-Replies go to the right person in shared mailboxes and when mail comes from one of your own addresses; guests get their invitation when you add a meeting to someone else's calendar; a long folder keeps loading after you empty the list; and contact search looks at company, title, phone and address.
+Replies go to the right person in shared mailboxes and when mail comes from one of your own addresses; guests get their invitation when you add a meeting to someone else's calendar; a long folder keeps loading after you empty the list; contact search looks at company, title, phone and address; and text pasted from Word, Google Docs and web pages keeps its formatting.
 
 - Reply: in a shared mailbox, a reply goes to the person who wrote instead of to the mailbox itself, and the message you answered there is marked as answered.
 - Reply: mail someone else sent from one of your own addresses, such as a colleague writing as info@, is answered to that address and sent from the one it reached; a message from your website's contact form is answered to the visitor. Both used to open with nobody in To.
@@ -21,6 +21,7 @@ Replies go to the right person in shared mailboxes and when mail comes from one 
 - Calendar: an invitation to an address with a letter such as ü near its start can't close mdmail.
 - Tasks and events: notes written as formatted text, as Outlook does, show as text with their links and line breaks instead of raw tags, and editing them saves plain text.
 - Contacts: search also looks at company, department, job title, phone numbers and postal addresses. Trusted senders no longer fill up All contacts or show under Duplicates, and can't be merged away.
+- Composer: text pasted from Word, Google Docs and web pages keeps its headings, lists with their numbers, tables, links, code blocks and colours in the formatted editor. Numbers Word makes itself, as in contract clauses, footnotes and table cells, come along as text. Text colours from a dark page that could not be read on white are left out, and in dark mode mdmail shows pasted colours so that you can read them; the mail you send keeps the original ones.
 - Settings: signatures may be longer than about 2,000 characters. Your server decides; when it refuses one, mdmail says so and keeps what you typed.
 - Settings: Out of office says when the automatic reply has ended or has not started yet.
 - Filters: the text in a rule is always saved on one line.
