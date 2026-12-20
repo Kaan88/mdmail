@@ -384,6 +384,8 @@ fn verify_security(alice: &jmap::Client, bob: &jmap::Client) {
     security::button(&mut bob_cache.lock().unwrap().sec, &format!("enc.pick:{id}"));
     assert_eq!(bob_cache.lock().unwrap().sec.enc_pick.as_deref(), Some(id.as_str()));
     press_security(bob, &bob_cache, "enc.enable");
+    security::load(bob, &bob_cache).unwrap();
+    assert!(bob_cache.lock().unwrap().sec.encryption.enabled());
     alice.send(BOB, "fixture encryption delivery", "Bob-only encryption review", None).unwrap();
     let message = wait_mail(bob, "inbox", "fixture encryption delivery");
     let download = |message: &Value| bob.download(message["blobId"].as_str().unwrap(), "review.eml", "message/rfc822").unwrap();
