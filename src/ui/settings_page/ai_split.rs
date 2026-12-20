@@ -22,7 +22,7 @@ pub(super) struct Split {
     hover: Option<Hit>,
     list: Rect,
     /// The Connections card: the list's viewport and Add connection, inside its outline.
-    card: Rect,
+    pub(super) card: Rect,
     /// Where the Connections heading was painted (its line).
     pub(super) heading: Rect,
     list_content: f32,

@@ -4558,11 +4558,10 @@ impl Page {
             pal
         };
         self.layout_ai_split(body.w, m.text_scale);
-        // AI Assistant's Save, under its form: the strip is kept here, the button placed once
-        // the form's column is known (below)
+        // AI Assistant's Save, under its form: its room is kept here, the button placed once
+        // the form is laid out (below)
         let ai_footer = (self.tab_id() == crate::settings::page::AI).then(|| {
             body.h = (body.h - AI_FOOTER).max(0.0);
-            p.fill(Rect::new(page.x, body.bottom(), page.w, 1.0), pal.line);
             (body.x, body.bottom())
         });
         if self.ai_split.wide {
@@ -4590,7 +4589,6 @@ impl Page {
             self.fit_text_fields = fit_text_fields;
             if calendar { self.calendar_decorate(); }
         }
-        if let Some((left, top)) = ai_footer { self.draw_ai_save(p, pal, m, body, left, top); }
         // the switches' knobs, the chosen segments, hover fills, the scrollbar and the open menu's rows
         // move by the toolkit's own motion (`Form::draw_animated`)
         // named by the page and the filter: another page's rows at the same index start at rest
@@ -4681,6 +4679,13 @@ impl Page {
         let row = self.focused_text_row().map_or(Rect::default(), |r| super::caret::clip(r, body));
         let caret_on = super::caret::on(want, self.window_rect(row));
         if calendar { self.calendar_focus(p, body); }
+        // Save stands right under the form's last box. Only a form longer than the page has it in a
+        // strip of its own at the page's bottom, always in reach.
+        let ai_under = ai_footer.and_then(|_| self.ai_form_end(p, body));
+        if let Some((left, top)) = ai_footer.filter(|_| ai_under.is_none()) {
+            p.fill(Rect::new(page.x, top, page.w, 1.0), pal.line);
+            self.draw_ai_save(p, pal, m, body, left, top);
+        }
         if !self.wrapped.is_empty() {
             // Section-level wrapped descriptions sit outside the toolkit's card fills. Paint them
             // before the form so any open dropdown paints over them as usual.
@@ -4700,6 +4705,10 @@ impl Page {
         // itself (`registry`: the filter editor's ×, cards over their rows); then its rows'
         // Advanced tags
         self.draw_clear_of_popup(p, body, |p, area| self.draw_section_headings(p, pal, area));
+        if let Some(top) = ai_under {
+            let under = Rect::new(body.x, body.y, body.w, body.h + AI_FOOTER);
+            self.draw_clear_of_popup_mut(p, under, |page, p, _| page.draw_ai_save(p, pal, m, body, body.x, top));
+        }
         let mut cx = registry::DrawCx { body, m, caret: lines_caret, filter_editor, anim: &mut *anim };
         (self.spec().draw)(self, p, pal, &mut cx);
         self.draw_clear_of_popup(p, body, |p, area| self.draw_row_tags(p, pal, area));
@@ -4753,8 +4762,18 @@ impl Page {
             && !(self.tab_id() == settings::page::VACATION && vacation::draws_own_help(row))
     }
 
-    /// AI Assistant's Save in the strip under its form (`top` its line, `left` the page body's
-    /// edge): the primary button at the right of the form's column, where every form's commit
+    /// Where AI Assistant's form ends, when all of it shows; none while it has to scroll. Beside
+    /// the connections' list, the lower of the two (an empty form, or a list longer than it).
+    fn ai_form_end(&mut self, p: &mut Painter, body: Rect) -> Option<f32> {
+        self.form.layout(p, body);
+        let end = (0..self.form.rows().len()).map(|i| self.form.rect_of_row(i).bottom()).fold(body.y, f32::max) + 1.0;
+        let list = if self.ai_split.wide && self.ai_view.tab == ai::Tab::Connections { self.ai_split.card.bottom() } else { 0.0 };
+        let end = end.max(list);
+        (self.form.scroll() <= 0.0 && end <= body.bottom()).then_some(end)
+    }
+
+    /// AI Assistant's Save under its form (`top` the form's end or its strip's line, `left` where
+    /// its words may start): the primary button at the right of the form's column, where every form's commit
     /// is (`footer`), its words on how the save went to its left, never past the strip's start.
     fn draw_ai_save(&mut self, p: &mut Painter, pal: &Palette, m: &Metrics, body: Rect, left: f32, top: f32) {
         let w = button::width(p, "Save", button::Kind::Primary).max(72.0).round();

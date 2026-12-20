@@ -294,8 +294,8 @@ pub fn fill(p: &mut Painter, k: u64, r: Rect, radius: f32, hover: Rgb, press: Rg
 /// control whose rest look is itself a fill (Compose's accent, a selected row).
 pub fn tint(k: u64, r: Rect, rest: Rgb, hover: Rgb, press: Rgb, ix: Ix) -> Rgb {
     let (th, tp) = hover_press(k, r, ix);
-    let mix = crate::ui::states::mix;
-    mix(press, mix(hover, rest, th), tp)
+    let mix = mdshared_ui::gfx::mix;
+    mix(mix(rest, hover, th), press, tp)
 }
 
 /// A navigation button's or toolbar button's hover fill (the rail, the reader's tools, a tree
