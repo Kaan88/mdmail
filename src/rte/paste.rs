@@ -4322,33 +4322,40 @@ second</code></p>
     #[test]
     fn two_thousand_row_excel_paste_stays_fast() {
         let _rich = crate::compose::RichEditorScope::enabled();
-        let rows = 2000usize;
         let cols = 50usize;
         let head = "<head><style><!--td{border:none;}.xl65{background:#4472C4;color:white;font-weight:700;}.xl66{border-bottom:.5pt solid #d9d9d9;}--></style></head>";
-        let mut frag = String::with_capacity(rows * cols * 24 + 2048);
-        frag.push_str("<col width=80 span=50>");
-        for r in 0..rows {
-            frag.push_str("<tr>");
-            let cls = if r == 0 { " class=xl65" } else { " class=xl66" };
-            for c in 0..cols {
-                frag.push_str("<td");
-                frag.push_str(cls);
-                frag.push('>');
-                frag.push_str(if c == 0 { "A" } else { "1" });
-                frag.push_str("</td>");
+        let paste = |rows: usize| {
+            let mut frag = String::with_capacity(rows * cols * 24 + 2048);
+            frag.push_str("<col width=80 span=50>");
+            for r in 0..rows {
+                frag.push_str("<tr>");
+                let cls = if r == 0 { " class=xl65" } else { " class=xl66" };
+                for c in 0..cols {
+                    frag.push_str("<td");
+                    frag.push_str(cls);
+                    frag.push('>');
+                    frag.push_str(if c == 0 { "A" } else { "1" });
+                    frag.push_str("</td>");
+                }
+                frag.push_str("</tr>");
             }
-            frag.push_str("</tr>");
-        }
-        let cf = make_cf_html(head, &frag);
-        let t0 = std::time::Instant::now();
-        let (cleaned, excel) = clean_for_import(&cf);
-        let blocks = html::import(&cleaned);
+            let cf = make_cf_html(head, &frag);
+            let t0 = std::time::Instant::now();
+            let (cleaned, excel) = clean_for_import(&cf);
+            let blocks = html::import(&cleaned);
+            (t0.elapsed(), excel, blocks)
+        };
+        // time grows with the size, not faster: ten times the rows may take ten times as long, with
+        // room for noise, but not a hundred times (a fixed limit fails on slow shared CI machines)
+        let small = (0..2).map(|_| paste(200).0).min().unwrap();
+        let (big, excel, blocks) = paste(2000);
         assert!(excel);
-        assert_eq!(blocks.len(), rows * cols);
+        assert_eq!(blocks.len(), 2000 * cols);
         assert_eq!(blocks[0].kind.cell_width(), 80);
         assert_eq!(blocks[0].kind.cell_look().and_then(|l| l.bg), Some([0x44, 0x72, 0xc4]));
         assert_eq!(blocks[cols].kind.cell_look().and_then(|l| l.borders), Some([None, None, Some(Border { width: 1, color: [0xd9, 0xd9, 0xd9] }), None]));
-        assert!(t0.elapsed().as_secs() < 5, "2000x50 Excel paste took {:?}", t0.elapsed());
+        assert!(big < small * 30 + std::time::Duration::from_millis(500), "2000 rows took {big:?}, 200 rows {small:?}");
+        assert!(big.as_secs() < 60, "2000x50 Excel paste took {big:?}");
     }
 
     #[test]
