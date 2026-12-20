@@ -1556,6 +1556,17 @@ impl Composer {
         outcome == mdshared_ui::textarea::Outcome::Edited
     }
 
+    /// The probes' paste of a saved "HTML Format" copy (`RichBody::paste_clipboard_bytes`).
+    pub(super) fn paste_clipboard_bytes(&mut self, raw: &[u8]) -> &'static str {
+        let Some(body) = self.rich_body.as_mut() else { return "error no rich body" };
+        let result = body.paste_clipboard_bytes(raw);
+        self.sync_rich_preview();
+        self.show_rich_body_note();
+        result
+    }
+
+    pub(super) fn copied_html(&self) -> Option<String> { self.rich_body.as_ref()?.copied_html() }
+
     pub(super) fn take_pasted_image(&mut self) -> bool {
         self.rich_body.as_mut().is_some_and(|body| body.take_pasted_image())
     }

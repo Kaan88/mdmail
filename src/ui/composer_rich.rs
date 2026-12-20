@@ -1496,6 +1496,19 @@ impl RichBody {
         }).unwrap_or(Outcome::Taken)
     }
 
+    /// The probes' paste: `raw` is what "HTML Format" holds (a saved copy from Word, Excel or a
+    /// browser), taken the way `paste_clipboard` takes it, without touching the clipboard.
+    pub(super) fn paste_clipboard_bytes(&mut self, raw: &[u8]) -> &'static str {
+        match classify_cf_html(raw) {
+            ClipboardHtml::Ready(html) => if self.paste_html(&html) { "pasted" } else { "nothing to paste" },
+            ClipboardHtml::None => "no HTML",
+            ClipboardHtml::Oversized => "too large",
+        }
+    }
+
+    /// The probes' copy: the HTML a copy of the selection puts on the clipboard.
+    pub(super) fn copied_html(&self) -> Option<String> { self.clipboard_selection().map(|copy| copy.html) }
+
     pub(super) fn paste_html(&mut self, html: &str) -> bool {
         let (blocks, has_image) = clipboard_blocks(html);
         if paste_bytes(&blocks) > mdshared_ui::textarea::MAX_PASTE_BYTES {
@@ -2848,6 +2861,23 @@ mod tests {
         }
         assert!(styled.runs.iter().any(|r| r.text.contains("nearblack") && r.marks.color.as_deref() == Some("#222222")));
         assert!(styled.runs.iter().any(|r| r.text.contains("white") && r.marks.color.as_deref() == Some("#ffffff")));
+    }
+
+    /// Only on GitHub's machines: anywhere else it would replace what the user has copied.
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_clipboard_gives_back_the_whole_html() {
+        if std::env::var_os("GITHUB_ACTIONS").is_none() { return; }
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let mut body = RichBody::new(Doc::default());
+        assert!(body.paste_html("<h1>Müller</h1><p>Plain <b>bold</b></p><ul><li>One</li></ul>"));
+        let html = crate::rte::html::export(&body.editor.doc);
+        let mut clipboard = arboard::Clipboard::new().unwrap();
+        clipboard.set_html(html.as_str(), Some("plain")).unwrap();
+        let raw = crate::platform::with_clipboard_html(|raw| String::from_utf8(raw.to_vec()).unwrap()).expect("HTML Format");
+        assert!(raw.contains("StartFragment:") && raw.contains(&html), "{raw}");
+        let ClipboardHtml::Ready(read) = read_clipboard_html(&mut clipboard) else { panic!("no HTML read") };
+        assert_eq!(clipboard_blocks(&read), clipboard_blocks(&html));
     }
 
     #[test]
