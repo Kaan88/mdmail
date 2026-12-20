@@ -2192,23 +2192,37 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    /// Rows folded into similar-emails groups can leave a list shorter than its window: nothing
-    /// scrolls, so the wheel never asks for the next page. While all the rows fit, the next page
-    /// is asked for here, once per loaded length of this list (a page that brings nothing new does
-    /// not ask again).
-    fn more_if_short(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.view != RailItem::Mail || !self.list_shown() || !self.mlist.fits() || !mail::has_more() || mail::list_loading() { return; }
-        let at = (mail::list_generation(), mail::list_counts().1);
-        if self.rx.auto_more_at == Some(at) { return; }
-        self.rx.auto_more_at = Some(at);
-        self.more_if_near_end(cx);
+    /// Whether the list is ready to ask for its next page (near the end, or emptied while more
+    /// remains on the server) and `mail::start_more` gives one.
+    fn start_more_if_needed(&mut self) -> Option<mail::MoreLoad> {
+        if !(self.mlist.near_end() || self.mlist.rows.is_empty()) || !mail::has_more() || mail::list_loading() { return None; }
+        mail::start_more()
     }
 
-    /// The view came near the end of the loaded rows: the next page.
+    /// Rows folded into similar-emails groups, or removals that emptied the list, can leave a list
+    /// shorter than its window: nothing scrolls, so the wheel never asks for the next page. While
+    /// all the rows fit, the next page is asked for here, once per loaded length of this list (a
+    /// page that brings nothing new or fails does not ask again).
+    fn start_short_more(&mut self) -> Option<mail::MoreLoad> {
+        let at = (mail::list_generation(), mail::list_counts().1);
+        if self.rx.auto_more_at.is_some_and(|prev| prev != at) { self.rx.auto_more_at = None; }
+        if self.view != RailItem::Mail || !self.list_shown() || !self.mlist.fits() || !mail::has_more() || mail::list_loading() { return None; }
+        if self.rx.auto_more_at == Some(at) { return None; }
+        let m = self.start_more_if_needed()?;
+        self.rx.auto_more_at = Some(at);
+        Some(m)
+    }
+
+    fn more_if_short(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Some(m) = self.start_short_more() { self.fetch_more_page(cx, m); }
+    }
+
+    /// The view came near the end of the loaded rows (or removals emptied it): the next page.
     fn more_if_near_end(&mut self, cx: &mut Cx<'_, Msg>) {
-        let tag_page_emptied = self.demo && self.open_tag.is_some() && self.mlist.rows.is_empty();
-        if !(self.mlist.near_end() || tag_page_emptied) || !mail::has_more() || mail::list_loading() { return; }
-        let Some(m) = mail::start_more() else { return };
+        if let Some(m) = self.start_more_if_needed() { self.fetch_more_page(cx, m); }
+    }
+
+    fn fetch_more_page(&mut self, cx: &mut Cx<'_, Msg>, m: mail::MoreLoad) {
         match (&self.session, &self.demo_list) {
             (Session::Demo { account }, Some(src)) => {
                 let n = mail::page_size();
@@ -2231,8 +2245,10 @@ impl Shell {
 
     fn more_landed(&mut self, cx: &mut Cx<'_, Msg>, m: &mail::MoreLoad, res: mail::MorePage) {
         let (landed, error) = mail::more_loaded(m, res);
+        let at = (mail::list_generation(), mail::list_counts().1);
+        if self.rx.auto_more_at.is_some_and(|prev| prev != at) { self.rx.auto_more_at = None; }
         match landed {
-            mail::MoreLanded::Dropped => {}
+            mail::MoreLanded::Dropped => { self.rx.auto_more_at = None; }
             mail::MoreLanded::Append(start) => {
                 // the rows are taken, not copied; the ones there keep their places
                 if !self.mlist.append_with(|rows| mail::append_rows(rows, start)) { self.mlist.rebuild(mail::list_rows()); }
@@ -8737,6 +8753,86 @@ mod tests {
                 assert!(!sh.compact_side_open);
             }
         }
+    }
+
+    #[test]
+    fn emptied_live_list_loads_next_page_without_looping() {
+        use super::*;
+        let c = Arc::new(jmap::Client::fake("https://emptied.example.test", "a", &[], |_| Ok(vec![])));
+        let make = |id: &str, src: Option<&str>| {
+            let mut m = json!({"id": id, "subject": id, "from": [{"email": format!("{id}@example.test")}], "receivedAt": "2024-06-16T12:00:00Z", "keywords": {}});
+            if let Some(s) = src { m["__src"] = json!(s); }
+            m
+        };
+        let mut sh = Shell::new(false);
+        sh.session = Session::Live { client: c.clone() };
+        sh.view = RailItem::Mail;
+        sh.mlist.set_view(600.0);
+
+        // folder, unified view, search, and tag all ask for the next page when emptied while has_more()
+        for (filter, src) in [
+            (json!({"inMailbox": "mb1"}), None),
+            (json!({"unified": true}), Some("acct-a")),
+            (json!({"inMailbox": "mb1", "text": "invoice"}), None),
+            (json!({"hasKeyword": "$label:blue"}), None),
+        ] {
+            let load = mail::start_list(filter);
+            let page = crate::jmap::ListPage { emails: vec![make("m1", src), make("m2", src)], total: 4, ..Default::default() };
+            mail::list_loaded(&c, load.generation, Ok((page, 0))).expect("landed").expect("ok");
+            sh.mlist.replace(mail::list_rows());
+            sh.rx.auto_more_at = None;
+            let ids = vec!["m1".to_string(), "m2".to_string()];
+            let revert = mail::revert_for(&ids, "delete");
+            mail::remove_local(&ids);
+            sh.mlist.rebuild(mail::list_rows());
+            assert!(sh.mlist.rows.is_empty() && sh.mlist.fits() && mail::has_more());
+            // while the delete write is pending, no page starts and auto_more_at is not poisoned
+            assert!(sh.start_short_more().is_none());
+            assert_eq!(sh.rx.auto_more_at, None);
+            mail::settle(&revert, true);
+            let m = sh.start_short_more().expect("emptied list must ask for its next page");
+            assert_eq!(m.pos(), 0);
+            // a page that brings nothing new must not trigger another request
+            let _ = mail::more_loaded(&m, Ok((crate::jmap::ListPage { emails: vec![], total: 2, ..Default::default() }, Default::default())));
+            assert!(sh.start_short_more().is_none(), "non-advancing page stops at auto_more_at");
+        }
+
+        // a failed page must not be asked for endlessly
+        let load = mail::start_list(json!({"inMailbox": "mb2"}));
+        let page = crate::jmap::ListPage { emails: vec![make("a1", None)], total: 3, ..Default::default() };
+        mail::list_loaded(&c, load.generation, Ok((page, 0))).expect("landed").expect("ok");
+        mail::remove_local(&["a1".to_string()]);
+        sh.mlist.rebuild(mail::list_rows());
+        let m = sh.start_short_more().expect("first try");
+        let _ = mail::more_loaded(&m, Err("server error".into()));
+        assert!(sh.start_short_more().is_none(), "failed page stops at auto_more_at");
+
+        // after a next page actually arrives, emptying the list a second time loads page 3
+        let load = mail::start_list(json!({"inMailbox": "mb3"}));
+        let page = crate::jmap::ListPage { emails: vec![make("p1", None)], total: 22, ..Default::default() };
+        mail::list_loaded(&c, load.generation, Ok((page, 0))).expect("landed").expect("ok");
+        mail::remove_local(&["p1".to_string()]);
+        sh.mlist.rebuild(mail::list_rows());
+        let m1 = sh.start_short_more().expect("page 2");
+        let page2: Vec<_> = (0..20).map(|i| make(&format!("p2_{i}"), None)).collect();
+        let page2_ids: Vec<_> = (0..20).map(|i| format!("p2_{i}")).collect();
+        let _ = mail::more_loaded(&m1, Ok((crate::jmap::ListPage { emails: page2, total: 21, ..Default::default() }, Default::default())));
+        sh.mlist.rebuild(mail::list_rows());
+        assert!(!sh.mlist.fits(), "20 rows overflow 600 px");
+        assert!(sh.start_short_more().is_none(), "full page does not auto-load, and clears stale auto_more_at");
+        assert_eq!(sh.rx.auto_more_at, None);
+        mail::remove_local(&page2_ids);
+        sh.mlist.rebuild(mail::list_rows());
+        let m2 = sh.start_short_more().expect("page 3 after second empty");
+        assert_eq!(m2.pos(), 0);
+        let _ = mail::more_loaded(&m2, Ok((crate::jmap::ListPage { emails: vec![make("p3", None)], total: 1, ..Default::default() }, Default::default())));
+
+        // a genuinely empty folder asks nothing
+        let empty = mail::start_list(json!({"inMailbox": "empty"}));
+        mail::list_loaded(&c, empty.generation, Ok((crate::jmap::ListPage { emails: vec![], total: 0, ..Default::default() }, 0))).expect("empty").expect("ok");
+        sh.mlist.replace(mail::list_rows());
+        assert!(sh.start_short_more().is_none());
+        mail::forget_list();
     }
 }
 

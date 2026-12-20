@@ -392,6 +392,10 @@ use crate::calendar::apply_event_patch as apply_patch;
 enum Step { Update(String, serde_json::Map<String, Value>), Create(Value) }
 
 fn plan_save(master: &Value, rid: &str, data: &serde_json::Map<String, Value>, scope: i32, occ_start: Option<NaiveDateTime>, me: &[String]) -> (Vec<Step>, usize) {
+    plan_save_for(master, rid, data, scope, occ_start, me, None)
+}
+
+fn plan_save_for(master: &Value, rid: &str, data: &serde_json::Map<String, Value>, scope: i32, occ_start: Option<NaiveDateTime>, me: &[String], on_behalf: Option<&cal_editor::OrganizerOnBehalf>) -> (Vec<Step>, usize) {
     if data.is_empty() { return (vec![], 0); }
     let mid = master["id"].as_str().unwrap_or("").to_string();
     let old_start = occ_start.unwrap_or_else(|| cal_editor::occurrence_of(master, Some(rid)).0);
@@ -399,27 +403,44 @@ fn plan_save(master: &Value, rid: &str, data: &serde_json::Map<String, Value>, s
         0 => { let ov = cal_editor::occurrence_override(master, rid, data); (vec![Step::Update(mid, cal_editor::override_patch(master, rid, ov))], 0) }
         1 => {
             let trunc = cal_editor::truncate_patch(master, rid);
-            let (next, dropped) = cal_editor::following_series(master, rid, data, me);
+            let (next, dropped) = cal_editor::following_series_for(master, rid, data, me, on_behalf);
             (vec![Step::Create(Value::Object(next)), Step::Update(mid, trunc)], dropped)
         }
-        _ => (vec![Step::Update(mid, cal_editor::scoped_series_update(master, rid, old_start, data, me))], 0),
+        _ => (vec![Step::Update(mid, cal_editor::scoped_series_update_for(master, rid, old_start, data, me, on_behalf))], 0),
     }
 }
 
 /// The save, run against the server (blocking, off the UI thread).
 fn run_save(c: &jmap::Client, out: &Out, master: Option<&Value>, scope: i32) -> Result<usize, String> {
+    let mut form = out.form.clone();
+    // Stalwart only sends invitations when the organizer is an address of the calendar's owner (#2158).
+    // Asked here also when the account's name is an address: only the server tells a group, for
+    // which nobody is named as the sender.
+    if form.organizer && !form.attendees.is_empty() {
+        let (acc, _) = calendar::server_ref(c, &form.calendar);
+        if acc != c.account_for(calendar::CAL) {
+            if let Some(owner) = cal_editor::fetch_account_owner(c, &acc) {
+                let mut on_behalf = cal_editor::organizer_on_behalf_of(&owner, &form.me);
+                // a meeting already organized under another address of the owner keeps it
+                if let (Some(o), Some(now)) = (on_behalf.as_mut(), out.event.as_ref().and_then(cal_editor::event_organizer)) {
+                    if owner.emails.iter().any(|e| e.eq_ignore_ascii_case(now.email.trim())) { o.email = now.email; }
+                }
+                form.organizer_on_behalf = on_behalf;
+            }
+        }
+    }
     match &out.event {
         None => {
-            let (mut data, send) = cal_editor::build_data(&out.form, None, None);
-            let (acc, sid) = calendar::server_ref(c, &out.form.calendar);
+            let (mut data, send) = cal_editor::build_data(&form, None, None);
+            let (acc, sid) = calendar::server_ref(c, &form.calendar);
             data.insert("calendarIds".into(), json!({ sid: true }));
             cal_editor::create(c, &acc, cal_editor::new_event_data(data), send).map(|_| 0)
         }
         Some(e) => {
-            let (data, send) = cal_editor::build_data(&out.form, Some(e), out.occ.as_ref().map(|o| (o.1, o.2)));
+            let (data, send) = cal_editor::build_data(&form, Some(e), out.occ.as_ref().map(|o| (o.1, o.2)));
             if data.is_empty() { return Ok(0); }
             match (&out.occ, master) {
-                (Some((rid, start, _)), Some(m)) if out.series => cal_editor::save_scoped(c, m, rid, &data, send, scope, Some(*start), &out.form.me),
+                (Some((rid, start, _)), Some(m)) if out.series => cal_editor::save_scoped_for(c, m, rid, &data, send, scope, Some(*start), &form.me, form.organizer_on_behalf.as_ref()),
                 _ => cal_editor::update(c, e["id"].as_str().unwrap_or(""), data, send).map(|_| 0),
             }
         }
@@ -1528,9 +1549,9 @@ impl Shell {
             if let TaskChange::Complete { id, edits, .. } = change {
                 if let Some(text) = edits.get("description").and_then(Value::as_str) {
                     let server_note = self.cal.events.iter().find(|event| event["id"] == *id)
-                        .and_then(|event| event["description"].as_str()).unwrap_or("");
+                        .map(cal_editor::description_text).unwrap_or_default();
                     if let Some(page) = self.cal.page.as_mut() {
-                        let ticket = page.note_submitted(id, text, server_note);
+                        let ticket = page.note_submitted(id, text, &server_note);
                         batch_notes.push(BatchNote { occurrence: change.occurrence_id(), id: id.clone(), text: text.to_string(), ticket });
                     }
                 }
@@ -1891,8 +1912,8 @@ impl Shell {
         let note = match (&op, self.cal.page.as_mut()) {
             (Op::TaskPatch(id, patch), Some(page)) => patch.get("description").and_then(Value::as_str).map(|text| {
                 let server_note = self.cal.events.iter().find(|event| event["id"] == *id)
-                    .and_then(|event| event["description"].as_str()).unwrap_or("");
-                (id.clone(), text.to_string(), page.note_submitted(id, text, server_note))
+                    .map(cal_editor::description_text).unwrap_or_default();
+                (id.clone(), text.to_string(), page.note_submitted(id, text, &server_note))
             }),
             _ => None,
         };
@@ -1987,8 +2008,11 @@ impl Shell {
             }
         } else if !stale {
             if let Some(event) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|event| event["id"] == id) {
-                let superseded = self.cal.page.as_ref().is_some_and(|p| p.notes_superseded_by_push(&id, event["description"].as_str().unwrap_or("")));
-                if !superseded { event["description"] = json!(text); }
+                let superseded = self.cal.page.as_ref().is_some_and(|p| p.notes_superseded_by_push(&id, &cal_editor::description_text(event)));
+                if !superseded {
+                    event["description"] = json!(text);
+                    if event["descriptionContentType"].is_string() { event["descriptionContentType"] = json!("text/plain"); }
+                }
             }
         }
     }
@@ -1996,7 +2020,7 @@ impl Shell {
     fn cal_apply_optimistic_patch(&mut self, id: &str, patch: &TaskPatch) {
         let apply = |events: &mut Vec<Value>| {
             if let Some(ev) = events.iter_mut().find(|e| e["id"] == id) {
-                for key in ["title", "description", "priority"] {
+                for key in ["title", "description", "descriptionContentType", "priority"] {
                     if let Some(val) = patch.get(key) { ev[key] = val.clone(); }
                 }
             }
@@ -2501,7 +2525,7 @@ impl Shell {
                                 if cal_editor::effective_scope(&master, rid, scope) == 1 {
                                     if let Some(reason) = cal_editor::split_edit_refusal(&master, rid, &data) { return Err(reason.into()); }
                                 }
-                                plan_save(&master, rid, &data, scope, Some(*start), me)
+                                plan_save_for(&master, rid, &data, scope, Some(*start), me, out.form.organizer_on_behalf.as_ref())
                             },
                             _ => (vec![Step::Update(master["id"].as_str().unwrap_or("").to_string(), data)], 0),
                         };
@@ -4844,6 +4868,281 @@ mod tests {
         assert!(panel.is_clean(), "acked panel with trailing whitespace/newline is clean");
         assert!(!panel.title_edited(), "trailing space on acked title is not treated as edited");
         assert!(!panel.notes_edited(), "trailing newline on acked notes is not treated as edited");
+    }
+
+    #[test]
+    fn shared_calendar_run_save_organizes_as_owner_and_own_calendar_keeps_me() {
+        let start = NaiveDateTime::parse_from_str("2026-12-28T10:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+        let end = NaiveDateTime::parse_from_str("2026-12-28T11:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+        let rights = json!({"mayReadFreeBusy": true, "mayReadItems": true, "mayWriteAll": true, "mayWriteOwn": true, "mayRSVP": true, "mayDelete": true});
+        let own_cal = json!({"id": "c-own", "name": "Personal", "isDefault": true, "myRights": rights});
+        let shared_cal = json!({"id": "alice-acc~c-shared", "_acc": "alice-acc", "_rid": "c-shared", "_shared": true, "_owner": "alice", "name": "Alice", "myRights": rights});
+        let me = vec!["bob@barbican.test".to_string()];
+
+        // Shared calendar whose _owner is bare "alice" (no @): run_save resolves via Principal/get.
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let log = captured.clone();
+        let fake = jmap::Client::fake("https://mx.test", "bob-acc", &[calendar::CAL, "urn:ietf:params:jmap:principals"], move |calls| {
+            log.lock().unwrap().push(calls.clone());
+            let method = calls[0][0].as_str().unwrap();
+            let body = match method {
+                "Principal/get" => json!({"list": [{"id": "alice-acc", "type": "individual", "name": "alice", "description": "Alice", "email": "alice@barbican.test"}]}),
+                "CalendarEvent/set" => json!({"created": {"e": {"id": "ev1"}}}),
+                other => panic!("unexpected JMAP method {other}"),
+            };
+            Ok(vec![json!([method, body, calls[0][2]])])
+        });
+        let mut session = fake.session_snapshot();
+        session["accounts"] = json!({"bob-acc": {"name": "bob@barbican.test"}, "alice-acc": {"name": "alice"}});
+        fake.set_live_session(session);
+        let mut ed = Editor::new_event(start, end, false, &[own_cal.clone(), shared_cal.clone()], me.clone(), "Etc/UTC".into(), Some("alice-acc~c-shared"));
+        ed.set_title("Shared meeting");
+        ed.add_guest_text("carol@barbican.test").unwrap();
+        let out = ed.save_out().unwrap();
+        run_save(&fake, &out, None, 0).unwrap();
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0][0][0], "Principal/get");
+        let created = &calls[1][0][1]["create"]["e"];
+        assert_eq!(calls[1][0][1]["accountId"], "alice-acc");
+        assert_eq!(calls[1][0][1]["sendSchedulingMessages"], true);
+        assert_eq!(created["organizerCalendarAddress"], "mailto:alice@barbican.test");
+        let org = created["participants"].as_object().unwrap().values().find(|p| p["roles"]["owner"] == true).unwrap();
+        assert_eq!(org["email"], "alice@barbican.test");
+        assert_eq!(org["sentBy"], "mailto:bob@barbican.test");
+
+        // A group named by its address organizes as itself: no delegate is written.
+        let group_captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let group_log = group_captured.clone();
+        let group_fake = jmap::Client::fake("https://mx.test", "bob-acc", &[calendar::CAL, "urn:ietf:params:jmap:principals"], move |calls| {
+            group_log.lock().unwrap().push(calls.clone());
+            let body = if calls[0][0] == "Principal/get" {
+                json!({"list": [{"id": "team-acc", "type": "group", "name": "team@barbican.test", "description": "Team", "email": "team@barbican.test"}]})
+            } else { json!({"created": {"e": {"id": "ev3"}}}) };
+            Ok(vec![json!([calls[0][0], body, calls[0][2]])])
+        });
+        let team_cal = json!({"id": "team-acc~c-team", "_acc": "team-acc", "_rid": "c-team", "_shared": true, "_owner": "team@barbican.test", "name": "Team", "myRights": rights});
+        let mut group_ed = Editor::new_event(start, end, false, &[own_cal.clone(), team_cal], me.clone(), "Etc/UTC".into(), Some("team-acc~c-team"));
+        group_ed.set_title("Team meeting");
+        group_ed.add_guest_text("carol@barbican.test").unwrap();
+        run_save(&group_fake, &group_ed.save_out().unwrap(), None, 0).unwrap();
+        let group_calls = group_captured.lock().unwrap();
+        let team = &group_calls.last().unwrap()[0][1]["create"]["e"];
+        assert_eq!(team["organizerCalendarAddress"], "mailto:team@barbican.test");
+        assert!(team["participants"].as_object().unwrap().values().all(|p| p.get("sentBy").is_none()));
+
+        // Own calendar: no Principal/get call, organized by bob with no sentBy.
+        let own_captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let own_log = own_captured.clone();
+        let own_fake = jmap::Client::fake("https://mx.test", "bob-acc", &[calendar::CAL, "urn:ietf:params:jmap:principals"], move |calls| {
+            own_log.lock().unwrap().push(calls.clone());
+            assert_eq!(calls[0][0], "CalendarEvent/set", "own calendar must not query Principal/get");
+            Ok(vec![json!(["CalendarEvent/set", {"created": {"e": {"id": "ev2"}}}, calls[0][2]])])
+        });
+        let mut own_ed = Editor::new_event(start, end, false, &[own_cal, shared_cal], me, "Etc/UTC".into(), Some("c-own"));
+        own_ed.set_title("Own meeting");
+        own_ed.add_guest_text("carol@barbican.test").unwrap();
+        let own_out = own_ed.save_out().unwrap();
+        run_save(&own_fake, &own_out, None, 0).unwrap();
+        let own_created = &own_captured.lock().unwrap()[0][0][1]["create"]["e"];
+        assert_eq!(own_created["organizerCalendarAddress"], "mailto:bob@barbican.test");
+        let own_org = own_created["participants"].as_object().unwrap().values().find(|p| p["roles"]["owner"] == true).unwrap();
+        assert_eq!(own_org["email"], "bob@barbican.test");
+        assert!(own_org.get("sentBy").is_none());
+    }
+
+    #[test]
+    #[ignore = "requires the loopback Stalwart alice/bob test accounts"]
+    fn live_shared_calendar_meeting_organizer() {
+        let alice_pw = std::env::var("MDMAIL_TEST_ALICE_PASSWORD").expect("MDMAIL_TEST_ALICE_PASSWORD");
+        let bob_pw = std::env::var("MDMAIL_TEST_BOB_PASSWORD").expect("MDMAIL_TEST_BOB_PASSWORD");
+        let alice = crate::live_stalwart::connect("alice@barbican.test", &alice_pw);
+        let bob = crate::live_stalwart::connect("bob@barbican.test", &bob_pw);
+        let alice_acc = alice.account_for(calendar::CAL);
+        let bob_acc = bob.account_for(calendar::CAL);
+        let tag = format!("shared-org-{}", chrono::Utc::now().timestamp_millis());
+        let share_path = format!("shareWith/{bob_acc}");
+
+        let created_cal = alice.call(json!([["Calendar/set", {
+            "accountId": alice_acc,
+            "create": {"shared": {"name": format!("Shared {tag}"), "isVisible": true}}
+        }, "c"]])).expect("Alice creates temporary calendar");
+        let cal_id = created_cal[0][1]["created"]["shared"]["id"].as_str()
+            .expect("created calendar id").to_string();
+
+        struct Cleanup<'a> {
+            alice: &'a jmap::Client,
+            bob: &'a jmap::Client,
+            alice_acc: String,
+            bob_acc: String,
+            cal_id: String,
+            share_path: String,
+            tag: String,
+            bob_uids: std::cell::RefCell<Vec<String>>,
+        }
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                for uid in self.bob_uids.borrow().iter() {
+                    if let Ok(ids) = self.bob.query_all("CalendarEvent/query", &self.bob_acc, json!({"filter": {"uid": uid}})) {
+                        if !ids.is_empty() {
+                            let _ = self.bob.call(json!([["CalendarEvent/set", {
+                                "accountId": self.bob_acc, "sendSchedulingMessages": false, "destroy": ids
+                            }, "db"]]));
+                        }
+                    }
+                }
+                for (client, label) in [(self.bob, "bob"), (self.alice, "alice")] {
+                    if let Ok(ids) = client.query_all("Email/query", &client.account, json!({"filter": {"text": self.tag}})) {
+                        if !ids.is_empty() {
+                            let _ = client.call(json!([["Email/set", {"accountId": client.account, "destroy": ids}, "dm"]]));
+                            eprintln!("cleanup: removed {} test email(s) from {label}", ids.len());
+                        }
+                    }
+                }
+                if let Ok(r) = self.bob.call(json!([["ShareNotification/query", {"accountId": self.bob.account}, "nq"]])) {
+                    if let Some(ids) = r[0][1]["ids"].as_array().filter(|a| !a.is_empty()) {
+                        let _ = self.bob.call(json!([["ShareNotification/set", {"accountId": self.bob.account, "destroy": ids}, "nd"]]));
+                    }
+                }
+                let _ = self.alice.call(json!([["Calendar/set", {
+                    "accountId": self.alice_acc, "update": {&self.cal_id: {&self.share_path: Value::Null}}
+                }, "unshare"]]));
+                let _ = self.alice.call(json!([["Calendar/set", {
+                    "accountId": self.alice_acc, "destroy": [&self.cal_id], "onDestroyRemoveEvents": true
+                }, "dc"]]));
+            }
+        }
+        let cleanup = Cleanup {
+            alice: &alice, bob: &bob, alice_acc: alice_acc.clone(), bob_acc: bob_acc.clone(),
+            cal_id: cal_id.clone(), share_path: share_path.clone(), tag: tag.clone(),
+            bob_uids: std::cell::RefCell::new(Vec::new()),
+        };
+
+        let rights = json!({
+            "mayReadFreeBusy": true, "mayReadItems": true, "mayWriteAll": true, "mayWriteOwn": true,
+            "mayUpdatePrivate": true, "mayRSVP": true, "mayShare": false, "mayDelete": true
+        });
+        let grant = alice.call(json!([["Calendar/set", {
+            "accountId": alice_acc, "update": {&cal_id: {&share_path: rights}}
+        }, "share"]])).expect("Alice shares calendar with Bob");
+        assert!(grant[0][1]["updated"].get(&cal_id).is_some(), "calendar share failed: {}", grant[0][1]);
+
+        crate::live_stalwart::refresh(&bob).expect("refresh Bob's session after share");
+        let bob_session = bob.session_snapshot();
+        let owner_from_server = cal_editor::fetch_account_owner(&bob, &alice_acc);
+        eprintln!("Bob session entry for Alice ({alice_acc}): {}", bob_session["accounts"][&alice_acc]);
+        eprintln!("fetch_account_owner(&bob, &alice_acc) = {owner_from_server:?}");
+
+        let day = chrono::Utc::now().date_naive() + chrono::Duration::days(3);
+        let start = day.and_hms_opt(10, 0, 0).unwrap();
+        let end = day.and_hms_opt(11, 0, 0).unwrap();
+
+        // 1. Old-organizer probe: Bob creates a meeting in Alice's shared calendar with Bob as
+        // organizer and Alice as guest, to settle what Stalwart does with the old organizer.
+        let old_uid = format!("old-org-{tag}");
+        let old_title = format!("Old organizer probe {tag}");
+        let old_ev = json!({
+            "@type": "Event", "uid": old_uid, "title": old_title,
+            "start": recurrence::fmt_local(start), "duration": "PT1H", "timeZone": "Etc/UTC",
+            "calendarIds": {&cal_id: true},
+            "organizerCalendarAddress": "mailto:bob@barbican.test",
+            "participants": {
+                "o": {"@type": "Participant", "email": "bob@barbican.test", "calendarAddress": "mailto:bob@barbican.test",
+                    "roles": {"owner": true}, "participationStatus": "accepted", "scheduleAgent": "server", "expectReply": false, "kind": "individual"},
+                "a": {"@type": "Participant", "email": "alice@barbican.test", "calendarAddress": "mailto:alice@barbican.test",
+                    "roles": {"attendee": true}, "participationStatus": "needs-action", "scheduleAgent": "server", "expectReply": true, "kind": "individual"}
+            }
+        });
+        let old_res = bob.request(json!([["CalendarEvent/set", {
+            "accountId": alice_acc, "sendSchedulingMessages": true, "create": {"old": old_ev}
+        }, "old"]])).expect("old-organizer CalendarEvent/set request");
+        if let Some(old_id) = old_res[0][1]["created"]["old"]["id"].as_str() {
+            let stored = alice.get_all("CalendarEvent/get", &alice_acc, &[json!(old_id)], None).unwrap_or_default();
+            let stored_info = stored.first().map(|e| json!({
+                "organizerCalendarAddress": e["organizerCalendarAddress"], "isOrigin": e["isOrigin"], "participants": e["participants"]
+            }));
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let alice_mail = alice.query_all("Email/query", &alice.account, json!({"filter": {"text": &old_title}})).unwrap_or_default();
+            eprintln!("OLD ORGANIZER (bob in alice's shared cal): created id={old_id}, stored={stored_info:?}, invitation emails delivered to alice={}", alice_mail.len());
+        } else {
+            eprintln!("OLD ORGANIZER (bob in alice's shared cal): server refused create: {}", old_res[0][1]);
+        }
+
+        // 2. Fixed path: Bob creates a meeting in Alice's shared calendar through mdmail's own
+        // Editor + run_save, with bob@barbican.test (a real fixture mailbox) as guest.
+        let shared_cal_id = calendar::ns(&bob_acc, &alice_acc, &cal_id);
+        let owner_name = bob_session["accounts"][&alice_acc]["name"].as_str().unwrap_or("").to_string();
+        let mut shared_cal = json!({
+            "id": shared_cal_id, "_rid": cal_id, "_acc": alice_acc, "_shared": true, "_owner": owner_name,
+            "name": format!("Shared {tag}"), "myRights": rights
+        });
+        if let Some(owner) = &owner_from_server {
+            if let Some(email) = owner.emails.first() { shared_cal["_ownerEmail"] = json!(email); }
+        }
+        let mut ed = Editor::new_event(start, end, false, &[shared_cal], cal_editor::me(&bob), "Etc/UTC".into(), Some(&shared_cal_id));
+        let title = format!("Shared organizer {tag}");
+        ed.set_title(&title);
+        ed.add_guest_text("bob@barbican.test").expect("delegate can invite themselves when owner organizes");
+        let out = ed.save_out().expect("editor produced valid save output");
+        assert_eq!(out.form.organizer_on_behalf.as_ref().map(|o| o.email.as_str()), Some("alice@barbican.test"),
+            "editor must select Alice as organizer on behalf");
+        run_save(&bob, &out, None, 0).expect("run_save creates meeting in Alice's shared calendar");
+
+        let alice_ids = alice.query_all("CalendarEvent/query", &alice_acc, json!({"filter": {"inCalendar": &cal_id}})).expect("query Alice's shared calendar");
+        let alice_events = alice.get_all("CalendarEvent/get", &alice_acc, &alice_ids, None).expect("get Alice's shared calendar events");
+        let created = alice_events.iter().find(|e| e["title"] == title.as_str())
+            .expect("created meeting must exist in Alice's shared calendar");
+        let created_uid = created["uid"].as_str().expect("created event uid").to_string();
+        cleanup.bob_uids.borrow_mut().push(created_uid.clone());
+        eprintln!("NEW ORGANIZER (mdmail run_save): stored in alice's cal: uid={created_uid}, organizerCalendarAddress={}, isOrigin={}, participants={}",
+            created["organizerCalendarAddress"], created["isOrigin"], created["participants"]);
+        assert_eq!(created["organizerCalendarAddress"].as_str().map(|s| s.to_lowercase()), Some("mailto:alice@barbican.test".into()));
+        assert_eq!(created["isOrigin"], true);
+        assert!(cal_editor::user_organizes(created, &cal_editor::me(&bob)), "Bob can change it later and tell the guests");
+
+        // Wait for the iTIP invitation email to arrive in Bob's mailbox and check its organizer.
+        let mut invite_email: Option<Value> = None;
+        for _ in 0..30 {
+            let ids = bob.query_all("Email/query", &bob.account, json!({"filter": {"text": &title}})).unwrap_or_default();
+            if let Some(id) = ids.first().and_then(Value::as_str) {
+                let got = bob.call(json!([["Email/get", {
+                    "accountId": bob.account, "ids": [id],
+                    "properties": ["id", "from", "to", "subject", "attachments", "textBody", "htmlBody"]
+                }, "eg"]])).expect("read invitation email");
+                if let Some(msg) = got[0][1]["list"].as_array().and_then(|l| l.first()) {
+                    invite_email = Some(msg.clone());
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let bob_cal_ids = bob.query_all("CalendarEvent/query", &bob_acc, json!({"filter": {"uid": &created_uid}})).unwrap_or_default();
+        let bob_cal_copy = if !bob_cal_ids.is_empty() {
+            bob.get_all("CalendarEvent/get", &bob_acc, &bob_cal_ids, None).ok().and_then(|mut v| v.pop())
+        } else { None };
+        eprintln!("Bob's calendar copy for uid={created_uid}: {:?}", bob_cal_copy.as_ref().map(|e| json!({
+            "organizerCalendarAddress": e["organizerCalendarAddress"], "participants": e["participants"]
+        })));
+        let msg = invite_email.expect("invitation email must arrive in Bob's mailbox");
+        eprintln!("Invitation email in Bob's mailbox: from={}, subject={}", msg["from"], msg["subject"]);
+        let part = crate::invite::find_part(&msg).expect("invitation email must contain a calendar part");
+        let blob_id = part["blobId"].as_str().expect("calendar part blobId");
+        let raw_ics = bob.download(blob_id, "invite.ics", "text/calendar").ok().map(|b| String::from_utf8_lossy(&b).to_string());
+        if let Some(ics) = &raw_ics {
+            let org_line = ics.lines().find(|l| l.to_ascii_uppercase().starts_with("ORGANIZER")).unwrap_or("(no ORGANIZER line)");
+            eprintln!("Received .ics ORGANIZER line: {org_line}");
+        }
+        let (parsed_ev, method) = crate::invite::parse(&bob, blob_id).expect("parse invitation part");
+        let org = crate::invite::organizer(&parsed_ev);
+        eprintln!("Parsed invitation: method={method:?}, organizer={org:?}");
+        assert_eq!(method, crate::invite::Method::Request);
+        assert_eq!(org.map(|(_, email)| email), Some("alice@barbican.test".into()),
+            "received invitation must be organized by Alice (the shared calendar's owner)");
+
+        drop(cleanup);
+        let remaining = alice.call(json!([["Calendar/get", {"accountId": alice_acc, "ids": [&cal_id]}, "check"]])).unwrap();
+        assert!(remaining[0][1]["list"].as_array().is_some_and(Vec::is_empty), "temporary calendar must be cleaned up");
+        eprintln!("PASS live_shared_calendar_meeting_organizer: invitation arrived organized by alice@barbican.test and fixture cleaned up");
     }
 }
 

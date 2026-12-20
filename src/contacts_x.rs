@@ -882,9 +882,11 @@ pub fn save_contact(c: &Client, orig: Option<&Value>, f: &Form, fields: &[Field]
 
 // ---------------- duplicates ----------------
 
+pub(crate) const TRUSTED_MERGE_BLOCKED: &str = "Cards in Trusted Senders cannot be merged.";
+
 pub fn dupe_groups() -> Vec<Vec<Value>> {
     let mut accounts = std::collections::BTreeMap::<String, Vec<Value>>::new();
-    for card in crate::contacts::cards() { accounts.entry(crate::contacts::source(&card).into()).or_default().push(card); }
+    for card in crate::contacts::mergeable_cards() { accounts.entry(crate::contacts::source(&card).into()).or_default().push(card); }
     accounts.into_values().flat_map(|cards| {
         crate::contact_merge::find_groups(&cards).into_iter().map(move |g| g.into_iter().map(|i| cards[i].clone()).collect())
     }).collect()
@@ -1111,6 +1113,7 @@ fn merge_inventory(c: &Client, account: &str) -> Result<Vec<Value>, String> {
 pub fn review_merges(client: Option<&Client>, sets: &[(&[Value], Option<&str>)], demo: &[Value]) -> Vec<Result<usize, String>> {
     let mut by_account = std::collections::HashMap::new();
     sets.iter().map(|&(cards, name)| {
+        if cards.iter().any(crate::contacts::in_trusted_senders_book) { return Err(TRUSTED_MERGE_BLOCKED.into()); }
         let Some(client) = client else { return merge_with_references(cards, demo, name).map(|plan| plan.keep); };
         let (account, ids) = merge_ids(client, cards)?;
         let inventory = by_account.entry(account.clone()).or_insert_with(|| merge_inventory(client, &account));
@@ -1190,6 +1193,7 @@ fn check_merge_size(c: &Client, plan: &ContactMerge) -> Result<(), String> {
 /// reference changes before attempting to delete any of their old targets.
 pub fn merge_reviewed(c: &Client, cards: &[Value], name_from: Option<&str>, books: Option<&MergeBooks>) -> Result<(), String> {
     if cards.len() < 2 { return Ok(()); }
+    if cards.iter().any(crate::contacts::in_trusted_senders_book) { return Err(TRUSTED_MERGE_BLOCKED.into()); }
     let (acc, ids) = merge_ids(c, cards)?;
     let mut state = crate::livesync::state_of(c, "ContactCard", &acc).ok_or("Could not verify contact references.")?;
     let inventory = merge_inventory(c, &acc)?;
@@ -1298,7 +1302,7 @@ pub fn read_import(files: &[std::path::PathBuf]) -> Result<ImportPlan, String> {
     // all the files together stay within the card limit too
     if cards.len() > crate::vcard::MAX_CARDS { cards.truncate(crate::vcard::MAX_CARDS); notes.push(format!("Only the first {} contacts were read.", crate::vcard::MAX_CARDS)); }
     let account = crate::contacts::account().unwrap_or_default();
-    let existing: Vec<_> = crate::contacts::cards().into_iter().filter(|c| crate::contacts::source(c) == account).collect();
+    let existing: Vec<_> = crate::contacts::regular_cards().into_iter().filter(|c| crate::contacts::source(c) == account).collect();
     let dupes = crate::vcard::detect_duplicates(&existing, &cards);
     let n = cards.len();
     let note = if notes.is_empty() { String::new() } else { format!(" {}", notes.join(" ")) };
@@ -2151,5 +2155,42 @@ mod tests {
         let back = image::load_from_memory(&jpeg).unwrap();
         assert_eq!((back.width(), back.height()), (512, 341));
         assert!(shrink_photo(b"nope").is_err());
+    }
+
+    #[test]
+    fn duplicates_and_merge_never_touch_trusted_senders_cards() {
+        let books = vec![
+            json!({"id": "b-main", "name": "Personal", "isDefault": true}),
+            json!({"id": "b-work", "name": "Work"}),
+            json!({"id": "b-trusted", "name": "Trusted Senders"}),
+        ];
+        let alice1 = json!({"id": "c-a1", "addressBookIds": {"b-main": true}, "name": {"full": "Alice"}, "emails": {"e0": {"address": "alice@example.com"}}});
+        let alice2 = json!({"id": "c-a2", "addressBookIds": {"b-work": true}, "name": {"full": "Alice"}, "emails": {"e0": {"address": "alice@example.com"}}});
+        let alice_trusted = json!({"id": "c-at", "addressBookIds": {"b-trusted": true}, "name": {"full": "Alice"}, "emails": {"e0": {"address": "alice@example.com"}}});
+        let news1 = json!({"id": "c-n1", "addressBookIds": {"b-trusted": true}, "emails": {"e0": {"address": "news@example.org"}}});
+        let news2 = json!({"id": "c-n2", "addressBookIds": {"b-trusted": true}, "emails": {"e0": {"address": "news@example.org"}}});
+        let bob_both = json!({"id": "c-bb", "addressBookIds": {"b-main": true, "b-trusted": true}, "name": {"full": "Bob"}, "emails": {"e0": {"address": "bob@example.com"}}});
+        let bob_work = json!({"id": "c-bw", "addressBookIds": {"b-work": true}, "name": {"full": "Bob"}, "emails": {"e0": {"address": "bob@example.com"}}});
+        let cards = vec![alice1.clone(), alice2.clone(), alice_trusted.clone(), news1, news2, bob_both.clone(), bob_work.clone()];
+        crate::contacts::install(books, cards.clone());
+
+        let groups = dupe_groups();
+        assert_eq!(groups.len(), 1);
+        let mut group_ids: Vec<&str> = groups[0].iter().map(|c| c["id"].as_str().unwrap()).collect();
+        group_ids.sort();
+        assert_eq!(group_ids, ["c-a1", "c-a2"]);
+        let mut ids: Vec<String> = dupe_ids().into_iter().collect();
+        ids.sort();
+        assert_eq!(ids, ["c-a1", "c-a2"]);
+
+        // Review and merge refuse any set that includes a card from Trusted Senders without touching the server.
+        let pair_trusted = [alice1, alice_trusted];
+        let pair_both = [bob_both, bob_work];
+        let reviewed = review_merges(None, &[(&pair_trusted, None), (&pair_both, None)], &cards);
+        assert_eq!(reviewed, [Err(TRUSTED_MERGE_BLOCKED.into()), Err(TRUSTED_MERGE_BLOCKED.into())]);
+
+        let c = Client::fake("https://mail.example.test", "A", &[CAP], |_| panic!("merge must not call the server for Trusted Senders cards"));
+        assert_eq!(merge_reviewed(&c, &pair_trusted, None, None).unwrap_err(), TRUSTED_MERGE_BLOCKED);
+        assert_eq!(merge_reviewed(&c, &pair_both, None, None).unwrap_err(), TRUSTED_MERGE_BLOCKED);
     }
 }
