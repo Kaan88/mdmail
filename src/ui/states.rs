@@ -5,7 +5,7 @@
 
 use super::metrics::Metrics;
 use mdshared_ui::controls::button;
-use mdshared_ui::gfx::{Face, Painter, Rect, Rgb};
+use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
 use mdshared_ui::theme::Palette;
 
 /// A state the automation command `state` forces for the shots (never set by the app itself).
@@ -16,12 +16,6 @@ impl Forced {
     pub fn parse(s: &str) -> Option<Forced> {
         Some(match s { "off" => Forced::Off, "empty" => Forced::Empty, "loading" => Forced::Loading, "error" => Forced::Error, _ => return None })
     }
-}
-
-/// `a` over `b`, `t` of `a` (the mock's `color-mix`).
-pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
-    let f = |x: u8, y: u8| (f32::from(x) * t + f32::from(y) * (1.0 - t)).round() as u8;
-    [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2])]
 }
 
 /// The glyphs the states use (the mockups' `ic-check-circle`, `ic-error`, `ic-wifi-off`).
@@ -114,7 +108,7 @@ pub fn inline_empty(p: &mut Painter, pal: &Palette, area: Rect, icon: &str, titl
 fn keycap(p: &mut Painter, pal: &Palette, m: &Metrics, x: f32, y: f32, label: &str) -> f32 {
     let w = (p.measure(Face::Ui, m.text_small, label) + 16.0).max(24.0).round();
     let r = Rect::new(x, y, w, 20.0);
-    let (fill, edge, under) = (mix(pal.text, pal.popup, 0.07), mix(pal.text, pal.popup_line, 0.08), mix(pal.text, pal.popup_line, 0.12));
+    let (fill, edge, under) = (mix(pal.popup, pal.text, 0.07), mix(pal.popup_line, pal.text, 0.08), mix(pal.popup_line, pal.text, 0.12));
     p.rbox(r, 4.0, under);
     p.frame(Rect::new(r.x, r.y, r.w, r.h - 1.0), 4.0, fill, edge);
     p.text_center(Face::Ui, m.text_small, Rect::new(r.x, r.y, r.w, r.h - 1.0), label, pal.text);
@@ -133,11 +127,11 @@ fn keys(p: &mut Painter, pal: &Palette, m: &Metrics, cx: f32, y: f32, parts: &[(
 }
 
 /// The skeleton's fill (`--skeleton`).
-fn skel(pal: &Palette) -> Rgb { mix(pal.text, pal.page, 0.07) }
+fn skel(pal: &Palette) -> Rgb { mix(pal.page, pal.text, 0.07) }
 
 fn bar(p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     if w < 1.0 { return; }
-    let c = if alpha < 1.0 { mix(skel(pal), pal.page, alpha) } else { skel(pal) };
+    let c = if alpha < 1.0 { mix(pal.page, skel(pal), alpha) } else { skel(pal) };
     p.rbox(Rect::new(x, y, w, h), 4.0_f32.min(h / 2.0), c);
 }
 
@@ -164,7 +158,7 @@ pub fn reader_skeleton(p: &mut Painter, pal: &Palette, area: Rect) {
 pub fn offline_bar(p: &mut Painter, pal: &Palette, m: &Metrics, bar: Rect, trying: bool, unreachable: bool) -> Option<Rect> {
     // (the mock's --warning-fill, a shade off the palette's `warn_bg`)
     let fill = if pal.dark { [0x33, 0x2a, 0x1c] } else { [0xff, 0xf7, 0xe6] };
-    let line = mix(pal.warn, fill, 0.45);
+    let line = mix(fill, pal.warn, 0.45);
     p.fill(bar, fill);
     p.fill(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), line);
     p.icon(WIFI_OFF, 16.0, bar.x + 24.0, bar.cy(), pal.warn);
