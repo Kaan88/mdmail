@@ -63,6 +63,25 @@ pub(super) fn clipboard_paste_availability() -> (bool, bool) {
 // A rich clipboard fragment can hold a base64-encoded inline image as well as text.
 const MAX_CLIPBOARD_HTML: usize = crate::jmap::DEFAULT_MAX_UPLOAD.div_ceil(3) * 4 + mdshared_ui::textarea::MAX_PASTE_BYTES;
 
+enum ClipboardHtml { None, Ready(String), Oversized }
+
+fn read_clipboard_html(clipboard: &mut arboard::Clipboard) -> ClipboardHtml {
+    #[cfg(windows)]
+    if let Some(res) = crate::platform::with_clipboard_html(|raw| {
+        crate::rte::paste::prepare_cf_html(raw, MAX_CLIPBOARD_HTML)
+    }) {
+        return match res {
+            Ok(html) => ClipboardHtml::Ready(html),
+            Err(_) => ClipboardHtml::Oversized,
+        };
+    }
+    match clipboard.get().html().ok() {
+        Some(html) if html.len() <= MAX_CLIPBOARD_HTML => ClipboardHtml::Ready(html),
+        Some(_) => ClipboardHtml::Oversized,
+        None => ClipboardHtml::None,
+    }
+}
+
 struct ClipboardSelection {
     html: String,
     plain: String,
@@ -1448,12 +1467,12 @@ impl RichBody {
                         if !text.is_empty() { return self.paste_plain(&text); }
                     }
                 }
-                let html = clipboard.get().html().ok();
-                if let Some(html) = html.as_deref().filter(|html| html.len() <= MAX_CLIPBOARD_HTML) {
+                let html = read_clipboard_html(clipboard);
+                if let ClipboardHtml::Ready(ref html) = html {
                     if self.paste_html(html) { return Outcome::Edited; }
                 }
                 // no HTML: a spreadsheet's tab-separated cells still paste as a table
-                if html.is_none() {
+                if matches!(html, ClipboardHtml::None) {
                     if let Some(table) = clipboard.get_text().ok().as_deref().and_then(tsv_table) {
                         return edit_outcome(self.insert_pasted(table, false));
                     }
@@ -1462,7 +1481,7 @@ impl RichBody {
                     if self.paste_image(image) { return Outcome::Edited; }
                 }
                 if let Ok(text) = clipboard.get_text() { return self.paste_plain(&text); }
-                if self.oversized_paste || html.is_some_and(|html| html.len() > MAX_CLIPBOARD_HTML) {
+                if self.oversized_paste || matches!(html, ClipboardHtml::Oversized) {
                     self.oversized_paste = true;
                     return Outcome::Redraw;
                 }
@@ -1782,8 +1801,8 @@ fn editing_shortcut(key: &KeyPress) -> Option<MenuAction> {
 /// Only a grid stays a table (two rows and two columns or more; from Excel also one row or one
 /// column): a single cell, or a web page's one-column layout table, comes as paragraphs.
 fn clipboard_blocks(html: &str) -> (Vec<Block>, bool) {
-    use crate::rte::{clipboard_source, html::safe_html_link};
-    let (fragment, excel) = clipboard_source(html);
+    use crate::rte::html::safe_html_link;
+    let (fragment, excel) = crate::rte::paste::clean_or_fallback(html);
     let mut blocks = crate::rte::html::import(&fragment);
     let mut i = 0;
     while i < blocks.len() {
@@ -2720,5 +2739,28 @@ mod tests {
                 assert!(body.row_width(style, i) >= width * 0.8, "{cols}: padding leaves the text room");
             }
         }
+    }
+
+    #[test]
+    fn paste_html_cleans_word_cf_html_google_docs_and_web_computed_styles() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let word = "Version:0.9\r\nStartHTML:0000000097\r\nEndHTML:0000000500\r\nStartFragment:0000000210\r\nEndFragment:0000000480\r\n\
+            <html><head><style>p.MsoNormal{font-size:11pt;color:windowtext;} .Hi{color:#c00000;font-weight:bold;}</style></head><body>\
+            <!--StartFragment--><p class=MsoHeading1>Title<o:p></o:p></p>\
+            <p class=MsoListParagraph style='mso-list:l0 level1 lfo1'><![if !supportLists]><span style='mso-list:Ignore'>·&nbsp;</span><![endif]><span class=Hi>Gr&uuml;&szlig;e</span><o:p></o:p></p>\
+            <!--EndFragment--></body></html>";
+        let mut body = RichBody::new(Doc::default());
+        assert!(body.paste_html(word));
+        let blocks = &body.editor.doc.blocks;
+        assert_eq!(blocks[0].kind, Kind::Heading(1));
+        assert_eq!(blocks[0].text(), "Title");
+        assert_eq!(blocks[1].kind, Kind::Bullet);
+        assert_eq!(blocks[1].text(), "Grüße");
+        assert!(blocks[1].runs[0].marks.bold);
+        assert_eq!(blocks[1].runs[0].marks.color.as_deref(), Some("#c00000"));
+
+        // Hidden-only HTML pastes nothing (returns false so clipboard falls through cleanly)
+        let mut body = RichBody::new(Doc::default());
+        assert!(!body.paste_html(r#"<div style="display:none">secret</div><button>OK</button>"#));
     }
 }
