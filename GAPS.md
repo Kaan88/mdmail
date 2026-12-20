@@ -113,6 +113,20 @@ planned, or delete it:
   geometry with a real Windows IME.
 - **Font pass (S) [G-092].** Compare font sizes and weights with Bulwark by view on the hidden desktop.
 
+## Owner todos (2026-12-20)
+
+- **Cache avatars better.** mdmail already keeps sender pictures on disk for each account
+  (`src/avatars.rs`, `src/avatars/disk.rs`): photos and favicons for 14 days, brand logos (BIMI) and "no
+  picture" answers for 1 day, up to 32 MB. What still makes a known sender show initials first, from
+  reading the code (the owner sees the initials for a moment, 2026-12-20; how long is not measured):
+  - An expired picture is dropped and fetched again, and the start-up sweep deletes it, so initials show
+    until the new one arrives, or for as long as the PC is offline. Keep showing the old picture and
+    replace it in the background (a brand logo not past its certificate's end).
+  - After a restart each sender's sources are tried one after another (brand logo, Gravatar, favicon),
+    each on a worker thread, and the web sources wait until contacts have loaded. Remember which source
+    answered last, and read the disk cache before the first list is drawn.
+  - Junk, failed-DMARC and the remote content settings must still decide first, before any kept picture.
+
 ## Owner todos (2026-12-18)
 
 - Later (#137 review): the composer test accepts "Send later" already lit by the pointer without
