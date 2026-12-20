@@ -679,6 +679,20 @@ pub fn show_moment(stored: &str, tz: Tz) -> String {
     if is_day_start(t, tz) { l.format("%Y-%m-%d").to_string() } else { l.format("%Y-%m-%d %H:%M").to_string() }
 }
 
+/// Where `now` falls in an automatic reply's date range (Bulwark #2219).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeriodState<'a> { Active, Scheduled(&'a str), Ended(&'a str) }
+
+pub fn period_state<'a>(from: Option<&'a str>, until: Option<&'a str>, now: DateTime<Utc>) -> PeriodState<'a> {
+    if let Some(f) = from.filter(|s| moment_instant(s).is_some_and(|t| now < t)) {
+        return PeriodState::Scheduled(f);
+    }
+    if let Some(u) = until.filter(|s| moment_instant(s).is_some_and(|t| now > t)) {
+        return PeriodState::Ended(u);
+    }
+    PeriodState::Active
+}
+
 /// The fields of the last saved automatic reply used to plan filter updates.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reply { pub is_enabled: bool, pub from: Option<String>, pub to: Option<String> }
@@ -1053,6 +1067,19 @@ mod tests {
         assert_eq!(decode_entities("&#0000000000065;&#x00000000041;&#0;"), "AA\u{fffd}");
         assert_eq!(decode_entities("&#123456789;x"), "\u{fffd}x");
         assert_eq!(decode_entities("&#x000000000;"), "\u{fffd}");
+    }
+
+    #[test]
+    fn period_state_distinguishes_scheduled_active_and_ended() {
+        let from = Some("2026-12-10T08:00:00Z");
+        let until = Some("2026-12-20T18:00:00Z");
+        assert_eq!(period_state(from, until, t("2026-12-10T07:59:59Z")), PeriodState::Scheduled("2026-12-10T08:00:00Z"));
+        assert_eq!(period_state(from, until, t("2026-12-10T08:00:00Z")), PeriodState::Active);
+        assert_eq!(period_state(from, until, t("2026-12-20T18:00:00Z")), PeriodState::Active);
+        assert_eq!(period_state(from, until, t("2026-12-20T18:00:01Z")), PeriodState::Ended("2026-12-20T18:00:00Z"));
+        assert_eq!(period_state(None, None, t("2026-12-25T00:00:00Z")), PeriodState::Active);
+        assert_eq!(period_state(None, until, t("2026-12-25T00:00:00Z")), PeriodState::Ended("2026-12-20T18:00:00Z"));
+        assert_eq!(period_state(from, None, t("2026-12-01T00:00:00Z")), PeriodState::Scheduled("2026-12-10T08:00:00Z"));
     }
 
 }

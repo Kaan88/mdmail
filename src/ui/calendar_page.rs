@@ -1410,13 +1410,14 @@ impl Page {
                 }
             }
             if let Some(ref mut f) = fields.notes {
-                let incoming = ev["description"].as_str().unwrap_or("");
+                let incoming = crate::cal_editor::description_text(ev);
                 if f.superseded {
-                    f.revert_to = incoming.to_string();
+                    f.revert_to = incoming;
                 } else if incoming == f.revert_to {
                     ev["description"] = serde_json::json!(f.sent);
+                    if ev["descriptionContentType"].is_string() { ev["descriptionContentType"] = serde_json::json!("text/plain"); }
                 } else if incoming != f.sent {
-                    f.revert_to = incoming.to_string();
+                    f.revert_to = incoming;
                     f.superseded = true;
                 }
             }

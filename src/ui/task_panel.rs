@@ -322,7 +322,7 @@ impl TaskPanel {
         let date = self.due.date().map(naive);
         let time = self.due.time().filter(|_| date.is_some());
         TaskForm {
-            title: self.title.text().to_string(), notes: self.notes.text().to_string(),
+            title: self.title.text().to_string(), notes: self.notes.text().to_string(), has_description_type: self.base.has_description_type,
             due_date: date.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default(),
             has_time: time.is_some(), due_time: time.map(|t| format!("{:02}:{:02}", t.hour(), t.minute())).unwrap_or_else(|| "09:00".into()),
             priority: self.priority, progress: self.form_progress(), repeat: self.repeat, alert: self.alert,
@@ -417,7 +417,9 @@ impl TaskPanel {
         self.notes_failed = None;
         self.cleared_failed_notes = false;
         self.focus = PFoc::None;
-        TAct::Patch(self.id.clone(), serde_json::Map::from_iter([("description".into(), serde_json::json!(text))]))
+        let mut patch = serde_json::Map::from_iter([("description".into(), serde_json::json!(text))]);
+        if self.base.has_description_type { patch.insert("descriptionContentType".into(), serde_json::json!("text/plain")); }
+        TAct::Patch(self.id.clone(), patch)
     }
 
     /// The changes since the last submission. A failed, unchanged note stays out of automatic
@@ -1147,6 +1149,29 @@ mod tests {
         p.remove_step(0);
         let TAct::Patch(_, patch) = p.flush() else { panic!("a patch") };
         assert_eq!(patch["checklist"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn html_notes_display_as_text_and_retry_writes_text_plain() {
+        let t = json!({"id": "t-html", "@type": "Task", "title": "Spec", "calendarIds": {"c1": true},
+            "progress": "needs-action", "priority": 5,
+            "description": "<p>First line<br>Second <em>line</em></p>", "descriptionContentType": "text/html"});
+        let it = TaskItem { id: "t-html".into(), title: "Spec".into(), form: cal_extra::task_form(Some(&t)), ..Default::default() };
+        let mut p = TaskPanel::new(&it, vec![("c1".into(), "My tasks".into(), [1, 2, 3])], NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(), 1);
+        assert_eq!(p.notes.text(), "First line\nSecond line");
+        assert_eq!(p.flush(), TAct::None);
+        p.set_priority(1);
+        let TAct::Patch(_, patch) = p.flush() else { panic!("priority patch") };
+        assert!(!patch.contains_key("description") && !patch.contains_key("descriptionContentType"));
+        p.set_notes("Edited note");
+        let TAct::Patch(_, patch) = p.flush() else { panic!("notes patch") };
+        assert_eq!(patch["description"], "Edited note");
+        assert_eq!(patch["descriptionContentType"], "text/plain");
+        // Retrying a failed note edit also sets descriptionContentType to text/plain.
+        p.notes_failed("First line\nSecond line", "Edited note");
+        let TAct::Patch(_, retry) = p.retry_notes() else { panic!("retry patch") };
+        assert_eq!(retry["description"], "Edited note");
+        assert_eq!(retry["descriptionContentType"], "text/plain");
     }
 
     #[test]

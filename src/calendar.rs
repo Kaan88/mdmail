@@ -604,7 +604,7 @@ fn expand_in_budget(events: &[Value], people: &[Value], cp: &CalPrefs, from: Nai
             continue;
         }
         let all_day = e["showWithoutTime"] == true;
-        let zone = if all_day { None } else { e["timeZone"].as_str().filter(|z| !z.is_empty()) };
+        let zone = recurrence::event_zone(e["start"].as_str(), e["timeZone"].as_str(), all_day);
         // the window on the event's own clock, a day wider for zones far from the user's
         let (zf, zt) = (recurrence::local_to_zone(f, zone) - Duration::days(1), recurrence::local_to_zone(t, zone) + Duration::days(1));
         let id = e["id"].as_str().unwrap_or("").to_string();
@@ -1190,17 +1190,32 @@ pub fn set_call(c: &Client, method: &str, args: Value) -> Result<(), String> {
 
 // ---------------- invitations & export ----------------
 
-/// The user's own participant in an event and its answer (Bulwark getUserParticipantId):
-/// matched by calendarAddress / email against the login and identities.
+/// The user's own participant in an event and its answer (Bulwark `matchingParticipant`, #1793):
+/// when several of the user's addresses are invited (e.g. a group alias next to the user), the
+/// one that answered wins, then the one whose address comes first in `mine`.
 pub fn participation_in(e: &Value, mine: &[String]) -> Option<(String, String)> {
     let ps = e["participants"].as_object()?;
-    let is_me = |p: &Value| {
-        let addr = participant_email(p);
-        !addr.is_empty() && mine.iter().any(|m| m.eq_ignore_ascii_case(&addr))
+    let lower: Vec<String> = mine.iter().map(|m| m.trim().to_lowercase()).collect();
+    let strip = |s: &str| {
+        let s = s.trim();
+        let s = if s.len() >= 7 && s[..7].eq_ignore_ascii_case("mailto:") { &s[7..] } else { s };
+        s.to_lowercase()
     };
-    // organizers don't answer their own events
-    let (pid, p) = ps.iter().find(|(_, p)| is_me(p) && p["roles"]["owner"] != true)?;
-    Some((pid.clone(), p["participationStatus"].as_str().unwrap_or("needs-action").to_string()))
+    let matches = |p: &Value, addr: &str| {
+        p["email"].as_str().is_some_and(|e| strip(e) == addr)
+            || p["calendarAddress"].as_str().is_some_and(|e| strip(e) == addr)
+            || p["sendTo"].as_object().is_some_and(|o| o.values().any(|v| v.as_str().is_some_and(|e| strip(e) == addr)))
+    };
+    let mut best: Option<(usize, &String, &str)> = None;
+    for (pid, p) in ps {
+        // organizers don't answer their own events
+        if p["roles"]["owner"] == true { continue; }
+        let Some(pos) = lower.iter().position(|m| !m.is_empty() && matches(p, m)) else { continue };
+        let status = p["participationStatus"].as_str().filter(|s| !s.is_empty()).unwrap_or("needs-action");
+        let rank = if status != "needs-action" { 0 } else { lower.len() } + pos;
+        if best.is_none_or(|(r, _, _)| rank < r) { best = Some((rank, pid, status)); }
+    }
+    best.map(|(_, pid, status)| (pid.clone(), status.to_string()))
 }
 
 /// A participant's address (calendarAddress, the retired sendTo.imip, or email), without mailto:.
@@ -1721,6 +1736,30 @@ mod glance_tests {
         assert_eq!(my_rsvp(&evs[0], &mine), Some(("m".into(), "accepted".into(), String::new())));
         // the organizer has no answer to give
         assert_eq!(my_rsvp(&evs[0], &["org@x.org".to_string()]), None);
+    }
+
+    #[test]
+    fn several_own_addresses_invited_prefers_answered_then_first_address() {
+        // Group alias listed first and unanswered; user's own address answered (#1793).
+        let ev = json!({"id": "e1", "participants": {
+            "a_team": {"calendarAddress": "mailto:team@example.com", "roles": {"attendee": true}, "participationStatus": "needs-action"},
+            "b_me": {"calendarAddress": "mailto:me@example.com", "roles": {"attendee": true}, "participationStatus": "accepted", "participationComment": "On site"},
+            "o": {"calendarAddress": "mailto:org@example.com", "roles": {"owner": true}}
+        }});
+        let mine = vec!["team@example.com".into(), "me@example.com".into()];
+        assert_eq!(participation_in(&ev, &mine), Some(("b_me".into(), "accepted".into())));
+        assert_eq!(my_rsvp(&ev, &mine), Some(("b_me".into(), "accepted".into(), "On site".into())));
+
+        // Declined on the second address also beats needs-action on the first.
+        let mut declined = ev.clone();
+        declined["participants"]["b_me"]["participationStatus"] = json!("declined");
+        assert_eq!(participation_in(&declined, &mine), Some(("b_me".into(), "declined".into())));
+
+        // When none answered, the address earlier in `mine` wins (even if listed later in the map).
+        let mut open = ev;
+        open["participants"]["b_me"]["participationStatus"] = json!("needs-action");
+        assert_eq!(participation_in(&open, &["me@example.com".into(), "team@example.com".into()]), Some(("b_me".into(), "needs-action".into())));
+        assert_eq!(participation_in(&open, &["team@example.com".into(), "me@example.com".into()]), Some(("a_team".into(), "needs-action".into())));
     }
 
     #[test]
