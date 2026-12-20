@@ -1180,6 +1180,7 @@ fn is_dark_neutral((r, g, b): (u8, u8, u8)) -> bool {
 /// when paired with a dark neutral highlight (dark-mode / VS Code spans). Coloured text and real
 /// highlights stay.
 fn finalize_marks(mut marks: RunMarks) -> RunMarks {
+    use crate::ui::calendar_page::contrast;
     if let Some(fg) = marks.color {
         if is_light_neutral(fg) {
             match marks.highlight {
@@ -1191,6 +1192,15 @@ fn finalize_marks(mut marks: RunMarks) -> RunMarks {
                 Some(_) => {}
             }
         }
+    }
+    let rgb = |(r, g, b)| [r, g, b];
+    // a link copied from a dark page is too pale for a white one: it takes the plain link colour
+    if marks.link.is_some() && marks.highlight.is_none() && marks.color.is_some_and(|c| contrast(rgb(c), [255; 3]) < 3.0) {
+        marks.color = None;
+    }
+    // ordinary text is dark where the message is read: it cannot stand on a dark marking
+    if marks.color.is_none() && marks.highlight.is_some_and(|c| contrast(rgb(c), [0; 3]) < 4.5) {
+        marks.highlight = None;
     }
     marks
 }
@@ -3192,6 +3202,20 @@ second</code></p>
         assert!(t1.elapsed().as_secs() < 5, "4096 rules x 50k <p> took {:?}", t1.elapsed());
         assert!(cleaned.contains("color:#1d4ed8"), "inline style still works past rule budget");
         assert!(cleaned.ends_with("</p>"));
+    }
+
+    #[test]
+    fn a_copy_from_a_dark_page_reads_on_a_white_one() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let marks = |html: &str| import_cleaned(html)[0].runs[0].marks.clone();
+        let pale = marks("<p><a href='https://example.org/' style='color:#a4cefe'>Pale link</a></p>");
+        assert!(pale.link.is_some() && pale.color.is_none(), "{pale:?}");
+        assert_eq!(marks("<p><a href='https://example.org/' style='color:#0563c1'>Link</a></p>").color.as_deref(), Some("#0563c1"));
+        // a chosen text colour stays, also a light one
+        assert_eq!(marks("<p><span style='color:#ffc000'>Gold</span></p>").color.as_deref(), Some("#ffc000"));
+        assert_eq!(marks("<p><span style='background-color:#002040'>Dark</span></p>").highlight, None);
+        assert_eq!(marks("<p><span style='background-color:#002040;color:#a4cefe'>Both</span></p>").highlight.as_deref(), Some("#002040"));
+        assert_eq!(marks("<p><span style='background-color:#00ff00'>Green</span></p>").highlight.as_deref(), Some("#00ff00"));
     }
 
     #[test]
