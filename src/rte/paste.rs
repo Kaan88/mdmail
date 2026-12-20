@@ -2943,9 +2943,14 @@ impl<'a> Emitter<'a> {
                             let colspan = attr_val(attrs, "colspan").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(1).clamp(1, 64);
                             let rowspan = attr_val(attrs, "rowspan").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(1).clamp(1, 64);
                             let width = if colspan == 1 {
-                                decls.width.and_then(|w| resolve_width_px(w, self.table_width_px))
-                                    .or_else(|| attr_val(attrs, "width").and_then(|v| parse_html_width_px(v, self.table_width_px)))
-                                    .unwrap_or(0)
+                                let css = decls.width.and_then(|w| resolve_width_px(w, self.table_width_px));
+                                let attr = attr_val(attrs, "width").and_then(|v| parse_html_width_px(v, self.table_width_px));
+                                // mdmail's own sent cells: the style's width leaves out the 20 px of padding
+                                // and the attribute holds the column's width; taking the style would narrow
+                                // every column by 20 px at each copy from the reader and paste
+                                let sent_by_mdmail = attr_val(attrs, "style")
+                                    .is_some_and(|s| s.split_whitespace().collect::<String>().contains("padding:6px10px"));
+                                (if sent_by_mdmail { attr.or(css) } else { css.or(attr) }).unwrap_or(0)
                             } else { 0 };
                             let borders = resolve_borders(&decls.borders, self.excel);
                             let color = finalize_marks(RunMarks { color: st.marks.color, ..Default::default() }, st.on_dark_bg, st.cell_bg).color;
@@ -4208,6 +4213,17 @@ second</code></p>
             assert_eq!(b.len(), 1, "{sample}: {b:?}");
             assert_eq!(b[0].kind, Kind::Heading(2), "{sample}");
             assert_eq!(b[0].text(), "Title", "{sample}");
+        }
+    }
+
+    #[test]
+    fn a_table_mdmail_sent_keeps_its_column_widths_when_copied_from_the_reader_and_pasted() {
+        let cell = "border:1px solid #d4d4d8;padding:6px 10px;vertical-align:top";
+        for colgroup in ["", r#"<colgroup><col width="120" style="width:120px"><col width="180" style="width:180px"></colgroup>"#] {
+            let frag = format!(r#"<table width="300" style="border-collapse:collapse;width:300px">{colgroup}<tr><td width="120" style="width:100px;{cell}">A</td><td width="180" style="width:160px;{cell}">B</td></tr><tr><td style="{cell}">C</td><td style="{cell}">D</td></tr></table>"#);
+            let (cleaned, _) = clean_for_import(&make_cf_html("", &frag));
+            let blocks = html::import(&cleaned);
+            assert_eq!(blocks.iter().map(|b| b.kind.cell_width()).collect::<Vec<_>>(), [120, 180, 120, 180], "{colgroup:?}\n{cleaned}");
         }
     }
 
