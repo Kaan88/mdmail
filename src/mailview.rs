@@ -255,54 +255,85 @@ m(true);try{if(f._ro)f._ro.disconnect();f._ro=new RO(ro);f._ro.observe(gBody.cal
 // (in a conversation the view is cut to what shows, every scroll: that is no new height). A frame
 // kept and shown again (`swap`) is watched again: its listener calls the newest watch only.
 f._m=m;try{if(!f._rl){f._rl=1;addL.call(gView.call(f.contentDocument),'resize',function(){if(!conv)requestAnimationFrame(function(){if(f._m)f._m(false)})})}}catch(e){}}
-// The horizontal scrollbar of a page wider than its view, where the engine paints none (Servo:
-// `hbRGB`, the thumb's light and dark colours, stamped by servo_shell_html). It is the shell's own,
-// in the shell's document, so nothing in a message can hide, move or imitate it there, and it only
-// pans the page. It looks as scrollbar_css draws the others': the frame ends HB px above the
-// view's bottom edge and the bar takes that strip, so it covers none of the message (`height`
-// counts it). In a conversation the view is the part on screen, and the bar is at its bottom.
-var HB=12,hb=null,hbT=null,hbCover=null,hbDrag=null,hbHot=false,hbQ=0;
-// the page pans: wider than its view, and its overflow not hidden (the root's own, else the body's)
-function hbPans(f){var d=f.contentDocument,e=gDE.call(d);if(gSW.call(e)<=gCW.call(e)+1)return false;
-var c=gCS(e),o=c.overflowX,b=gBody.call(d);if(o==='visible'&&c.overflowY==='visible'&&b)o=gCS(b).overflowX;return o!=='hidden'&&o!=='clip'}
-// gives the frame its strip, or takes it back (a page whose width follows its view's height
-// cannot flip it for ever: after a few turns at one width the strip stays)
-function hbFit(f){if(!hbRGB)return false;try{var on=hbPans(f)?1:0,w=window.innerWidth;if(on===(f._hb||0))return false;
-if(f._hbW!==w){f._hbW=w;f._hbN=0}if(!on&&f._hbN>=8)return false;f._hbN++;f._hb=on;f.style.height=on?'calc(100% - '+HB+'px)':'100%';return true}catch(e){return false}}
-function hbHide(){hbEnd();hbHot=false;if(hb){hb.style.display='none';hb.style.opacity=''}}
+// The scrollbars of a page larger than its view, where the engine paints none (Servo: `hbRGB`, the
+// thumb's light and dark colours, stamped by servo_shell_html). They are the shell's own, in the
+// shell's document, so nothing in a message can hide, move or imitate them there, and they only
+// scroll the page. They look as scrollbar_css draws the others': the frame ends HB px short of the
+// view's right and bottom edges and the bars take those strips, so they cover none of the message
+// (`height` counts them). In a conversation the view is the part on screen: the horizontal bar is
+// at its bottom, and there is no vertical one (the reader scrolls it).
+// A frame's `_hb` and `_vb` say which it has; below, v is 1 for the vertical bar.
+var HB=12,hb=null,hbCover=null,hbDrag=null,hbQ=0,hbRoom=0,hbRoomW=0;
+// which ways the user can scroll the page (the root's overflow, else the body's: hidden is none)
+function hbWays(f){var d=f.contentDocument,c=gCS(gDE.call(d)),b=gBody.call(d);if(c.overflowX==='visible'&&c.overflowY==='visible'&&b)c=gCS(b);
+var on=function(o){return o!=='hidden'&&o!=='clip'};return [on(c.overflowX),!conv&&on(c.overflowY)]}
+function hbOver(f){var e=gDE.call(f.contentDocument);return [gSW.call(e)-gCW.call(e),gSH.call(e)-gCH.call(e)]}
+// (the frame's own box is read, so that its document has the new size for what is read next)
+function hbSet(f,h,v){f._hb=h;f._vb=v;f.style.height=h?'calc(100% - '+HB+'px)':'100%';f.style.width=v?'calc(100% - '+HB+'px)':'100%';gCW.call(f)}
+// Gives the frame the strips its page needs, in one go, as Chromium does: a bar is added where the
+// page overflows, and the page laid out again beside it. A bar the page stopped needing goes only
+// if the page still fits without it, so one that is taller when wider does not flip. Nothing is
+// tried again until the page or its view changes size. Answers whether a strip came or went.
+// A page that outgrew a slot it could have more of (the reader sizes a short mail's to its page,
+// hbRoom is the most it had) waits a moment for that room before the vertical bar.
+function hbFit(f){if(!hbRGB)return false;try{var w=window.innerWidth,r=window.innerHeight,e=gDE.call(f.contentDocument),h=f._hb||0,v=f._vb||0,
+sig=function(){return [w,r,conv,gSW.call(e),gSH.call(e),gCW.call(e),gCH.call(e)].join()};
+if(hbRoomW!==w){hbRoomW=w;hbRoom=0}if(!conv)hbRoom=Math.max(hbRoom,r);if(f._hbSig===sig())return false;
+var ways=hbWays(f),o=hbOver(f),wait=false,nh=ways[0]&&o[0]>1?1:0,nv=ways[1]&&o[1]>1?1:0;
+if(h&&v&&nh&&nv&&o[0]<=HB&&o[1]<=HB)nh=nv=0;
+if(nv&&!v&&o[1]+gCH.call(e)<=hbRoom-(h||nh?HB:0)){var live=f===cur||f===nxt;if(live&&!f._hbT){f._hbT=Date.now();setTimeout(hbSoon,160)}
+if(!live||Date.now()-f._hbT<150){nv=0;wait=true}else hbRoom=r}else f._hbT=0;
+var x=gSL.call(e)||0,y=gST.call(e)||0;if(nh<h||nv<v||nh>h||nv>v)hbSet(f,nh,nv);
+for(var i=0;i<2;i++){o=hbOver(f);var mh=nh||(ways[0]&&o[0]>1?1:0),mv=nv||(ways[1]&&o[1]>1&&!wait?1:0);if(mh===nh&&mv===nv)break;nh=mh;nv=mv;hbSet(f,nh,nv)}
+if((gSL.call(e)||0)!==x||(gST.call(e)||0)!==y){f._exp=y;f.contentWindow.scrollTo(x,y)}
+if(nh&&f._hbBack===undefined)f._hbBack=hbBack(f);f._hbSig=wait?null:sig();return nh!==h||nv!==v}catch(x){return false}}
+// the page runs to the left of where it starts (right to left): whether it scrolls below 0, as the
+// root's and the body's directions may differ
+function hbBack(f){var d=f.contentDocument,e=gDE.call(d),x=gSL.call(e)||0,y=gST.call(e)||0,w=f.contentWindow;if(x)return x<0;
+if(gCS(e).direction!=='rtl'&&gCS(gBody.call(d)).direction!=='rtl')return false;f._exp=y;w.scrollTo(-1,y);var on=gSL.call(e)<0;w.scrollTo(x,y);return on}
+// CSS px for one unit of a wheel event (Servo's pixels are the screen's)
+function wheelPx(e){return e.deltaMode===1?40:e.deltaMode===2?400:1/(window.devicePixelRatio||1)}
+function hbHide(){hbEnd();if(hb)hb.forEach(function(b){b.hot=false;b.s.style.display='none';b.s.style.opacity=''})}
 function hbSoon(){if(!hbRGB||hbQ)return;hbQ=1;requestAnimationFrame(function(){hbQ=0;hbPlace()})}
-// where the page is and how far it pans: p of max (a right-to-left page counts from its right edge)
-function hbAt(f){var e=gDE.call(f.contentDocument),v=gCW.call(e),w=gSW.call(e),x=gSL.call(e)||0,max=Math.max(1,w-v),
-rtl=x<0||gCS(e).direction==='rtl'||gCS(gBody.call(f.contentDocument)).direction==='rtl',len=Math.min(v,Math.max(28,Math.round(v*v/w)));
-return {v:v,max:max,rtl:rtl,p:Math.min(max,Math.max(0,rtl?max+x:x)),len:len,room:v-len}}
-function hbTo(f,a,p){p=Math.min(a.max,Math.max(0,p));f.contentWindow.scrollTo(a.rtl?p-a.max:p,gST.call(gDE.call(f.contentDocument))||0);noteEng(f);hbPlace()}
-function hbLook(){var on=hbHot||hbDrag;hbT.style.borderWidth=on?'1px 0 3px 0':'6px 0 3px 0';hbT.style.backgroundColor='rgba('+hbRGB[hb._dark?1:0]+','+(on?'.85':'.55')+')'}
-function hbEnd(){hbDrag=null;if(hbCover)hbCover.style.display='none';if(hbT)hbLook()}
-function hbMake(){hb=document.createElement('div');hb.setAttribute('aria-hidden','true');
-hb.style.cssText='all:initial;position:fixed;left:0;right:0;bottom:0;height:'+HB+'px;overflow:hidden;cursor:default;z-index:2147483646';
-hbT=document.createElement('div');hbT.style.cssText='all:initial;position:absolute;left:0;top:0;box-sizing:border-box;height:'+HB+'px;border:solid transparent;background-clip:padding-box;border-radius:6px;cursor:default';
+// the page along one bar: its view, and how far it is scrolled, p of max (across a page that runs
+// to the left, counted from its left end); the thumb's length and the room it moves in
+function hbAt(f,v){var d=f.contentDocument,e=gDE.call(d),n=(v?gCH:gCW).call(e),all=(v?gSH:gSW).call(e),x=(v?gST:gSL).call(e)||0,max=Math.max(1,all-n),
+rtl=!v&&!!f._hbBack,len=Math.min(n,Math.max(28,Math.round(n*n/all)));
+return {n:n,max:max,rtl:rtl,p:Math.min(max,Math.max(0,rtl?max+x:x)),len:len,room:n-len}}
+function hbTo(f,v,a,p){var e=gDE.call(f.contentDocument);p=Math.min(a.max,Math.max(0,p));
+f.contentWindow.scrollTo(v?gSL.call(e)||0:a.rtl?p-a.max:p,v?p:gST.call(e)||0);noteEng(f);hbPlace()}
+function hbLook(b){var on=b.hot||hbDrag&&hbDrag.b===b,w=on?1:6;b.t.style.borderWidth=b.v?'0 3px 0 '+w+'px':w+'px 0 3px 0';
+b.t.style.backgroundColor='rgba('+hbRGB[b.dark?1:0]+','+(on?'.85':'.55')+')'}
+function hbEnd(){var g=hbDrag;hbDrag=null;if(hbCover)hbCover.style.display='none';if(g)hbLook(g.b)}
+function hbMake(v){var b={v:v,hot:false,dark:false,s:document.createElement('div'),t:document.createElement('div')},across=v?'width:':'height:';b.s.setAttribute('aria-hidden','true');
+b.s.style.cssText='all:initial;position:fixed;right:0;bottom:0;'+(v?'top:0;':'left:0;')+across+HB+'px;overflow:hidden;cursor:default;z-index:2147483646';
+b.t.style.cssText='all:initial;position:absolute;left:0;top:0;box-sizing:border-box;'+across+HB+'px;border:solid transparent;background-clip:padding-box;border-radius:6px;cursor:default';
+// (over and out: Servo sends no enter or leave to an element reached from a frame or left for one)
+b.t.addEventListener('mouseover',function(){b.hot=true;hbLook(b)});b.t.addEventListener('mouseout',function(){b.hot=false;hbLook(b)});
+// the thumb is dragged; a press beside it scrolls by a view, less a little, towards the pointer
+b.s.addEventListener('mousedown',function(e){e.preventDefault();var f=cur;if(e.button!==0||!f)return;try{var a=hbAt(f,v),l=a.room*a.p/a.max,x=v?e.clientY:e.clientX;
+if(x>=a.n)return;if(x<l||x>=l+a.len){hbTo(f,v,a,a.p+(x<l?-1:1)*Math.max(a.n*.875,a.n-40));return}
+hbDrag={f:f,b:b,x:x,p:a.p};hbCover.style.display='block';hbLook(b)}catch(x){}});
+// the wheel over the bar scrolls the message (up and down in a conversation is the reader's: wh)
+b.s.addEventListener('wheel',function(e){var f=cur;if(e.defaultPrevented||!f)return;e.preventDefault();var k=wheelPx(e);
+try{f.contentWindow.scrollBy(e.deltaX*k,e.deltaY*k)}catch(x){}},{passive:false});
+b.s.appendChild(b.t);document.body.appendChild(b.s);return b}
+function hbBuild(){hb=[hbMake(0),hbMake(1)];
 // over the whole view during a drag: the moves come here, not to the message under the pointer
 // (Servo hands the pointer to the frame under an element unless that element is a scrolling one)
 hbCover=document.createElement('div');hbCover.style.cssText='all:initial;position:fixed;left:0;top:0;right:0;bottom:0;display:none;overflow:auto;cursor:default;z-index:2147483647';
-// (over and out: Servo sends no enter or leave to an element reached from a frame or left for one)
-hbT.addEventListener('mouseover',function(){hbHot=true;hbLook()});hbT.addEventListener('mouseout',function(){hbHot=false;hbLook()});
-// the thumb is dragged; a press beside it pans by a view's width, less a little, towards the pointer
-hb.addEventListener('mousedown',function(e){e.preventDefault();var f=cur;if(e.button!==0||!f)return;try{var a=hbAt(f),l=a.room*a.p/a.max,x=e.clientX;
-if(x<l||x>=l+a.len){hbTo(f,a,a.p+(x<l?-1:1)*Math.max(a.v*.875,a.v-40));return}
-hbDrag={f:f,x:x,p:a.p};hbCover.style.display='block';hbLook()}catch(x){}});
 hbCover.addEventListener('mousemove',function(e){var g=hbDrag;if(!g||g.f!==cur||!(e.buttons&1)){hbEnd();return}
-try{var a=hbAt(g.f);if(a.room>0)hbTo(g.f,a,g.p+(e.clientX-g.x)*a.max/a.room)}catch(x){}});
+try{var a=hbAt(g.f,g.b.v);if(a.room>0)hbTo(g.f,g.b.v,a,g.p+((g.b.v?e.clientY:e.clientX)-g.x)*a.max/a.room)}catch(x){}});
 hbCover.addEventListener('mouseout',hbEnd);
 // (let go before the cover was drawn, the button-up is the thumb's)
-document.addEventListener('mouseup',hbEnd,true);
-// the wheel over the bar scrolls the message (up and down in a conversation is the reader's: wh)
-hb.addEventListener('wheel',function(e){var f=cur;if(e.defaultPrevented||!f)return;e.preventDefault();var k=e.deltaMode===1?40:e.deltaMode===2?400:1;
-try{f.contentWindow.scrollBy(e.deltaX*k,e.deltaY*k)}catch(x){}},{passive:false});
-document.body.appendChild(hb);hb.appendChild(hbT);document.body.appendChild(hbCover)}
-// the bar as the page on screen stands now (`show`: the page is about to come into view)
+document.addEventListener('mouseup',hbEnd,true);document.body.appendChild(hbCover)}
+// the bars as the page on screen stands now (`show`: the page is about to come into view)
 function hbPlace(show){if(!hbRGB)return;var f=cur;if(!f||!show&&f.style.visibility==='hidden'){hbHide();return}
-try{if(hbFit(f)&&f._m)f._m(false);if(!f._hb){hbHide();return}if(!hb)hbMake();
-var a=hbAt(f);hb._dark=darkBg(f._bg);hb.style.backgroundColor=f._bg;hbT.style.width=a.len+'px';hbT.style.left=Math.round(a.room*a.p/a.max)+'px';hbLook();hb.style.display='block'}catch(e){hbHide()}}
+try{if(hbFit(f)&&f._m)f._m(false);if(!f._hb&&!f._vb){hbHide();return}if(!hb)hbBuild();
+hb.forEach(function(b){if(!(b.v?f._vb:f._hb)){if(hbDrag&&hbDrag.b===b)hbEnd();b.hot=false;b.s.style.display='none';return}
+var a=hbAt(f,b.v),at=Math.round(a.room*a.p/a.max)+'px';b.dark=darkBg(f._bg);b.s.style.backgroundColor=f._bg;
+if(b.v){b.t.style.height=a.len+'px';b.t.style.top=at}else{b.s.style.right=f._vb?HB+'px':'0';b.t.style.width=a.len+'px';b.t.style.left=at}
+hbLook(b);b.s.style.display='block'})}catch(e){hbHide()}}
 // "Copy code" over each <pre><code> of the page on screen (at most 80). The buttons are drawn in
 // the shell's own document, above the frame, so no style of the message reaches them: a message
 // cannot hide one, stretch it over the page or move it off its block. At the click the button is
@@ -361,23 +392,26 @@ function codeStyle(dark){return 'all:initial;position:fixed;display:block;box-si
 function darkBg(bg){var m=/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(bg||'');if(!m)return false;return (parseInt(m[1],16)*299+parseInt(m[2],16)*587+parseInt(m[3],16)*114)/1000<128}
 function codeBuild(){codeClear();hbPlace(true);var f=cur,d=null;if(!f)return;try{d=f.contentDocument}catch(e){}if(!d)return;codeSheet(d);
 var pres=qsa.call(d,'pre'),list=[];for(var i=0;i<pres.length&&list.length<80;i++){var c=qs1.call(pres[i],'code');if(c)list.push([pres[i],c])}
-// (Servo hands the pointer to the frame under an element unless that element is a scrolling one)
-if(!list.length)return;var st=codeStyle(darkBg(f._bg))+(frameRO?'overflow:auto;':'');
+if(!list.length)return;var st=codeStyle(darkBg(f._bg));
 cbox=document.createElement('div');cbox.style.cssText='all:initial;position:fixed;left:0;top:0;width:0;height:0;overflow:visible;z-index:2147483647';
 // the wheel over a button scrolls the message under it (in a conversation the reader takes it: wh)
-cbox.addEventListener('wheel',function(e){if(conv)return;e.preventDefault();try{f.contentWindow.scrollBy(e.deltaX,e.deltaY)}catch(x){}},{passive:false});
+cbox.addEventListener('wheel',function(e){if(conv)return;e.preventDefault();var k=frameRO?wheelPx(e):1;try{f.contentWindow.scrollBy(e.deltaX*k,e.deltaY*k)}catch(x){}},{passive:false});
 for(var j=0;j<list.length;j++)(function(pre,code){var b=document.createElement('button');b.type='button';b.textContent='Copy code';b.style.cssText=st;b._pre=pre;b._code=code;b._f=f;
 b.setAttribute('aria-label','Copy code: preview the text first');
+// (Servo hands the pointer to the frame under an element unless that element is a scrolling one:
+// a clear one inside the button takes it)
+if(frameRO){var g=document.createElement('div');g.style.cssText='all:initial;position:absolute;left:0;top:0;width:100%;height:100%;overflow:auto;cursor:pointer';b.appendChild(g)}
 b.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();if(!e.isTrusted||cur!==f||!cbox||b.parentNode!==cbox||!codeOk(b))return;
 var t=codeText(code);if(t===null)post('code:'+JSON.stringify([f._s,'','size']));else post('code:'+JSON.stringify([f._s,t]))});cbox.appendChild(b)})(list[j][0],list[j][1]);
 document.body.appendChild(cbox);codePlace()}
 // each button at the top right of its block while the block is on screen and wide enough (on a
 // block shorter than the button, it hangs from the block's top edge)
-function codePlace(){if(!cbox)return;var vw=window.innerWidth,vh=window.innerHeight,bs=cbox.children;
+function codePlace(){if(!cbox)return;var vw=window.innerWidth-(cur&&cur._vb?HB:0),vh=window.innerHeight-(cur&&cur._hb?HB:0),bs=cbox.children;
 for(var i=0;i<bs.length;i++){var b=bs[i],pre=b._pre,r=null;try{if(b._f===cur&&blockShows(pre))r=gBCR.call(pre)}catch(e){}
 if(!r||r.bottom<=0||r.top>=vh||r.right<=0||r.left>=vw){b.style.display='none';continue}
 b.style.display='block';var w=b.offsetWidth,h=b.offsetHeight;if(r.width<w+8||r.height<8){b.style.display='none';continue}
 var y=r.height>=h+6?Math.max(Math.min(Math.max(r.top,0)+3,r.bottom-h-3),r.top+3):r.top+Math.min(2,(r.height-1)/2);
+if(cur&&cur._hb&&y+h>vh){b.style.display='none';continue}
 b.style.left=Math.round(Math.min(r.right,vw)-w-4)+'px';b.style.top=Math.round(y)+'px'}}
 // at the click: the button is as the shell drew it, a small box at the top right of its block
 // (inside it, or hanging from its top edge when the block is shorter than the button)
@@ -431,7 +465,7 @@ window.__bb={
 var f=document.createElement('iframe');if(sb!==null)f.setAttribute('sandbox',sb);f.setAttribute('title','Message');
 f.style.cssText='position:absolute;left:0;top:0;width:100%;height:100%;border:0;margin:0;visibility:hidden;opacity:0;background:'+bg;
  f._bg=bg;f._s=s;f._terms=terms||[];nxt=f;var done=false,t0=0;
-function ready(){if(done||seq!==s)return;done=true;post('ready:'+s+':'+pageBg(f))}
+function ready(){if(done||seq!==s)return;done=true;hbFit(f);post('ready:'+s+':'+pageBg(f))}
  addL.call(f,'load',function(){try{fix(f.contentDocument,f)}catch(e){}ready()});f.srcdoc=html;document.body.appendChild(f);
 (function poll(){if(done||seq!==s)return;var d=null;try{d=f.contentDocument}catch(e){}
  if(d&&laidOut(d)){fix(d,f);if(!t0)t0=Date.now();if(imgsDone(d)||Date.now()-t0>350){requestAnimationFrame(ready);return}}
@@ -450,7 +484,7 @@ else{f.style.opacity='1';f.style.visibility='visible';if(old)retire(old)}
 // out of view, `Shell::page_held`, comes back on it and must not bring the picture before along)
 watch(f,s);requestAnimationFrame(function(){requestAnimationFrame(function(){post('revealed:'+s)})})},
 card:function(){card=true},
-conv:function(on){var was=conv;conv=!!on;if(!conv)atY=0;if(cur){ov(cur);if(was&&!conv)try{cur.contentWindow.scrollTo(0,0)}catch(e){}}},
+conv:function(on){var was=conv;conv=!!on;if(!conv)atY=0;hbSoon();if(cur){ov(cur);if(was&&!conv)try{cur.contentWindow.scrollTo(0,0)}catch(e){}}},
 at:function(y,keep){tipHide();atY=y;if(!cur||!conv)return;try{vTo(cur,y)}catch(e){}
 var f=cur;if(keep){f._keepAnch=1;f._af=0}else{f._keepAnch=0;if(y<=1){f._anch=null}else{if(!f._anch)f._anch=capAnch(f.contentDocument);if(!f._af){f._af=1;requestAnimationFrame(function(){f._af=0;if(cur===f&&conv&&!f._keepAnch)f._anch=capAnch(f.contentDocument)})}}}if(cbox)codePlace()},
 keep:function(){if(nxt)nxt._keep=1;window.__bb.over()},
@@ -506,7 +540,7 @@ over:function(){if(!cur)return;cur.style.visibility='visible';document.documentE
 // the frame on screen (its show number is `_s`): the body menu's script reads it
 cur:function(){return cur},
 cancel:function(s){seq=s;if(nxt){nxt.remove();nxt=null}},
-dim:function(on){if(cur)cur.style.opacity=on?'0.4':'';if(cbox)cbox.style.visibility=on?'hidden':'';if(hb)hb.style.opacity=on?'0.4':''},
+dim:function(on){if(cur)cur.style.opacity=on?'0.4':'';if(cbox)cbox.style.visibility=on?'hidden':'';if(hb)hb.forEach(function(b){b.s.style.opacity=on?'0.4':''})},
 // tests and probes: where each Copy code button is and the text it would post (nothing is posted)
 codes:function(){var v=[];if(!cbox)return v;codePlace();for(var i=0;i<cbox.children.length;i++){var b=cbox.children[i],r=b.getBoundingClientRect();
 v.push({shown:gCS(b).display!=='none',ok:gCS(b).display!=='none'&&codeOk(b),x:r.left,y:r.top,w:r.width,h:r.height,text:codeText(b._code)})}return v},
@@ -602,7 +636,7 @@ pub(crate) fn gtk_shell_html(nonce: &str) -> String {
 #[cfg(feature = "servo-reader")]
 pub(crate) fn servo_shell_html(nonce: &str, card: bool) -> String {
     let thumb = |p: mdshared_ui::theme::Palette| { let [r, g, b] = p.thumb; format!("{r},{g},{b}") };
-    // Servo paints no scrollbars: the shell draws the horizontal one (`hbRGB`)
+    // Servo paints no scrollbars: the shell draws them (`hbRGB`)
     let thumbs = serde_json::json!([thumb(mdshared_ui::theme::LIGHT), thumb(mdshared_ui::theme::DARK)]);
     let html = gtk_shell_html(nonce).replacen("frameRO=false,hbRGB=null", &format!("frameRO=true,hbRGB={thumbs}"), 1);
     if card { html.replacen("reportSelection=false", "reportSelection=true", 1) } else { html }
@@ -2311,10 +2345,10 @@ mod blocked_image_tests {
 mod gtk_post_tests {
     use super::{stamp_post, PLAIN_POST, SHELL_JS};
 
-    /// Only Servo, which paints no scrollbar, gets the shell's own horizontal one; the system
-    /// engines draw theirs (`scrollbar_css`) and their shell never makes it.
+    /// Only Servo, which paints no scrollbars, gets the shell's own; the system engines draw
+    /// theirs (`scrollbar_css`) and their shell never makes them.
     #[test]
-    fn the_shells_own_scrollbar_is_servos_alone() {
+    fn the_shells_own_scrollbars_are_servos_alone() {
         assert!(SHELL_JS.contains("frameRO=false,hbRGB=null,"));
         for guard in ["function hbFit(f){if(!hbRGB)return false;", "function hbPlace(show){if(!hbRGB)return;", "function hbSoon(){if(!hbRGB||hbQ)return;"] {
             assert!(SHELL_JS.contains(guard), "{guard}");
