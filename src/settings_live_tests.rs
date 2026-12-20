@@ -317,18 +317,22 @@ fn verify_conditions_and_actions(alice: &jmap::Client, bob: &jmap::Client, ext: 
     eprintln!("PASS 6 validated all condition and advertised action types and quoting, and delivered a forwarded copy with Inbox kept (reject advertised: {})", sieve::action_offered("reject", ext));
 }
 
-fn confirm_security(c: &jmap::Client, shared: &srv::Shared, action: &str) {
-    let first = security::button(&mut shared.lock().unwrap().sec, action).expect("first press");
-    assert!(!shared.lock().unwrap().sec.busy, "first press started a write");
-    if action == "enc.enable" {
-        let k = shared.lock().unwrap();
-        assert!(k.sec.status.contains("private key") && k.sec.status.contains("cannot decrypt message content"));
-    }
-    first(c, shared).unwrap();
-    std::thread::sleep(Duration::from_millis(510));
-    let second = security::button(&mut shared.lock().unwrap().sec, action).expect("confirm");
-    assert!(shared.lock().unwrap().sec.busy, "second press did not start the requested action");
-    second(c, shared).unwrap_or_else(|e| panic!("confirmed {}: {e}", action.split(':').next().unwrap_or(action)));
+/// Press `action` as the window does: a create runs at the press; a delete and switching encryption
+/// ask first (`delete_prompt`, `confirm_prompt`), and the answer runs it.
+fn press_security(c: &jmap::Client, shared: &srv::Shared, action: &str) {
+    let job = {
+        let st = &mut shared.lock().unwrap().sec;
+        let asks = ["revoke.", "pk.remove:", "enc."].iter().any(|p| action.starts_with(p));
+        assert_eq!(security::delete_prompt(st, action).is_some() || security::confirm_prompt(st, action).is_some(), asks, "{action}");
+        if action == "enc.enable" {
+            let warning = security::confirm_prompt(st, action).unwrap().1;
+            assert!(warning.contains("private key") && warning.contains("cannot decrypt message content"));
+        }
+        let job = if asks { security::confirmed_button(st, action) } else { security::button(st, action) }.expect("the press's job");
+        assert!(st.busy, "the press did not start the requested action: {}", st.status);
+        job
+    };
+    job(c, shared).unwrap_or_else(|e| panic!("{}: {e}", action.split(':').next().unwrap_or(action)));
 }
 
 fn verify_security(alice: &jmap::Client, bob: &jmap::Client) {
@@ -336,7 +340,7 @@ fn verify_security(alice: &jmap::Client, bob: &jmap::Client) {
     for (kind, label) in [("app", "Settings review app password"), ("key", "Settings review API key")] {
         security::load(alice, &alice_cache).unwrap();
         security::edit(&mut alice_cache.lock().unwrap().sec, &format!("{kind}.desc"), &json!(label));
-        confirm_security(alice, &alice_cache, &format!("{kind}.create"));
+        press_security(alice, &alice_cache, &format!("{kind}.create"));
         let secret = alice_cache.lock().unwrap().sec.shown.as_ref().expect("secret shown once").secret.clone();
         alice_cache.lock().unwrap().sec.forget_secrets();
         assert!(alice_cache.lock().unwrap().sec.shown.is_none());
@@ -352,13 +356,13 @@ fn verify_security(alice: &jmap::Client, bob: &jmap::Client) {
             let list = if kind == "app" { &k.sec.app_passwords } else { &k.sec.api_keys };
             list.iter().find(|c| c.description == label).expect("created credential was listed").id.clone()
         };
-        confirm_security(alice, &alice_cache, &format!("revoke.{kind}:{id}"));
+        press_security(alice, &alice_cache, &format!("revoke.{kind}:{id}"));
         assert!(!authenticates(), "the revoked {kind} should be rejected");
         if let Some(trace) = std::env::var_os("MDMAIL_JMAP_TRACE") {
             let trace = std::fs::read_to_string(trace).expect("read the disposable client trace");
             assert!(trace.contains("/set") && !trace.contains(&secret), "credential leaked into the JMAP trace");
         }
-        eprintln!("PASS 10 {kind} required confirmation, secret cleared on exit, authentication worked, then revocation took effect");
+        eprintln!("PASS 10 {kind} was created, its secret cleared on exit, authentication worked, then revocation took effect");
     }
 
     let bob_cache = Arc::new(Mutex::new(srv::Cache::default()));
@@ -374,11 +378,12 @@ fn verify_security(alice: &jmap::Client, bob: &jmap::Client) {
         assert!(k.sec.status.contains("Paste only your public key") && !k.sec.busy);
         security::edit(&mut k.sec, "pk.key", &json!(cert));
     }
-    confirm_security(bob, &bob_cache, "pk.add");
+    press_security(bob, &bob_cache, "pk.add");
     security::load(bob, &bob_cache).unwrap();
     let id = bob_cache.lock().unwrap().sec.public_keys.iter().find(|k| k.description == "Review certificate").unwrap().id.clone();
-    assert!(security::button(&mut bob_cache.lock().unwrap().sec, &format!("enc.pick:{id}")).is_some());
-    confirm_security(bob, &bob_cache, "enc.enable");
+    security::button(&mut bob_cache.lock().unwrap().sec, &format!("enc.pick:{id}"));
+    assert_eq!(bob_cache.lock().unwrap().sec.enc_pick.as_deref(), Some(id.as_str()));
+    press_security(bob, &bob_cache, "enc.enable");
     alice.send(BOB, "fixture encryption delivery", "Bob-only encryption review", None).unwrap();
     let message = wait_mail(bob, "inbox", "fixture encryption delivery");
     let download = |message: &Value| bob.download(message["blobId"].as_str().unwrap(), "review.eml", "message/rfc822").unwrap();
@@ -386,13 +391,13 @@ fn verify_security(alice: &jmap::Client, bob: &jmap::Client) {
     let raw = String::from_utf8_lossy(&mime);
     assert_eq!(message["from"][0]["email"], ALICE);
     assert!(raw.to_ascii_lowercase().contains("pkcs7-mime") && !raw.contains("Bob-only encryption review"));
-    confirm_security(bob, &bob_cache, "enc.disable");
+    press_security(bob, &bob_cache, "enc.disable");
     security::load(bob, &bob_cache).unwrap();
     assert!(!bob_cache.lock().unwrap().sec.encryption.enabled());
     alice.send(BOB, "fixture post-encryption delivery", "Bob plaintext after disabling", None).unwrap();
     let next = wait_mail(bob, "inbox", "fixture post-encryption delivery");
     assert!(String::from_utf8_lossy(&download(&next)).contains("Bob plaintext after disabling"));
     assert_eq!(download(&message), mime);
-    confirm_security(bob, &bob_cache, &format!("pk.remove:{id}"));
+    press_security(bob, &bob_cache, &format!("pk.remove:{id}"));
     eprintln!("PASS 10/11 private key refused, public key added and removed with confirmation, Bob kept headers while the message body was encrypted, and encryption was switched off");
 }
