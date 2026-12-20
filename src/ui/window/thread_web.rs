@@ -522,7 +522,7 @@ impl Shell {
     }
 
     /// Who the reply bar answers: the people Reply all to the newest message goes to, worked out
-    /// as the composer will (`compose::reply_all_recipients`: never the user's own addresses, nor
+    /// as the composer will (`compose::reply_all_recipients_in`: never the user's own addresses, nor
     /// one the message was forwarded from).
     pub(super) fn refresh_quick_who(&mut self) {
         let Some(c) = self.reader.conv.as_ref() else { return };
@@ -534,7 +534,7 @@ impl Shell {
         let login = crate::other_addresses::login_for_message(&id, &active);
         let mut own = crate::identity_addresses();
         own.extend(crate::other_addresses::for_login(login));
-        let (to, cc) = crate::compose::reply_all_recipients(&m, &me, &own);
+        let (to, cc) = crate::compose::reply_all_recipients_in(&m, &me, &own, self.shared_mailbox_email(&id).as_deref());
         let names: Vec<String> = to.iter().chain(&cc).map(|(n, e)| if n.trim().is_empty() { e.clone() } else { n.trim().to_string() }).collect();
         self.reader.quick_who = say_names(&names);
     }

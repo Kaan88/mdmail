@@ -651,16 +651,69 @@ fn forwarded_from(m: &Value, own: &[String]) -> Vec<String> {
     fwd_for.into_iter().filter(|a| !dest.iter().any(|d| d.eq_ignore_ascii_case(a))).collect()
 }
 
+fn base_address(e: &str, delim: &str) -> String {
+    let e = e.trim().to_lowercase();
+    match e.split_once('@') {
+        Some((local, dom)) if !delim.is_empty() => format!("{}@{dom}", local.split(delim).next().unwrap_or(local)),
+        _ => e,
+    }
+}
+
+fn matches_address_or_base(e: &str, target: &str, delim: &str) -> bool {
+    let (e, target) = (e.trim().to_lowercase(), target.trim().to_lowercase());
+    !e.is_empty() && !target.is_empty() && (e == target || base_address(&e, delim) == base_address(&target, delim))
+}
+
 /// Who Reply all to `m` goes to: (To, Cc) as (name, address). To is the Reply-To (else the
 /// sender) and the original's To; Cc is its Cc. A message the user sent themselves is answered
 /// to its own To and Cc (Gmail). Never back to the user: the login `me`, identities and other
 /// addresses in `mine`, the alias the message was delivered to and the address a genuine forward reached
-/// them from (`forwarded_from`). The composer and the reply bar's placeholder both use it.
-pub fn reply_all_recipients(m: &Value, me: &str, mine: &[String]) -> (Vec<(String, String)>, Vec<(String, String)>) {
+/// them from (`forwarded_from`). In someone else's shared mailbox (`shared_mailbox`, its address) that
+/// mailbox takes the user's place (Bulwark #2194). The composer and the reply bar's placeholder both use it.
+pub(crate) fn reply_all_recipients_in(m: &Value, me: &str, mine: &[String], shared_mailbox: Option<&str>) -> (Vec<(String, String)>, Vec<(String, String)>) {
     let pair = |x: &Value| (x["name"].as_str().unwrap_or("").to_string(), x["email"].as_str().unwrap_or("").to_string());
+    let seen = |list: &Vec<(String, String)>, e: &str| list.iter().any(|(_, x)| x.eq_ignore_ascii_case(e.trim()));
+    if let Some(shared) = shared_mailbox.map(str::trim).filter(|s| s.contains('@')) {
+        let delim = crate::settings::str_pref("subAddressDelimiter", "+");
+        let is_shared = |e: &str| matches_address_or_base(e, shared, &delim);
+        let own = own_in(m, me, mine);
+        let is_own = |e: &str| is_shared(e) || own.iter().any(|o| matches_address_or_base(e, o, &delim));
+        let self_sent = m["from"].as_array().is_some_and(|a| a.iter().any(|x| x["email"].as_str().is_some_and(is_shared)));
+        let ext_reply_to = m["replyTo"].as_array().is_some_and(|a| a.iter().any(|x| x["email"].as_str().is_some_and(|e| !e.is_empty() && !is_own(e))));
+        let mut to: Vec<(String, String)> = vec![];
+        let mut cc: Vec<(String, String)> = vec![];
+        if self_sent && !ext_reply_to {
+            // Sent by the shared mailbox (Bulwark #2194): answer its recipients, dropping only the
+            // mailbox itself so mail from the mailbox to the user's personal address keeps them.
+            for x in m["to"].as_array().cloned().unwrap_or_default() {
+                let e = x["email"].as_str().unwrap_or("");
+                if !e.is_empty() && !is_shared(e) && !seen(&to, e) { to.push(pair(&x)); }
+            }
+            for x in m["cc"].as_array().cloned().unwrap_or_default() {
+                let e = x["email"].as_str().unwrap_or("");
+                if !e.is_empty() && !is_shared(e) && !seen(&to, e) && !seen(&cc, e) { cc.push(pair(&x)); }
+            }
+            return (to, cc);
+        }
+        // Incoming to the shared mailbox (including mail from the user's own personal address):
+        // Reply-To/From goes into To unfiltered by the personal address; other To/Cc drop our own.
+        let src = if m["replyTo"].as_array().is_some_and(|a| !a.is_empty()) { &m["replyTo"] } else { &m["from"] };
+        for x in src.as_array().cloned().unwrap_or_default() {
+            let e = x["email"].as_str().unwrap_or("");
+            if !e.is_empty() && !is_shared(e) && !seen(&to, e) { to.push(pair(&x)); }
+        }
+        for x in m["to"].as_array().cloned().unwrap_or_default() {
+            let e = x["email"].as_str().unwrap_or("");
+            if !e.is_empty() && !is_own(e) && !seen(&to, e) { to.push(pair(&x)); }
+        }
+        for x in m["cc"].as_array().cloned().unwrap_or_default() {
+            let e = x["email"].as_str().unwrap_or("");
+            if !e.is_empty() && !is_own(e) && !seen(&to, e) && !seen(&cc, e) { cc.push(pair(&x)); }
+        }
+        return (to, cc);
+    }
     let own = own_in(m, me, mine);
     let mine_addr = |e: &str| own.iter().any(|o| o == &e.trim().to_lowercase());
-    let seen = |list: &Vec<(String, String)>, e: &str| list.iter().any(|(_, x)| x.eq_ignore_ascii_case(e.trim()));
     let self_sent = m["from"].as_array().is_some_and(|a| a.iter().any(|x| x["email"].as_str().is_some_and(|e| !e.is_empty() && mine_addr(e))));
     let mut to: Vec<(String, String)> = vec![];
     let mut cc: Vec<(String, String)> = vec![];
@@ -674,6 +727,16 @@ pub fn reply_all_recipients(m: &Value, me: &str, mine: &[String]) -> (Vec<(Strin
     for x in m["to"].as_array().cloned().unwrap_or_default() {
         let e = x["email"].as_str().unwrap_or("");
         if !e.is_empty() && !mine_addr(e) && !seen(&to, e) { to.push(pair(&x)); }
+    }
+    // Self-sent mail addressed only to another of our own identities (e.g. me@ -> info@ in
+    // personal Sent, Bulwark #2194): keep those recipients rather than opening with an empty To.
+    if self_sent && to.is_empty() {
+        let is_sender = |e: &str| m["from"].as_array().is_some_and(|a| a.iter().any(|x|
+            x["email"].as_str().is_some_and(|f| f.trim().eq_ignore_ascii_case(e.trim()))));
+        for x in m["to"].as_array().cloned().unwrap_or_default() {
+            let e = x["email"].as_str().unwrap_or("");
+            if !e.is_empty() && !is_sender(e) && !seen(&to, e) { to.push(pair(&x)); }
+        }
     }
     for x in m["cc"].as_array().cloned().unwrap_or_default() {
         let e = x["email"].as_str().unwrap_or("");
@@ -697,6 +760,11 @@ fn trusted_delivery(m: &Value) -> Option<String> {
     a.contains('@').then_some(a)
 }
 
+#[cfg(test)]
+fn reply_all_recipients(m: &Value, me: &str, mine: &[String]) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    reply_all_recipients_in(m, me, mine, None)
+}
+
 /// The user's own addresses as far as answering `m` goes (Reply and Reply all alike): the login,
 /// every identity, the address the receiving server delivered it to (`trusted_delivery`) and the
 /// address a genuine forward reached them from (`forwarded_from`), lowercased.
@@ -706,6 +774,19 @@ fn own_in(m: &Value, me: &str, mine: &[String]) -> Vec<String> {
     let fwd = forwarded_from(m, &own);
     own.extend(fwd.into_iter().map(|a| a.to_lowercase()));
     own
+}
+
+/// Whether the user (or, in a shared mailbox, that mailbox) sent `m` themselves.
+fn sent_by_me_in(m: &Value, me: &str, mine: &[String], shared_mailbox: Option<&str>) -> bool {
+    if let Some(shared) = shared_mailbox.map(str::trim).filter(|s| s.contains('@')) {
+        let delim = crate::settings::str_pref("subAddressDelimiter", "+");
+        let is_shared = |e: &str| matches_address_or_base(e, shared, &delim);
+        let own = own_in(m, me, mine);
+        let is_own = |e: &str| is_shared(e) || own.iter().any(|o| matches_address_or_base(e, o, &delim));
+        let ext_reply_to = m["replyTo"].as_array().is_some_and(|a| a.iter().any(|x| x["email"].as_str().is_some_and(|e| !e.is_empty() && !is_own(e))));
+        return !ext_reply_to && m["from"].as_array().is_some_and(|a| a.iter().any(|x| x["email"].as_str().is_some_and(is_shared)));
+    }
+    sent_by_me(m, me, mine)
 }
 
 /// Whether the user sent `m` themselves (Reply and Reply all then answer its recipients).
@@ -751,13 +832,15 @@ pub struct ReplyFrom {
     names: Vec<(String, String)>,
     /// A re-opened draft's From: its identity, or a From override when no identity has it.
     draft_from: Option<(String, String)>,
+    /// Owner email of the shared mailbox holding the original, when applicable (Bulwark #2194).
+    shared_mailbox: Option<String>,
 }
 
 impl ReplyFrom {
     /// A new message: no original to answer or forward and no draft's own sender. Reply-only
     /// addresses are not offered for it.
     pub(crate) fn is_new_mail(&self) -> bool {
-        self.self_sent.is_none() && self.recipients.is_empty() && self.delivered.is_empty() && !self.forward && self.draft_from.is_none()
+        self.self_sent.is_none() && self.recipients.is_empty() && self.delivered.is_empty() && !self.forward && self.draft_from.is_none() && self.shared_mailbox.is_none()
     }
     pub(crate) fn draft_sender(&self) -> Option<&str> {
         self.draft_from.as_ref().map(|(_, address)| address.as_str())
@@ -803,13 +886,16 @@ pub(crate) fn resolve_reply_identity(ids: &[Value], r: &ReplyFrom, auto: bool, m
     }
     if let Some(s) = &r.self_sent {
         if let Some(i) = reply_identity(ids, std::slice::from_ref(s)) { return Some((i, None)); }
+        // In a shared mailbox, a self-sent message from an address the user cannot send as falls
+        // back to the default identity rather than picking a recipient or catch-all override.
+        if r.shared_mailbox.is_some() { return None; }
         if !ids.is_empty() && r.other_addresses.iter().any(|address| address.eq_ignore_ascii_case(s.trim())) {
             let i = catch_all_identity(&emails, std::slice::from_ref(s)).map_or(0, |(idx, _)| idx);
             return Some((i, None));
         }
     }
     if let Some(i) = reply_identity(ids, &r.recipients) { return Some((i, None)); }
-    if auto && !r.forward && match_mode == "domain" {
+    if auto && !r.forward && match_mode == "domain" && r.shared_mailbox.is_none() {
         if let Some((i, email)) = catch_all_identity(&emails, &r.recipients).or_else(|| catch_all_identity(&emails, &r.delivered)) {
             let normalized = email.to_lowercase();
             if r.other_addresses.contains(&normalized) {
@@ -820,7 +906,9 @@ pub(crate) fn resolve_reply_identity(ids: &[Value], r: &ReplyFrom, auto: bool, m
             return Some((i, Some((name, email))));
         }
     }
-    reply_identity(ids, &r.delivered).map(|i| (i, None))
+    if let Some(i) = reply_identity(ids, &r.delivered) { return Some((i, None)); }
+    // Shared mailbox fallback (e.g. Bcc'd mail omitting the group address): only if configured as an identity.
+    r.shared_mailbox.as_ref().and_then(|s| reply_identity(ids, std::slice::from_ref(s))).map(|i| (i, None))
 }
 
 /// Take the identities just read for the composing account (`username`, `base`: the
@@ -1155,32 +1243,48 @@ pub struct Opening {
 /// quote into the editor and keeps the threading and carried attachments. `me`: the signed-in
 /// login; `mine`: the login's sending identities.
 pub fn start(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String]) -> Opening {
-    start_with_other_addresses(kind, m, me, mine, Vec::new())
+    start_with_context(kind, m, me, mine, Vec::new(), None)
 }
 
 pub fn start_for_login(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String], login: &str) -> Opening {
-    start_with_other_addresses(kind, m, me, mine, crate::other_addresses::for_login(login))
+    start_for_login_in(kind, m, me, mine, login, None)
 }
 
+pub fn start_for_login_in(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String], login: &str, shared_mailbox: Option<&str>) -> Opening {
+    start_with_context(kind, m, me, mine, crate::other_addresses::for_login(login), shared_mailbox)
+}
+
+#[cfg(test)]
 fn start_with_other_addresses(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String], other_addresses: Vec<String>) -> Opening {
+    start_with_context(kind, m, me, mine, other_addresses, None)
+}
+
+fn start_with_context(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String], other_addresses: Vec<String>, shared_mailbox: Option<&str>) -> Opening {
     let only = QUOTE_NEXT.with(|q| q.borrow_mut().take()).filter(|t| !t.trim().is_empty());
     reset();
     pin_editor_mode(configured_editor_mode());
     ST.with(|s| { let mut s = s.borrow_mut(); s.kind_new = matches!(kind, ComposeKind::New); s.template_identity = None; });
     let mut o = Opening::default();
+    let shared_clean = shared_mailbox.map(str::trim).filter(|s| s.contains('@')).map(String::from);
     // replies and forwards come from the identity the message reached (Bulwark)
     o.reply = match (&kind, m) {
         (ComposeKind::Reply | ComposeKind::ReplyAll | ComposeKind::Forward, Some(m)) => {
             let sender = m["from"][0]["email"].as_str().unwrap_or("").to_string();
             let all: Vec<Value> = ["to", "cc", "bcc"].iter().flat_map(|k| m[*k].as_array().cloned().unwrap_or_default()).collect();
+            let delim = crate::settings::str_pref("subAddressDelimiter", "+");
+            let is_self = match &shared_clean {
+                Some(shared) => matches_address_or_base(&sender, shared, &delim),
+                None => mine.iter().chain(&other_addresses).any(|a| a.eq_ignore_ascii_case(sender.trim())),
+            };
             ReplyFrom {
-                self_sent: mine.iter().chain(&other_addresses).any(|a| a.eq_ignore_ascii_case(sender.trim())).then_some(sender),
+                self_sent: is_self.then_some(sender),
                 recipients: all.iter().filter_map(|x| x["email"].as_str().map(String::from)).collect(),
                 delivered: delivery_addresses(m),
                 other_addresses,
                 forward: matches!(kind, ComposeKind::Forward),
                 names: all.iter().filter_map(|x| Some((x["email"].as_str()?.trim().to_lowercase(), x["name"].as_str().unwrap_or("").trim().to_string()))).collect(),
                 draft_from: None,
+                shared_mailbox: shared_clean.clone(),
             }
         }
         _ => ReplyFrom::default(),
@@ -1230,11 +1334,12 @@ fn start_with_other_addresses(kind: ComposeKind, m: Option<&Value>, me: &str, mi
             ComposeKind::Reply | ComposeKind::ReplyAll => {
                 let own: Vec<_> = mine.iter().chain(&o.reply.other_addresses).cloned().collect();
                 let fmt = |v: Vec<(String, String)>| -> Vec<String> { v.iter().map(|(n, e)| format_recipient(n, e)).collect() };
+                let shared = shared_clean.as_deref();
                 let (to, cc) = match kind {
-                    ComposeKind::ReplyAll => { let (t, c) = reply_all_recipients(m, &me, &own); (fmt(t), fmt(c)) }
+                    ComposeKind::ReplyAll => { let (t, c) = reply_all_recipients_in(m, &me, &own, shared); (fmt(t), fmt(c)) }
                     // Reply to the user's own message goes to the people it went to (Gmail)
-                    _ if sent_by_me(m, &me, &own) => {
-                        (fmt(reply_all_recipients(m, &me, &own).0), Vec::new())
+                    _ if sent_by_me_in(m, &me, &own, shared) => {
+                        (fmt(reply_all_recipients_in(m, &me, &own, shared).0), Vec::new())
                     }
                     _ => {
                         let src = if m["replyTo"].as_array().is_some_and(|a| !a.is_empty()) { &m["replyTo"] } else { &m["from"] };
@@ -3096,6 +3201,167 @@ line two"), "{t:?}");
         let (to, cc) = reply_all_recipients(&m, "me@x.test", &[]);
         assert_eq!(to.iter().map(|(_, e)| e.as_str()).collect::<Vec<_>>(), ["list@x.test", "b@x.test"]);
         assert_eq!(cc.iter().map(|(_, e)| e.as_str()).collect::<Vec<_>>(), ["c@x.test"]);
+    }
+
+    #[test]
+    fn shared_mailbox_and_own_mailbox_replies_table() {
+        let me = "me@example.com";
+        let shared = "info@example.com";
+        let ids_with_shared = vec![
+            json!({"id": "me", "email": me}),
+            json!({"id": "alias", "email": "alias@example.com"}),
+            json!({"id": "info", "email": shared}),
+        ];
+        let ids_without_shared = vec![
+            json!({"id": "me", "email": me}),
+            json!({"id": "alias", "email": "alias@example.com"}),
+        ];
+        let mine_with = vec![me.into(), "alias@example.com".into(), shared.into()];
+        let mine_without = vec![me.into(), "alias@example.com".into()];
+        let addrs = |list: &[&str]| Value::Array(list.iter().map(|e| json!({"email": e})).collect());
+        let msg = |from: &str, to: &[&str], cc: &[&str], headers: Value| json!({
+            "from": [{"email": from}], "to": addrs(to), "cc": addrs(cc),
+            "headers": headers, "subject": "s", "receivedAt": "2026-12-01T10:00:00Z",
+        });
+
+        struct Case {
+            name: &'static str,
+            kind: ComposeKind,
+            shared: Option<&'static str>,
+            allow_shared: bool,
+            message: Value,
+            to: &'static str,
+            cc: &'static str,
+            from_idx: Option<usize>,
+            override_email: Option<&'static str>,
+        }
+        let cases = [
+            // (a) Personal -> shared mailbox, opened in shared mailbox: incoming to shared mailbox.
+            Case {
+                name: "shared: personal-to-shared Reply (allowed)",
+                kind: ComposeKind::Reply, shared: Some(shared), allow_shared: true,
+                message: msg(me, &[shared], &[], json!([{"name": "Delivered-To", "value": shared}])),
+                to: me, cc: "", from_idx: Some(2), override_email: None,
+            },
+            Case {
+                name: "shared: personal-to-shared Reply All (allowed)",
+                kind: ComposeKind::ReplyAll, shared: Some(shared), allow_shared: true,
+                message: msg(me, &[shared, "alice@other.test"], &["bob@other.test"], json!([{"name": "Delivered-To", "value": shared}])),
+                to: "me@example.com, alice@other.test", cc: "bob@other.test", from_idx: Some(2), override_email: None,
+            },
+            Case {
+                name: "shared: personal-to-shared Reply (disallowed sender must not be chosen)",
+                kind: ComposeKind::Reply, shared: Some(shared), allow_shared: false,
+                message: msg(me, &[shared], &[], json!([{"name": "Delivered-To", "value": shared}])),
+                to: me, cc: "", from_idx: None, override_email: None,
+            },
+            Case {
+                name: "shared: personal-to-shared Reply All (disallowed)",
+                kind: ComposeKind::ReplyAll, shared: Some(shared), allow_shared: false,
+                message: msg(me, &[shared, "alice@other.test"], &["bob@other.test"], json!([])),
+                to: "me@example.com, alice@other.test", cc: "bob@other.test", from_idx: None, override_email: None,
+            },
+            // (b) Sent AS shared mailbox, opened in shared mailbox: self-sent for the shared mailbox.
+            Case {
+                name: "shared: sent-as-shared Reply (not one of my identities)",
+                kind: ComposeKind::Reply, shared: Some(shared), allow_shared: false,
+                message: msg(shared, &["customer@other.test", "coworker@example.com"], &["colleague@other.test"], json!([])),
+                to: "customer@other.test, coworker@example.com", cc: "", from_idx: None, override_email: None,
+            },
+            Case {
+                name: "shared: sent-as-shared Reply All (not one of my identities)",
+                kind: ComposeKind::ReplyAll, shared: Some(shared), allow_shared: false,
+                message: msg(shared, &["customer@other.test"], &["colleague@other.test"], json!([])),
+                to: "customer@other.test", cc: "colleague@other.test", from_idx: None, override_email: None,
+            },
+            Case {
+                name: "shared: sent-as-shared Reply (allowed identity)",
+                kind: ComposeKind::Reply, shared: Some(shared), allow_shared: true,
+                message: msg(shared, &["customer@other.test"], &["colleague@other.test"], json!([])),
+                to: "customer@other.test", cc: "", from_idx: Some(2), override_email: None,
+            },
+            Case {
+                name: "shared: sent-as-shared plus-address Reply All (disallowed)",
+                kind: ComposeKind::ReplyAll, shared: Some(shared), allow_shared: false,
+                message: msg("info+sales@example.com", &["customer@other.test", shared], &["colleague@other.test"], json!([])),
+                to: "customer@other.test", cc: "colleague@other.test", from_idx: None, override_email: None,
+            },
+            Case {
+                name: "shared: sent-as-shared to personal address keeps personal in To",
+                kind: ComposeKind::Reply, shared: Some(shared), allow_shared: false,
+                message: msg(shared, &[me], &[], json!([])),
+                to: me, cc: "", from_idx: None, override_email: None,
+            },
+            // Incoming external mail in shared mailbox (including Bcc'd mail).
+            Case {
+                name: "shared: external Reply All drops shared and personal",
+                kind: ComposeKind::ReplyAll, shared: Some(shared), allow_shared: false,
+                message: msg("customer@other.test", &[shared, "alice@other.test"], &[me, "bob@other.test"], json!([])),
+                to: "customer@other.test, alice@other.test", cc: "bob@other.test", from_idx: Some(0), override_email: None,
+            },
+            Case {
+                name: "shared: external Reply All without personal in Cc falls back to default (no override)",
+                kind: ComposeKind::ReplyAll, shared: Some(shared), allow_shared: false,
+                message: msg("customer@other.test", &[shared, "alice@other.test"], &["bob@other.test"], json!([])),
+                to: "customer@other.test, alice@other.test", cc: "bob@other.test", from_idx: None, override_email: None,
+            },
+            Case {
+                name: "shared: Bcc'd mail picks shared identity when allowed",
+                kind: ComposeKind::Reply, shared: Some(shared), allow_shared: true,
+                message: msg("customer@other.test", &["list@lists.test"], &[], json!([])),
+                to: "customer@other.test", cc: "", from_idx: Some(2), override_email: None,
+            },
+            Case {
+                name: "shared: Bcc'd mail falls back to default when disallowed",
+                kind: ComposeKind::Reply, shared: Some(shared), allow_shared: false,
+                message: msg("customer@other.test", &["list@lists.test"], &[], json!([])),
+                to: "customer@other.test", cc: "", from_idx: None, override_email: None,
+            },
+            // Unchanged own-mailbox cases.
+            Case {
+                name: "own: personal-to-shared in personal Sent stays self-sent",
+                kind: ComposeKind::Reply, shared: None, allow_shared: true,
+                message: msg(me, &[shared], &[], json!([])),
+                to: shared, cc: "", from_idx: Some(0), override_email: None,
+            },
+            Case {
+                name: "own: alias Reply All picks alias and drops it",
+                kind: ComposeKind::ReplyAll, shared: None, allow_shared: false,
+                message: msg("customer@other.test", &["alias@example.com", "alice@other.test"], &["bob@other.test"], json!([])),
+                to: "customer@other.test, alice@other.test", cc: "bob@other.test", from_idx: Some(1), override_email: None,
+            },
+            Case {
+                name: "own: plus address Reply All picks base identity and drops delivered plus",
+                kind: ComposeKind::ReplyAll, shared: None, allow_shared: false,
+                message: msg("customer@other.test", &["me+shop@example.com"], &["bob@other.test"], json!([{"name": "Delivered-To", "value": "me+shop@example.com"}])),
+                to: "customer@other.test", cc: "bob@other.test", from_idx: Some(0), override_email: None,
+            },
+            Case {
+                name: "own: forwarded mail drops forwarded-from address",
+                kind: ComposeKind::ReplyAll, shared: None, allow_shared: false,
+                message: msg("customer@other.test", &["owner@gmail.test"], &["bob@other.test"], json!([
+                    {"name": "Delivered-To", "value": "alias@example.com"},
+                    {"name": "X-Forwarded-To", "value": "alias@example.com"},
+                    {"name": "X-Forwarded-For", "value": "owner@gmail.test alias@example.com"},
+                ])),
+                to: "customer@other.test", cc: "bob@other.test", from_idx: Some(1), override_email: None,
+            },
+            Case {
+                name: "own: catch-all domain override still works in own mailbox",
+                kind: ComposeKind::Reply, shared: None, allow_shared: false,
+                message: msg("customer@other.test", &["sales@example.com"], &[], json!([])),
+                to: "customer@other.test", cc: "", from_idx: Some(0), override_email: Some("sales@example.com"),
+            },
+        ];
+
+        for c in cases {
+            let (ids, mine) = if c.allow_shared { (&ids_with_shared, &mine_with) } else { (&ids_without_shared, &mine_without) };
+            let o = start_with_context(c.kind, Some(&c.message), me, mine, Vec::new(), c.shared);
+            assert_eq!((o.to.as_str(), o.cc.as_str()), (c.to, c.cc), "{}: recipients", c.name);
+            let resolved = resolve_reply_identity(ids, &o.reply, true, "domain");
+            assert_eq!(resolved.as_ref().map(|r| r.0), c.from_idx, "{}: from index", c.name);
+            assert_eq!(resolved.as_ref().and_then(|r| r.1.as_ref()).map(|(_, e)| e.as_str()), c.override_email, "{}: override", c.name);
+        }
     }
 }
 
