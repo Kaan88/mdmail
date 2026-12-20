@@ -521,7 +521,7 @@ fn warm_key(root: &Path, scope: &str, key: &str, now: SystemTime) -> Option<bool
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_with_hints(
-    sender: &Sender, access: &Arc<Access>, contacts_loading: bool, own_book: bool,
+    sender: &Sender, access: &Arc<Access>, contacts_loading: bool, own_book: bool, primary: bool,
     contact: Option<(ContactPhoto, Option<Arc<crate::jmap::Client>>)>,
     trace_fn: impl FnOnce() -> Option<crate::auth::SenderAuth>,
     start: impl Fn(String, Source) -> bool, scope: &str,
@@ -534,7 +534,7 @@ fn resolve_with_hints(
     });
     // Only trace on a DMARC-fail hint when a picture could actually be shown or fetched.
     let need_fail_trace = sender.fail_hint && (contact.is_some() || web
-        || (contacts_loading && kept_ready(scope, sender, None, access, own_book).is_some()));
+        || (contacts_loading && kept_ready(scope, sender, None, access, own_book && primary).is_some()));
     let auth = if need_fail_trace {
         Some(trace_fn()?)
     } else if sender.pass_hint && web && access.prefs.favicons && contact_missing {
@@ -543,7 +543,7 @@ fn resolve_with_hints(
             None => return kept_ready(scope, sender, None, access, false),
         }
     } else { None };
-    get_with_book(sender, auth.as_ref(), access, contacts_loading, own_book, || contact, start, scope)
+    get_with_book(sender, auth.as_ref(), access, contacts_loading, own_book, primary, || contact, start, scope)
 }
 
 /// The picture for a sender if one is ready; starts fetching what is not known yet. None while
@@ -557,7 +557,9 @@ pub fn get(sender: &Sender, access: &Arc<Access>, contacts_loading: bool,
         let contact = (own_book && !sender.failed_dmarc)
             .then(|| sender_contact_photo(owner.as_deref(), shared, &sender.email)).flatten()
             .map(|p| (p, crate::contacts::client()));
-        let pic = resolve_with_hints(sender, access, contacts_loading, own_book, contact, || {
+        // a shared account's row has that account's address book: the remembered contact photo is the
+        // login's own book's, so only its rows read, write or clear it (else two rows of one sender flip it)
+        let pic = resolve_with_hints(sender, access, contacts_loading, own_book, shared.is_none(), contact, || {
             let c = owner?;
             let account = shared.unwrap_or(&c.account).to_owned();
             trace(&scope, c, account, crate::unified::real_id(&sender.id))
@@ -656,20 +658,20 @@ fn get_with(
     contact: impl FnOnce() -> Option<(ContactPhoto, Option<Arc<crate::jmap::Client>>)>,
     start: impl Fn(String, Source) -> bool, scope: &str,
 ) -> Option<Pic> {
-    get_with_book(sender, auth, access, contacts_loading, true, contact, start, scope)
+    get_with_book(sender, auth, access, contacts_loading, true, true, contact, start, scope)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn get_with_book(
     sender: &Sender, auth: Option<&crate::auth::SenderAuth>, access: &Arc<Access>,
-    contacts_loading: bool, own_book: bool,
+    contacts_loading: bool, own_book: bool, primary: bool,
     contact: impl FnOnce() -> Option<(ContactPhoto, Option<Arc<crate::jmap::Client>>)>,
     start: impl Fn(String, Source) -> bool, scope: &str,
 ) -> Option<Pic> {
     if !eligible(sender, access) || sender.failed_dmarc || auth.is_some_and(|a| a.failed_dmarc) { return None; }
     let now_s = now_unix_secs(SystemTime::now());
     let contact = contact();
-    if !contacts_loading && own_book {
+    if !contacts_loading && own_book && primary {
         let cur = contact.as_ref().map(|(p, _)| p.key.as_str());
         if remembered_source(scope, &sender.email).is_some_and(|r| r.starts_with("contact:") && Some(r.as_str()) != cur) {
             forget_remembered_source(scope, &sender.email);
@@ -679,7 +681,7 @@ fn get_with_book(
         let key = scoped(scope, &photo.key);
         match look(&key, |renew| start(key.clone(), Source::Contact { photo: photo.clone(), client: client.clone(), renew })) {
             Look::Ready(pic) => {
-                remember_source(scope, &sender.email, &photo.key, now_s);
+                if primary { remember_source(scope, &sender.email, &photo.key, now_s); }
                 return Some(pic);
             }
             Look::Pending => return None,
@@ -687,7 +689,7 @@ fn get_with_book(
         }
     }
     if contacts_loading {
-        return kept_ready(scope, sender, auth, access, own_book);
+        return kept_ready(scope, sender, auth, access, own_book && primary);
     }
     if !access.web(&sender.email) { return None; }
     let brand = auth.and_then(|a| a.brand.as_deref()).or(sender.brand.as_deref());
@@ -2306,6 +2308,34 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_accounts_row_leaves_the_remembered_contact_photo_alone() {
+        let _g = GEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_local_cache();
+        let root = temp_avatar_root("contact-shared");
+        let scope = account_scope("acct-contact-shared");
+        let now = SystemTime::now();
+        let meta = Meta { fetched: Some(now_unix_secs(now)), ..Default::default() };
+        let photo = ContactPhoto::new("acct", &json!({"blobId": "own-blob"}));
+        let sender = Sender { email: "friend@example.test".into(), ..Default::default() };
+        write_cached_pic(&root, &scope, &photo.key, &meta, &test_png([50, 60, 70, 255]), now);
+        let mut rec = HashMap::new();
+        rec.insert(gravatar_hash(&sender.email), (photo.key.clone(), now_unix_secs(now)));
+        disk::save_sources(&root, &scope, GEN.load(Ordering::SeqCst), &rec, now);
+        let web_off = Arc::new(Access { prefs: Prefs::default(), policy: crate::trust::ContentPolicy::Block, trusted: vec![] });
+        warm_in(&root, [&sender], false, &web_off, true, None, &scope, Duration::from_secs(5), now);
+        let never = |_: String, _: Source| -> bool { panic!("no fetch") };
+
+        // while contacts load, the own book's row shows it; the shared account's row does not
+        assert!(get_with_book(&sender, None, &web_off, true, true, true, || None, never, &scope).is_some());
+        assert!(get_with_book(&sender, None, &web_off, true, true, false, || None, never, &scope).is_none());
+        // loaded: the shared account has no photo for the sender, which must not clear the own book's record
+        assert!(get_with_book(&sender, None, &web_off, false, true, false, || None, never, &scope).is_none());
+        assert_eq!(remembered_source(&scope, &sender.email).as_deref(), Some(photo.key.as_str()));
+        assert!(get_with_book(&sender, None, &web_off, true, true, true, || None, never, &scope).is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn hints_gate_warmed_kept_pictures_and_avoid_extra_trace_when_web_is_off() {
         let _g = GEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_local_cache();
@@ -2328,26 +2358,26 @@ mod tests {
         let fail_row = Sender { email: email.into(), fail_hint: true, ..Default::default() };
         let traced = RefCell::new(0usize);
         let never = |_, _| panic!("no fetch");
-        assert!(resolve_with_hints(&fail_row, &web_on, true, true, None, || { *traced.borrow_mut() += 1; None }, never, &scope).is_none());
+        assert!(resolve_with_hints(&fail_row, &web_on, true, true, true, None, || { *traced.borrow_mut() += 1; None }, never, &scope).is_none());
         assert_eq!(*traced.borrow(), 1);
         let dmarc_bad = crate::auth::SenderAuth { failed_dmarc: true, brand: None };
-        assert!(resolve_with_hints(&fail_row, &web_on, true, true, None, || Some(dmarc_bad.clone()), never, &scope).is_none());
+        assert!(resolve_with_hints(&fail_row, &web_on, true, true, true, None, || Some(dmarc_bad.clone()), never, &scope).is_none());
         let dmarc_ok = crate::auth::SenderAuth { failed_dmarc: false, brand: None };
-        assert!(resolve_with_hints(&fail_row, &web_on, true, true, None, || Some(dmarc_ok.clone()), never, &scope).is_some());
+        assert!(resolve_with_hints(&fail_row, &web_on, true, true, true, None, || Some(dmarc_ok.clone()), never, &scope).is_some());
 
         // fail_hint with web pictures OFF and no kept contact photo: must NOT start a sender_trace during contacts_loading.
         let web_off = Arc::new(Access { prefs: Prefs::default(), policy: crate::trust::ContentPolicy::Ask, trusted: vec![] });
-        assert!(resolve_with_hints(&fail_row, &web_off, true, true, None, || panic!("no trace when nothing can show"), never, &scope).is_none());
+        assert!(resolve_with_hints(&fail_row, &web_off, true, true, true, None, || panic!("no trace when nothing can show"), never, &scope).is_none());
 
         // pass_hint pending falls back to the warmed kept picture without queuing lower-priority fetches.
         let pass_row = Sender { email: email.into(), pass_hint: true, ..Default::default() };
-        let kept = resolve_with_hints(&pass_row, &web_on, false, true, None, || None, never, &scope)
+        let kept = resolve_with_hints(&pass_row, &web_on, false, true, true, None, || None, never, &scope)
             .expect("pass_hint pending keeps showing warmed favicon");
         assert_eq!(kept.image.get_pixel(0, 0).0, [12, 34, 56, 255]);
         // Once pass_hint resolves with brand, BIMI is probed while still showing the kept favicon.
         let started = RefCell::new(vec![]);
         let with_brand = crate::auth::SenderAuth { failed_dmarc: false, brand: Some("brand.test".into()) };
-        let shown = resolve_with_hints(&pass_row, &web_on, false, true, None, || Some(with_brand.clone()), |k, _| { started.borrow_mut().push(k); true }, &scope).unwrap();
+        let shown = resolve_with_hints(&pass_row, &web_on, false, true, true, None, || Some(with_brand.clone()), |k, _| { started.borrow_mut().push(k); true }, &scope).unwrap();
         assert_eq!(shown.image.get_pixel(0, 0).0, [12, 34, 56, 255]);
         assert_eq!(*started.borrow(), vec![scoped(&scope, "bimi:brand.test")]);
         let _ = std::fs::remove_dir_all(root);
