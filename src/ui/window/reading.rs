@@ -2971,7 +2971,7 @@ impl Shell {
             .cloned();
         match m {
             Some(m) => self.compose_answer(cx, kind, id, &m),
-            None if mail::email(id).is_some() => self.card_answer_id(cx, kind, id),
+            None if mail::email(id).is_some() => self.load_and_answer(cx, kind, id, None),
             None => self.status = "Open a message to answer it.".as_info(),
         }
     }

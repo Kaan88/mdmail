@@ -476,7 +476,7 @@ struct PendingSend {
 /// The composer's window state that outlives one composer.
 #[derive(Default)]
 pub struct CompState {
-    forward_request: u64,
+    answer_request: u64,
     filing_poll: bool,
     writing_pop: Option<Popover>,
     /// The suggestions' sources (contacts, groups, recent recipients) of this session.
@@ -744,20 +744,21 @@ impl Shell {
         self.compose_answer_in(cx, kind, id, m, true);
     }
 
-    /// A forward from the list opens only when its complete original has arrived and the user
-    /// is still where they requested it. Opening any composer supersedes the request.
-    pub(super) fn forward_message(&mut self, cx: &mut Cx<'_, Msg>, id: &str, cached: Option<Value>) {
-        let kind = actions::Kind::Forward;
+    /// A reply or forward from the list opens only when its original has arrived (a forward: all of
+    /// it) and the user is still where they requested it. Opening any composer supersedes the request.
+    pub(super) fn load_and_answer(&mut self, cx: &mut Cx<'_, Msg>, kind: actions::Kind, id: &str, cached: Option<Value>) {
+        let forward = kind == actions::Kind::Forward;
+        let complete = move |m: &Value| if forward { compose::require_complete_body(m) } else { Ok(()) };
         if self.answer_in_owner_login(cx, kind, id) { return; }
-        self.comp.forward_request = self.comp.forward_request.wrapping_add(1);
-        if let Some(message) = cached.filter(|m| compose::require_complete_body(m).is_ok()) {
+        self.comp.answer_request = self.comp.answer_request.wrapping_add(1);
+        if let Some(message) = cached.filter(|m| complete(m).is_ok()) {
             return self.compose_answer_in(cx, kind, id, &message, false);
         }
         if self.composer_busy(cx) { return; }
-        const LOADING: &str = "Loading the original for forwarding…";
-        self.status = LOADING.as_info();
+        let loading = if forward { "Loading the original for forwarding…" } else { "Loading the message to answer…" };
+        self.status = loading.as_info();
         cx.request_redraw_all();
-        let request = self.comp.forward_request;
+        let request = self.comp.answer_request;
         let generation = crate::autosave::gen();
         let list = mail::list_generation();
         let focus = self.focus.focused();
@@ -766,8 +767,8 @@ impl Shell {
         let id = id.to_string();
         let row = id.clone();
         let landed = move |sh: &mut Shell, cx: &mut Cx<'_, Msg>, result: Result<Value, String>| {
-            if sh.comp.forward_request != request { return; }
-            if sh.status.text() == LOADING { sh.status.clear(); }
+            if sh.comp.answer_request != request { return; }
+            if sh.status.text() == loading { sh.status.clear(); }
             if sh.composer.is_some() || crate::autosave::gen() != generation || sh.view != RailItem::Mail
                 || mail::list_generation() != list || sh.focus.focused() != focus
                 || sh.mlist.single().map(|row| &row.id) != selection.as_ref()
@@ -775,9 +776,10 @@ impl Shell {
             {
                 return cx.request_redraw_all();
             }
-            match result.and_then(|message| compose::require_complete_body(&message).map(|()| message)) {
+            match result.and_then(|message| complete(&message).map(|()| message)) {
                 Ok(message) => sh.compose_answer_in(cx, kind, &row, &message, false),
-                Err(error) => sh.ask_open(super::folder_menu::Ask::RetryForward { row, error }),
+                Err(error) if forward => sh.ask_open(super::folder_menu::Ask::RetryForward { row, error }),
+                Err(error) => sh.status = format!("Could not load the message: {error}").as_error(),
             }
             cx.request_redraw_all();
         };
@@ -811,7 +813,9 @@ impl Shell {
             let real = crate::unified::real_id(&id).to_owned();
             std::thread::spawn(move || {
                 let result = source.ok_or("The message's account is not connected.".into())
-                    .and_then(|source| source.email_full(&real, false));
+                    // a reply takes the reader's copy (cached or on its way), which names a shared account
+                    .and_then(|source| if forward { source.email_full(&real, false) }
+                        else { crate::msgload::fetch_for_open(&source, &id, false).map(|(m, _)| m.as_ref().clone()) });
                 post::hop(move |sh, cx| {
                     if sh.rec_account() == account && !sh.account_transition_active() { landed(sh, cx, result); }
                 });

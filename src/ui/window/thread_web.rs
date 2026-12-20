@@ -470,8 +470,7 @@ impl Shell {
         self.release_card_pages();
         self.rx.cards.prepared.clear();
         self.rx.cards.images.clear();
-        // an answer asked for while this conversation was still loading waits on
-        self.rx.cards.then.take_if(|(id, _)| conv.index_of(id).is_none());
+        self.rx.cards.then = None;
         self.reader.conv = Some(conv);
         self.reader.open_scroll = true;
         self.reader.anchor = None;
@@ -767,7 +766,7 @@ impl Shell {
             || self.reader.cards.get(&id).is_some_and(|b| b.msg.is_some());
         if kind == Kind::Forward {
             let cached = loaded.then(|| self.card_message(&id)).flatten();
-            return self.forward_message(cx, &id, cached);
+            return self.load_and_answer(cx, kind, &id, cached);
         }
         match (loaded, self.card_message(&id)) {
             (true, Some(m)) => self.compose_answer(cx, kind, &id, &m),
