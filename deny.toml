@@ -5,4 +5,13 @@ version = 2
 # a crate nobody looks after any more counts when mdmail itself names it, not deep in the tree
 unmaintained = "workspace"
 yanked = "warn"
-ignore = []
+ignore = [
+    # SQLite in the Servo engine (servo-net, servo-storage): only files planted on the PC itself can use it, and Servo
+    # pins rusqlite 0.38. Remove with the next Servo update.
+    { id = "RUSTSEC-2026-0459", reason = "local files only; pinned by Servo 0.9" },
+    # cookie 0.16 under Servo's webdriver types: only programs that fork and then make private cookies; Servo does neither.
+    { id = "RUSTSEC-2026-0594", reason = "no fork, no private cookies" },
+    # unmaintained, no fixed version: chrono-tz goes with item 2 of docs/CRATES-PLAN.md, chrono after it
+    { id = "RUSTSEC-2026-0543", reason = "chrono: replaced by jiff later (docs/CRATES-PLAN.md)" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz: replaced by jiff, docs/CRATES-PLAN.md item 2" },
+]
