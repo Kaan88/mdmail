@@ -1751,7 +1751,8 @@ fn live_composer_parity() {
     composer.priority = compose::draft_priority(&message);
     composer.classification = Label::from_draft(&message);
     composer.body.set_caret(0);
-    assert!(composer.body.insert("Edited\n"));
+    // (a draft with a picture is edited in the rich body, not in `composer.body`)
+    assert!(composer.insert_body_text("Edited\n"));
     composer.body_dirty = true;
     composer.sync_body();
     let mut edited = compose::outgoing(&composer.form());

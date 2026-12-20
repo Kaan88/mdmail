@@ -121,7 +121,10 @@ def ensure_label():
 
 def post(title, body, existing=None, close=False):
     if len(body) > BODY_LIMIT:
-        body = body[:BODY_LIMIT] + "\n\n(cut here: the text was longer than an issue allows)"
+        # the hidden marker stands last and is how the issue is found again: it stays
+        m = re.search(r"<!-- upstream[^\n]* -->\s*\Z", body)
+        body = body[:BODY_LIMIT] + "\n\n(cut here: the text was longer than an issue allows)" \
+            + (f"\n\n{m.group(0).strip()}\n" if m else "")
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
         f.write(body)
     try:
