@@ -2156,6 +2156,28 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// Read cached sender pictures for the landed list within a small time budget before draw.
+    fn warm_list_avatars(&self) {
+        if self.signing_out || self.mlist.rows.is_empty() { return; }
+        let (client, owner) = match &self.session {
+            Session::Live { client, .. } => (Some(client.clone()), client.state_key()),
+            Session::Demo { account } => (None, format!("demo:{account}")),
+            _ => return,
+        };
+        let access = crate::avatars::Access::read();
+        access.update();
+        let junk_folder = self.searching.is_none() && self.open.as_deref().is_some_and(|id| mail::mailbox_role(id) == "junk");
+        let scope = crate::avatars::account_scope(&owner);
+        crate::avatars::warm(
+            self.mlist.rows.iter().map(|r| &r.avatar_sender),
+            junk_folder,
+            &access,
+            self.contacts.sender_photos_loading(),
+            client.as_ref(),
+            &scope,
+        );
+    }
+
     /// A new list's first page is in the list state: the rows from the top.
     fn list_landed(&mut self, cx: &mut Cx<'_, Msg>) {
         self.ai_note_list_policy();
@@ -2163,6 +2185,7 @@ impl Shell {
             self.status = format!("Partial results. Refresh before marking all as read. {}", crate::unified::source_errors(&scope.failures)).as_warning();
         }
         self.mlist.replace(mail::list_rows());
+        self.warm_list_avatars();
         self.want_search_snippets();
         self.sched_list_read();
         if let Some(id) = self.desk.open_when_listed.take() { self.show_message(cx, &id); }
@@ -2177,7 +2200,9 @@ impl Shell {
     fn list_changed(&mut self, cx: &mut Cx<'_, Msg>) {
         self.ai_note_list_policy();
         if self.tab != Tab::All { if let Some(id) = self.reader.guard.current() { mail::keep_listed(id); } }
+        let was_empty = self.mlist.rows.is_empty();
         self.mlist.rebuild(mail::list_rows());
+        if was_empty { self.warm_list_avatars(); }
         self.want_search_snippets();
         self.sched_list_read();
         self.try_finish_composer_answered_restore(cx);
