@@ -63,19 +63,24 @@ pub(super) fn clipboard_paste_availability() -> (bool, bool) {
 // A rich clipboard fragment can hold a base64-encoded inline image as well as text.
 const MAX_CLIPBOARD_HTML: usize = crate::jmap::DEFAULT_MAX_UPLOAD.div_ceil(3) * 4 + mdshared_ui::textarea::MAX_PASTE_BYTES;
 
+#[derive(Debug, PartialEq, Eq)]
 enum ClipboardHtml { None, Ready(String), Oversized }
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn classify_cf_html(raw: &[u8]) -> ClipboardHtml {
+    match crate::rte::paste::prepare_cf_html(raw, MAX_CLIPBOARD_HTML) {
+        Ok(Some(html)) => ClipboardHtml::Ready(html),
+        Ok(None) => ClipboardHtml::None,
+        Err(_) => ClipboardHtml::Oversized,
+    }
+}
 
 fn read_clipboard_html(clipboard: &mut arboard::Clipboard) -> ClipboardHtml {
     #[cfg(windows)]
-    if let Some(res) = crate::platform::with_clipboard_html(|raw| {
-        crate::rte::paste::prepare_cf_html(raw, MAX_CLIPBOARD_HTML)
-    }) {
-        return match res {
-            Ok(html) => ClipboardHtml::Ready(html),
-            Err(_) => ClipboardHtml::Oversized,
-        };
+    if let Some(res) = crate::platform::with_clipboard_html(classify_cf_html) {
+        return res;
     }
-    match clipboard.get().html().ok() {
+    match clipboard.get().html().ok().filter(|h| !h.trim().is_empty()) {
         Some(html) if html.len() <= MAX_CLIPBOARD_HTML => ClipboardHtml::Ready(html),
         Some(_) => ClipboardHtml::Oversized,
         None => ClipboardHtml::None,
@@ -1801,9 +1806,12 @@ fn editing_shortcut(key: &KeyPress) -> Option<MenuAction> {
 /// Only a grid stays a table (two rows and two columns or more; from Excel also one row or one
 /// column): a single cell, or a web page's one-column layout table, comes as paragraphs.
 fn clipboard_blocks(html: &str) -> (Vec<Block>, bool) {
-    use crate::rte::html::safe_html_link;
     let (fragment, excel) = crate::rte::paste::clean_or_fallback(html);
-    let mut blocks = crate::rte::html::import(&fragment);
+    finalize_clipboard_blocks(crate::rte::html::import(&fragment), excel)
+}
+
+fn finalize_clipboard_blocks(mut blocks: Vec<Block>, excel: bool) -> (Vec<Block>, bool) {
+    use crate::rte::html::safe_html_link;
     let mut i = 0;
     while i < blocks.len() {
         let Some(table) = blocks[i].kind.table() else { i += 1; continue; };
@@ -2762,5 +2770,101 @@ mod tests {
         // Hidden-only HTML pastes nothing (returns false so clipboard falls through cleanly)
         let mut body = RichBody::new(Doc::default());
         assert!(!body.paste_html(r#"<div style="display:none">secret</div><button>OK</button>"#));
+    }
+
+    #[test]
+    fn review_10_mdmail_own_copy_round_trips_identically_through_clipboard_blocks() {
+        use crate::rte::model::{Marks, Run};
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let mut b1 = Block::with_text(Kind::Bullet, "Bullet 1", Marks::default());
+        b1.indent = 0;
+        let mut b2 = Block::with_text(Kind::Bullet, "Bullet 2", Marks::default());
+        b2.indent = 1;
+        let mut o1 = Block::with_text(Kind::Ordered, "Order 1", Marks::default());
+        o1.indent = 0;
+        let mut o2 = Block::with_text(Kind::Ordered, "Order 2", Marks::default());
+        o2.indent = 1;
+        let mut right_p = Block::para("Right  two\ttab\nline2");
+        right_p.align = Align::Right;
+        let mut center_p = Block::para("Centered");
+        center_p.align = Align::Center;
+        let mut justify_p = Block::para("Justified");
+        justify_p.align = Align::Justify;
+        let mut styled_p = Block::new(Kind::Para);
+        styled_p.runs = vec![
+            Run { text: "plain-link ".into(), marks: Marks { link: Some("https://example.test/a".into()), ..Default::default() } },
+            Run { text: "colored-link ".into(), marks: Marks { link: Some("https://example.test/b".into()), color: Some("#c00000".into()), ..Default::default() } },
+            Run { text: "hl ".into(), marks: Marks { highlight: Some("#fef08a".into()), ..Default::default() } },
+            Run { text: "s10 ".into(), marks: Marks { size: Some(10), ..Default::default() } },
+            Run { text: "s13 ".into(), marks: Marks { size: Some(13), ..Default::default() } },
+            Run { text: "s15 ".into(), marks: Marks { size: Some(15), ..Default::default() } },
+            Run { text: "s16 ".into(), marks: Marks { size: Some(16), ..Default::default() } },
+            Run { text: "s20 ".into(), marks: Marks { size: Some(20), ..Default::default() } },
+            Run { text: "nearblack ".into(), marks: Marks { color: Some("#222222".into()), ..Default::default() } },
+            Run { text: "white ".into(), marks: Marks { color: Some("#ffffff".into()), ..Default::default() } },
+            Run { text: "biusc".into(), marks: Marks { bold: true, italic: true, underline: true, strike: true, code: true, ..Default::default() } },
+        ];
+        // Table with header row and a merged cell representation (spanned empty neighbor cell)
+        let mut table_blocks = vec![
+            Block::with_text(Kind::Cell { table: 0, row: 0, col: 0, header: true }, "Col A", Marks::default()),
+            Block::with_text(Kind::Cell { table: 0, row: 0, col: 1, header: true }, "Col B", Marks::default()),
+            Block::with_text(Kind::Cell { table: 0, row: 1, col: 0, header: false }, "Merged", Marks::default()),
+            Block::with_text(Kind::Cell { table: 0, row: 1, col: 1, header: false }, "", Marks::default()),
+        ];
+        table_blocks[2].align = Align::Right;
+
+        let mut blocks = vec![
+            Block::with_text(Kind::Heading(1), "H1", Marks::default()),
+            Block::with_text(Kind::Heading(2), "H2", Marks::default()),
+            Block::with_text(Kind::Heading(3), "H3", Marks::default()),
+            Block::with_text(Kind::Quote, "Quoted line", Marks::default()),
+            Block::with_text(Kind::Code, "let a = 1;\n  let b = 2;", Marks::default()),
+            b1, b2, o1, o2,
+            Block::para(""),
+            right_p, center_p, justify_p, styled_p,
+            Block::para(""),
+            Block::para("After empty"),
+        ];
+        blocks.append(&mut table_blocks);
+
+        let exported = crate::rte::html::export(&Doc { blocks });
+        // Also check Windows CF_HTML-wrapped mdmail copy and an exported table with explicit colspan/rowspan
+        let cf_wrapped = format!("Version:1.0\r\nStartHTML:0000000097\r\nEndHTML:0000000097\r\nStartFragment:0000000097\r\nEndFragment:0000000097\r\n<html><body><!--StartFragment-->{exported}<!--EndFragment--></body></html>");
+        let merged_own = format!(
+            "{}<table><tr><th>H1</th><th>H2</th></tr><tr><td colspan=\"2\">Wide</td></tr></table></div>",
+            crate::rte::html::BODY_WRAPPER
+        );
+        for sample in [exported.as_str(), cf_wrapped.as_str(), merged_own.as_str()] {
+            let (legacy_frag, legacy_excel) = crate::rte::clipboard_source(sample);
+            let expected = finalize_clipboard_blocks(crate::rte::html::import(&legacy_frag), legacy_excel);
+            let actual = clipboard_blocks(sample);
+            assert_eq!(actual, expected, "mdmail own copy differed on paste");
+        }
+        // Spot-check that sizes 13/15/16, near-black and white colours survived untouched
+        let (got, _) = clipboard_blocks(&exported);
+        let styled = got.iter().find(|b| b.text().contains("nearblack")).unwrap();
+        for (txt, sz) in [("s10", 10), ("s13", 13), ("s15", 15), ("s16", 16), ("s20", 20)] {
+            assert!(styled.runs.iter().any(|r| r.text.contains(txt) && r.marks.size == Some(sz)), "{txt}: {:?}", styled.runs);
+        }
+        assert!(styled.runs.iter().any(|r| r.text.contains("nearblack") && r.marks.color.as_deref() == Some("#222222")));
+        assert!(styled.runs.iter().any(|r| r.text.contains("white") && r.marks.color.as_deref() == Some("#ffffff")));
+    }
+
+    #[test]
+    fn review_11_empty_windows_html_format_falls_back_to_tsv_table() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        for empty in [
+            b"".as_slice(),
+            b"\0\0",
+            b"   \r\n",
+            b"Version:0.9\r\nStartHTML:0000000097\r\nEndHTML:0000000145\r\nStartFragment:0000000120\r\nEndFragment:0000000120\r\n<html><body><!--StartFragment--><!--EndFragment--></body></html>",
+        ] {
+            assert_eq!(classify_cf_html(empty), ClipboardHtml::None);
+        }
+        // When ClipboardHtml::None is returned, the TSV fallback builds a 2x2 table
+        let mut body = RichBody::new(Doc::default());
+        let table = tsv_table("Item\tQty\nApples\t3").expect("TSV grid");
+        assert!(body.insert_pasted(table, false));
+        assert_eq!(cells(&body), ["Item", "Qty", "Apples", "3"]);
     }
 }

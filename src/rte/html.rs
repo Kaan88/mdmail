@@ -843,7 +843,7 @@ fn cid_image_src(id: &str) -> String {
     url
 }
 
-const BODY_WRAPPER: &str = "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\">";
+pub(crate) const BODY_WRAPPER: &str = "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\">";
 
 /// Export the document as an email-safe HTML body (all styles inline).
 pub fn export(doc: &Doc) -> String {

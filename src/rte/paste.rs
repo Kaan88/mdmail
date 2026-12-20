@@ -20,6 +20,8 @@ const MAX_STYLE_HEAD: usize = 512 * 1024;
 const MAX_STYLE_BYTES: usize = 512 * 1024;
 /// Maximum number of simple selector rules kept from `<style>` elements.
 const MAX_STYLE_RULES: usize = 4096;
+/// Maximum stylesheet rule inspections across one paste (guards hostile N-rules × M-elements).
+const MAX_RULE_MATCHES: usize = 2_000_000;
 /// Maximum element nesting depth tracked for styles and emitted wrappers (deeper nodes flatten).
 const MAX_DEPTH: usize = 128;
 /// Maximum list nesting depth emitted.
@@ -33,17 +35,20 @@ pub struct Oversized;
 // ---------------------------------------------------------------- CF_HTML extraction
 
 /// Prepare raw Windows `"HTML Format"` UTF-8 bytes for [`clean_for_import`], respecting
-/// `max_bytes`. An over-long head drops its styles instead of rejecting the paste; only an
-/// oversized fragment returns `Err(Oversized)`.
+/// `max_bytes`. Returns `Ok(None)` when the clipboard format or fragment is empty so callers can
+/// fall back to tab-separated plain text. An over-long head drops its styles instead of rejecting
+/// the paste; only an oversized fragment returns `Err(Oversized)`.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn prepare_cf_html(raw: &[u8], max_bytes: usize) -> Result<String, Oversized> {
+pub fn prepare_cf_html(raw: &[u8], max_bytes: usize) -> Result<Option<String>, Oversized> {
     let raw = trim_nul(raw);
+    if raw.is_empty() { return Ok(None); }
     let (head, frag) = extract_cf_html_bytes(raw);
+    if frag.iter().all(u8::is_ascii_whitespace) { return Ok(None); }
     if frag.len() > max_bytes { return Err(Oversized); }
     if raw.len() <= max_bytes && head.is_none_or(|h| h.len() <= MAX_STYLE_HEAD) {
-        Ok(String::from_utf8_lossy(raw).into_owned())
+        Ok(Some(String::from_utf8_lossy(raw).into_owned()))
     } else {
-        Ok(String::from_utf8_lossy(frag).into_owned())
+        Ok(Some(String::from_utf8_lossy(frag).into_owned()))
     }
 }
 
@@ -561,13 +566,26 @@ struct StyleRule {
     important: StyleDecls,
 }
 
-#[derive(Default)]
 struct Stylesheet {
     rules: Vec<StyleRule>,
     by_id: HashMap<String, Vec<usize>>,
     by_class: HashMap<String, Vec<usize>>,
     by_tag: HashMap<String, Vec<usize>>,
     bytes_parsed: usize,
+    rule_budget: Cell<usize>,
+}
+
+impl Default for Stylesheet {
+    fn default() -> Self {
+        Self {
+            rules: Vec::new(),
+            by_id: HashMap::new(),
+            by_class: HashMap::new(),
+            by_tag: HashMap::new(),
+            bytes_parsed: 0,
+            rule_budget: Cell::new(MAX_RULE_MATCHES),
+        }
+    }
 }
 
 impl Stylesheet {
@@ -604,27 +622,29 @@ impl Stylesheet {
 
     fn resolve(&self, tag: &str, id: Option<&str>, classes: &[&str], inline: Option<&str>, quirks: bool) -> StyleDecls {
         let mut matched: Vec<usize> = Vec::new();
-        if let Some(indices) = self.by_tag.get(tag) {
-            for &i in indices {
-                if self.rules[i].sel.matches(tag, id, classes, quirks) { matched.push(i); }
-            }
-        }
-        if let Some(eid) = id {
-            if let Some(indices) = self.by_id.get(&eid.to_ascii_lowercase()) {
+        let mut rem = self.rule_budget.get();
+        if rem > 0 {
+            let mut scan = |indices: &[usize], rem: &mut usize| {
                 for &i in indices {
+                    if *rem == 0 { break; }
+                    *rem -= 1;
                     if self.rules[i].sel.matches(tag, id, classes, quirks) { matched.push(i); }
                 }
-            }
-        }
-        for cls in classes {
-            if let Some(indices) = self.by_class.get(&cls.to_ascii_lowercase()) {
-                for &i in indices {
-                    if self.rules[i].sel.matches(tag, id, classes, quirks) { matched.push(i); }
+            };
+            if let Some(indices) = self.by_tag.get(tag) { scan(indices, &mut rem); }
+            if rem > 0 {
+                if let Some(eid) = id {
+                    if let Some(indices) = self.by_id.get(&eid.to_ascii_lowercase()) { scan(indices, &mut rem); }
                 }
             }
+            for cls in classes {
+                if rem == 0 { break; }
+                if let Some(indices) = self.by_class.get(&cls.to_ascii_lowercase()) { scan(indices, &mut rem); }
+            }
+            self.rule_budget.set(rem);
+            matched.sort_unstable_by_key(|&i| (self.rules[i].sel.specificity(), self.rules[i].order));
+            matched.dedup();
         }
-        matched.sort_unstable_by_key(|&i| (self.rules[i].sel.specificity(), self.rules[i].order));
-        matched.dedup();
 
         let (inline_normal, inline_important) = inline.map(parse_inline_decls).unwrap_or_default();
         let mut out = StyleDecls::default();
@@ -987,6 +1007,7 @@ fn parse_css_color(val: &str) -> Option<CssColor> {
     }
     if let Some(hex) = v.strip_prefix('#') {
         let b = hex.as_bytes();
+        if !b.iter().all(u8::is_ascii_hexdigit) { return None; }
         let h1 = |c: u8| -> Option<u8> {
             let n = (c as char).to_digit(16)? as u8;
             Some(n * 17)
@@ -1123,24 +1144,55 @@ fn named_css_color(name: &str) -> Option<(u8, u8, u8)> {
 
 /// Filter out ordinary text colours (black or near-black, transparent, inherit/windowtext) so
 /// pasted body text adopts the mail's theme (including dark mode).
-fn filter_text_color(c: CssColor) -> Option<String> {
+fn filter_text_color(c: CssColor) -> Option<(u8, u8, u8)> {
     let CssColor::Rgba(r, g, b, a) = c else { return None; };
     if a < 38 { return None; }
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     if max <= 70 && max - min <= 20 { return None; }
-    Some(format!("#{r:02x}{g:02x}{b:02x}"))
+    Some((r, g, b))
 }
 
 /// Filter out white, near-white and transparent backgrounds so copied page backgrounds do not
 /// become highlight marks.
-fn filter_bg_color(c: CssColor) -> Option<String> {
+fn filter_bg_color(c: CssColor) -> Option<(u8, u8, u8)> {
     let CssColor::Rgba(r, g, b, a) = c else { return None; };
     if a < 38 { return None; }
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     if min >= 245 && max - min <= 10 { return None; }
-    Some(format!("#{r:02x}{g:02x}{b:02x}"))
+    Some((r, g, b))
+}
+
+fn is_light_neutral((r, g, b): (u8, u8, u8)) -> bool {
+    let min = r.min(g).min(b);
+    let max = r.max(g).max(b);
+    min >= 180 && max - min <= 30
+}
+
+fn is_dark_neutral((r, g, b): (u8, u8, u8)) -> bool {
+    let min = r.min(g).min(b);
+    let max = r.max(g).max(b);
+    max <= 70 && max - min <= 25
+}
+
+/// Drop light neutral text when it has no highlight (invisible on light background), and drop both
+/// when paired with a dark neutral highlight (dark-mode / VS Code spans). Coloured text and real
+/// highlights stay.
+fn finalize_marks(mut marks: RunMarks) -> RunMarks {
+    if let Some(fg) = marks.color {
+        if is_light_neutral(fg) {
+            match marks.highlight {
+                None => marks.color = None,
+                Some(bg) if is_dark_neutral(bg) => {
+                    marks.color = None;
+                    marks.highlight = None;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    marks
 }
 
 /// Drop ordinary body text sizes (10pt–12pt / 13px–16px); smaller and larger sizes stay.
@@ -1170,10 +1222,21 @@ fn is_skipped_tag(tag: &str) -> bool {
         | "svg" | "canvas" | "iframe" | "frame" | "frameset" | "object" | "embed" | "applet"
         | "audio" | "video" | "source" | "track" | "map" | "area"
         | "button" | "input" | "select" | "option" | "optgroup" | "textarea" | "datalist"
-        | "meter" | "progress" | "dialog"
+        | "meter" | "progress"
         | "colgroup" | "col" | "xml"
     ) || tag.starts_with("w:") || tag.starts_with("v:") || tag.starts_with("m:")
         || (tag.starts_with("o:") && tag != "o:p")
+}
+
+fn is_block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "html" | "body" | "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+        | "ul" | "ol" | "li" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "caption"
+        | "blockquote" | "pre" | "section" | "article" | "header" | "footer" | "main" | "aside"
+        | "nav" | "center" | "address" | "figure" | "figcaption" | "dl" | "dt" | "dd" | "hr"
+        | "form" | "fieldset" | "legend" | "details" | "summary" | "hgroup" | "menu" | "dialog"
+    )
 }
 
 /// Collect text of all `<style>` elements in a parsed tree (iteratively, no recursion).
@@ -1202,9 +1265,9 @@ fn collect_styles(nodes: &[Node], sheet: &mut Stylesheet) {
 
 /// Conditional comment start (`<![if ...]>` / `<!--[if ...]-->` parsed as a Comment node).
 fn is_cond_start(text: &str) -> bool {
-    let t = text.trim_start();
-    t.len() >= 4 && t.as_bytes()[0] == b'[' && t[1..3].eq_ignore_ascii_case("if")
-        && matches!(t.as_bytes()[3], b' ' | b'!' | b'\t')
+    let b = text.trim_start().as_bytes();
+    b.len() >= 4 && b[0] == b'[' && b[1..3].eq_ignore_ascii_case(b"if")
+        && matches!(b[3], b' ' | b'!' | b'\t')
 }
 
 fn is_cond_support_lists(text: &str) -> bool {
@@ -1218,7 +1281,7 @@ fn is_cond_end(text: &str) -> bool {
 }
 
 /// Direct children of `parent`, skipping any `[if ...]`..`[endif]` conditional-comment sibling
-/// brackets when a matching `[endif]` exists under the same parent.
+/// brackets when a matching `[endif]` exists under the same parent. Runs in O(children).
 fn visible_children(nodes: &[Node], parent: NodeId) -> Vec<NodeId> {
     let mut raw = Vec::new();
     let mut cur = nodes[parent].first_child;
@@ -1226,16 +1289,23 @@ fn visible_children(nodes: &[Node], parent: NodeId) -> Vec<NodeId> {
         raw.push(c);
         cur = nodes[c].next_sibling;
     }
+    let Some(last_end) = raw.iter().rposition(|&id| {
+        matches!(&nodes[id].data, NodeData::Comment(e) if is_cond_end(e))
+    }) else {
+        return raw;
+    };
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
-        if let NodeData::Comment(t) = &nodes[raw[i]].data {
-            if is_cond_start(t) {
-                if let Some(end_off) = raw[i + 1..].iter().position(|&id| {
-                    matches!(&nodes[id].data, NodeData::Comment(e) if is_cond_end(e))
-                }) {
-                    i += end_off + 2;
-                    continue;
+        if i < last_end {
+            if let NodeData::Comment(t) = &nodes[raw[i]].data {
+                if is_cond_start(t) {
+                    if let Some(end_off) = raw[i + 1..=last_end].iter().position(|&id| {
+                        matches!(&nodes[id].data, NodeData::Comment(e) if is_cond_end(e))
+                    }) {
+                        i += end_off + 2;
+                        continue;
+                    }
                 }
             }
         }
@@ -1255,20 +1325,24 @@ fn extract_mso_list_marker(nodes: &[Node], para: NodeId, sheet: &Stylesheet, qui
         cur = nodes[c].next_sibling;
     }
     let mut marker_roots: Vec<NodeId> = Vec::new();
-    let mut i = 0;
-    while i < raw.len() {
-        if let NodeData::Comment(t) = &nodes[raw[i]].data {
-            if is_cond_start(t) && is_cond_support_lists(t) {
-                if let Some(end_off) = raw[i + 1..].iter().position(|&id| {
-                    matches!(&nodes[id].data, NodeData::Comment(e) if is_cond_end(e))
-                }) {
-                    marker_roots.extend_from_slice(&raw[i + 1..i + 1 + end_off]);
-                    i += end_off + 2;
-                    continue;
+    if let Some(last_end) = raw.iter().rposition(|&id| {
+        matches!(&nodes[id].data, NodeData::Comment(e) if is_cond_end(e))
+    }) {
+        let mut i = 0;
+        while i < last_end {
+            if let NodeData::Comment(t) = &nodes[raw[i]].data {
+                if is_cond_start(t) && is_cond_support_lists(t) {
+                    if let Some(end_off) = raw[i + 1..=last_end].iter().position(|&id| {
+                        matches!(&nodes[id].data, NodeData::Comment(e) if is_cond_end(e))
+                    }) {
+                        marker_roots.extend_from_slice(&raw[i + 1..i + 1 + end_off]);
+                        i += end_off + 2;
+                        continue;
+                    }
                 }
             }
+            i += 1;
         }
-        i += 1;
     }
     // Also check direct/nested `mso-list:Ignore` elements if no `[if !supportLists]` bracket existed.
     let mut text = String::new();
@@ -1335,6 +1409,59 @@ fn classify_word_marker(marker: &str, symbol_font: bool) -> Option<bool> {
     Some(false)
 }
 
+fn to_roman(mut n: usize) -> String {
+    const TABLE: &[(usize, &str)] = &[
+        (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"),
+        (100, "c"), (90, "xc"), (50, "l"), (40, "xl"),
+        (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i"),
+    ];
+    let mut out = String::new();
+    for &(val, sym) in TABLE {
+        while n >= val {
+            out.push_str(sym);
+            n -= val;
+        }
+    }
+    out
+}
+
+fn parse_roman(s: &str) -> Option<usize> {
+    if s.is_empty() || s.len() > 15 { return None; }
+    let mut total = 0usize;
+    let mut prev = 0usize;
+    for b in s.bytes().rev() {
+        let val = match b.to_ascii_lowercase() {
+            b'i' => 1, b'v' => 5, b'x' => 10, b'l' => 50,
+            b'c' => 100, b'd' => 500, b'm' => 1000,
+            _ => return None,
+        };
+        if val < prev { total = total.checked_sub(val)?; } else { total += val; prev = val; }
+    }
+    ((1..=3999).contains(&total) && to_roman(total).eq_ignore_ascii_case(s)).then_some(total)
+}
+
+/// True when a Word ordered marker (`1.`, `a)`, `iv.`) matches the ordinal our editor (`Doc::ordinal`)
+/// will display at this list position. Multi-level markers (`1.1.`) and shifted starts (`5.`, or
+/// `2.` after a paragraph) return false so they stay paragraphs with their typed marker.
+fn word_marker_matches_ordinal(marker: &str, expected: usize) -> bool {
+    let s = marker.trim_matches(|c: char| c.is_whitespace() || c == '\u{a0}');
+    if s.is_empty() { return true; }
+    let core = s.strip_prefix('(').and_then(|x| x.strip_suffix(')'))
+        .or_else(|| s.strip_suffix('.'))
+        .or_else(|| s.strip_suffix(')'))
+        .or_else(|| s.strip_suffix(':'))
+        .unwrap_or(s);
+    if core.is_empty() { return false; }
+    if core.bytes().all(|b| b.is_ascii_digit()) {
+        return core.parse::<usize>().ok() == Some(expected);
+    }
+    if core.len() == 1 && core.as_bytes()[0].is_ascii_alphabetic() {
+        let letter_ord = (core.as_bytes()[0].to_ascii_lowercase() - b'a') as usize + 1;
+        if letter_ord == expected { return true; }
+    }
+    parse_roman(core) == Some(expected)
+}
+
 /// Detect heading level from Word classes (`MsoTitle`, `MsoHeading1`..`MsoHeading6`, `MsoHeading`)
 /// or `mso-outline-level`.
 fn word_heading_level(classes: &[&str], decls: &StyleDecls) -> Option<u8> {
@@ -1379,8 +1506,8 @@ struct RunMarks {
     underline: bool,
     strike: bool,
     code: bool,
-    color: Option<String>,
-    highlight: Option<String>,
+    color: Option<(u8, u8, u8)>,
+    highlight: Option<(u8, u8, u8)>,
     size: Option<u8>,
     link: Option<String>,
     pre_wrap: bool,
@@ -1486,8 +1613,8 @@ fn write_run(marks: &RunMarks, text: &str, out: &mut String) {
     let has_span = marks.color.is_some() || marks.highlight.is_some() || marks.size.is_some();
     if has_span {
         out.push_str("<span style=\"");
-        if let Some(c) = &marks.color { out.push_str("color:"); out.push_str(c); out.push(';'); }
-        if let Some(c) = &marks.highlight { out.push_str("background-color:"); out.push_str(c); out.push(';'); }
+        if let Some((r, g, b)) = marks.color { out.push_str(&format!("color:#{r:02x}{g:02x}{b:02x};")); }
+        if let Some((r, g, b)) = marks.highlight { out.push_str(&format!("background-color:#{r:02x}{g:02x}{b:02x};")); }
         if let Some(s) = marks.size { out.push_str(&format!("font-size:{s}px;")); }
         out.push_str("\">");
     }
@@ -1539,13 +1666,14 @@ struct CellBuf {
 
 enum LeaveAction {
     PopStyle,
-    PopDivLike { had_block_child: bool },
+    PopDivLike,
     EndPara,
     EndHeading,
     EndQuote,
     EndPre,
     EndDomList,
     EndLi,
+    OpenTable,
     EndTable,
     EndTr,
     EndCell,
@@ -1567,6 +1695,8 @@ struct Emitter<'a> {
     styles: Vec<Inherited>,
     dom_lists: Vec<bool>,
     open_lists: Vec<bool>,
+    /// Consecutive ordered-item counts per 0-based indent, mirroring `Doc::ordinal`.
+    list_ordinals: Vec<usize>,
     mso_list_kinds: HashMap<(String, u8), bool>,
     cur_block: Option<OpenBlock>,
     /// Inside a `<td>`/`<th>` cell: metadata and inline parts accumulate here until `</td>`/`</th>`.
@@ -1588,6 +1718,7 @@ impl<'a> Emitter<'a> {
             styles: vec![Inherited::default()],
             dom_lists: Vec::new(),
             open_lists: Vec::new(),
+            list_ordinals: Vec::new(),
             mso_list_kinds: HashMap::new(),
             cur_block: None,
             cell_buf: None,
@@ -1606,10 +1737,35 @@ impl<'a> Emitter<'a> {
         while let Some(ordered) = self.open_lists.pop() {
             self.out.push_str(if ordered { "</ol>" } else { "</ul>" });
         }
+        self.list_ordinals.clear();
+    }
+
+    /// Number `Doc::ordinal` would assign to a new ordered item at 1-based `level`.
+    fn expected_ordinal(&self, level: usize) -> usize {
+        let indent = level.clamp(1, MAX_LIST_LEVEL) - 1;
+        self.list_ordinals.get(indent).copied().unwrap_or(0) + 1
+    }
+
+    /// Drop an unpopulated `ListItem` when a nested `ul`/`ol`/`table`/`pre`/`blockquote` opens
+    /// inside it before any text, so no empty bullet is emitted before the nested block.
+    fn discard_empty_li(&mut self) {
+        if let Some(blk) = &self.cur_block {
+            if matches!(blk.kind, BlockKind::ListItem { .. }) && !blk.has_visible_text() && !blk.has_any_parts() {
+                self.cur_block = None;
+            }
+        }
     }
 
     fn emit_list_item(&mut self, level: usize, ordered: bool, align: Align, parts: &[BlockPart]) {
         let level = level.clamp(1, MAX_LIST_LEVEL);
+        let indent = level - 1;
+        if ordered {
+            while self.list_ordinals.len() <= indent { self.list_ordinals.push(0); }
+            self.list_ordinals.truncate(indent + 1);
+            self.list_ordinals[indent] += 1;
+        } else {
+            self.list_ordinals.truncate(indent);
+        }
         while self.open_lists.len() > level {
             let ord = self.open_lists.pop().unwrap();
             self.out.push_str(if ord { "</ol>" } else { "</ul>" });
@@ -1784,7 +1940,7 @@ impl<'a> Emitter<'a> {
                     st.white_space = WhiteSpace::PreLine;
                 }
             }
-            "mark" => st.marks.highlight = Some("#fef08a".into()),
+            "mark" => st.marks.highlight = Some((0xfe, 0xf0, 0x8a)),
             "small" => { st.font_px = 12.0; st.marks.size = Some(12); }
             "font" => {
                 if let Some(c) = attr_val(attrs, "color").and_then(parse_css_color) {
@@ -1822,10 +1978,9 @@ impl<'a> Emitter<'a> {
         if !is_blockquote && !is_mdmail_link && !(self.excel && (is_td || is_th)) {
             if let Some(c) = decls.color { st.marks.color = filter_text_color(c); }
         }
-        // Cell/table/code-pill backgrounds are never turned into inline text highlights
-        if !is_td && !is_th && !matches!(tag, "table" | "tr" | "tbody" | "thead" | "tfoot")
-            && !is_code_tag && !is_blockquote && tag != "pre"
-        {
+        // Only inline elements' backgrounds become highlights; block/cell/code-pill backgrounds
+        // belong to the page or editor layout.
+        if !is_block_tag(tag) && !is_code_tag {
             if let Some(bg) = decls.bg_color { st.marks.highlight = filter_bg_color(bg); }
         }
         if !is_heading && !is_code_tag && !is_blockquote && tag != "pre" && !(self.excel && (is_td || is_th)) {
@@ -1862,13 +2017,13 @@ impl<'a> Emitter<'a> {
             LeaveAction::PopStyle => {
                 if self.styles.len() > 1 { self.styles.pop(); }
             }
-            LeaveAction::PopDivLike { had_block_child } => {
-                if !had_block_child && self.cell_buf.is_none() && self.in_li == 0 {
-                    self.flush_block();
-                } else if self.cell_buf.is_some() {
+            LeaveAction::PopDivLike => {
+                if self.cell_buf.is_some() {
                     self.cell_need_br = true;
                 } else if self.in_li > 0 {
                     self.li_need_br = true;
+                } else {
+                    self.flush_block();
                 }
                 if self.styles.len() > 1 { self.styles.pop(); }
             }
@@ -1885,6 +2040,8 @@ impl<'a> Emitter<'a> {
             LeaveAction::EndHeading => {
                 if self.cell_buf.is_some() {
                     self.cell_need_br = true;
+                } else if self.in_li > 0 {
+                    self.li_need_br = true;
                 } else {
                     self.flush_block();
                 }
@@ -1914,6 +2071,12 @@ impl<'a> Emitter<'a> {
                     self.flush_block();
                 }
                 if self.styles.len() > 1 { self.styles.pop(); }
+            }
+            LeaveAction::OpenTable => {
+                self.flush_block();
+                self.close_lists();
+                self.table_depth = 1;
+                self.out.push_str("<table>");
             }
             LeaveAction::EndTable => {
                 if self.table_depth == 1 { self.out.push_str("</table>"); }
@@ -1958,7 +2121,7 @@ impl<'a> Emitter<'a> {
             NodeData::Text(t) => self.push_inline_text(t),
             NodeData::Element { name, attrs, .. } => {
                 let tag: &str = &name.local;
-                if is_skipped_tag(tag) || has_attr(attrs, "hidden") {
+                if is_skipped_tag(tag) || has_attr(attrs, "hidden") || (tag == "dialog" && !has_attr(attrs, "open")) {
                     self.note_dropped();
                     return;
                 }
@@ -1994,6 +2157,9 @@ impl<'a> Emitter<'a> {
                 }
 
                 if tag == "br" {
+                    if classes.iter().any(|c| c.eq_ignore_ascii_case("apple-interchange-newline")) {
+                        return;
+                    }
                     self.push_br();
                     return;
                 }
@@ -2023,9 +2189,45 @@ impl<'a> Emitter<'a> {
                     "p" | "div" => word_heading_level(&classes, &decls),
                     _ => None,
                 };
-                let st = self.compute_child_style(tag, attrs, &decls, heading);
+                let mut st = self.compute_child_style(tag, attrs, &decls, heading);
 
-                // Word `mso-list` paragraph -> real nested list item
+                // Headings (including Word numbered headings `<h1 style='mso-list:...'>`)
+                if let Some(lvl) = heading {
+                    let mut prefix: Option<String> = None;
+                    if matches!(decls.mso_list, Some(MsoListProp::Item { .. })) {
+                        let (marker, sym) = extract_mso_list_marker(self.nodes, id, self.sheet, self.quirks);
+                        let trimmed = marker.trim_matches(|c: char| c.is_whitespace() || c == '\u{a0}');
+                        if !sym && !trimmed.is_empty() { prefix = Some(format!("{trimmed} ")); }
+                    }
+                    if let Some(cell) = &mut self.cell_buf {
+                        if cell.align == Align::Left && st.align != Align::Left { cell.align = st.align; }
+                        if !cell.parts.is_empty() { self.cell_need_br = true; }
+                        if let Some(p) = prefix { push_part_text(&mut cell.parts, &st.marks, &p); }
+                    } else if self.in_li > 0 {
+                        // A heading inside a list item is bold text inside that item, not a new block
+                        st.marks.bold = true;
+                        if self.cur_block.as_ref().is_some_and(OpenBlock::has_any_parts) { self.li_need_br = true; }
+                        if let Some(p) = prefix {
+                            if let Some(blk) = &mut self.cur_block {
+                                push_part_text(&mut blk.runs, &st.marks, &p);
+                            }
+                        }
+                    } else {
+                        self.flush_block();
+                        let mut blk = OpenBlock::new(BlockKind::Heading(lvl), st.align);
+                        if let Some(p) = prefix { push_part_text(&mut blk.runs, &st.marks, &p); }
+                        self.cur_block = Some(blk);
+                    }
+                    self.styles.push(st);
+                    work.push(Step::Leave(LeaveAction::EndHeading));
+                    for child in visible_children(self.nodes, id).into_iter().rev() {
+                        work.push(Step::Enter(child));
+                    }
+                    return;
+                }
+
+                // Word `mso-list` paragraph -> real nested list item when numbering matches `Doc::ordinal`,
+                // otherwise a paragraph keeping its typed marker.
                 if matches!(tag, "p" | "div") && self.cell_buf.is_none() {
                     if let Some(MsoListProp::Item { list_id, level }) = &decls.mso_list {
                         let (marker, sym) = extract_mso_list_marker(self.nodes, id, self.sheet, self.quirks);
@@ -2035,10 +2237,18 @@ impl<'a> Emitter<'a> {
                             .unwrap_or(false);
                         self.mso_list_kinds.insert(key, ordered);
                         self.flush_block();
-                        self.cur_block = Some(OpenBlock::new(
-                            BlockKind::ListItem { level: *level as usize, ordered, list_style_none: false },
-                            st.align,
-                        ));
+                        let trimmed = marker.trim_matches(|c: char| c.is_whitespace() || c == '\u{a0}');
+                        let expected = self.expected_ordinal(*level as usize);
+                        if ordered && !trimmed.is_empty() && !word_marker_matches_ordinal(trimmed, expected) {
+                            let mut blk = OpenBlock::new(BlockKind::Para, st.align);
+                            push_part_text(&mut blk.runs, &st.marks, &format!("{trimmed} "));
+                            self.cur_block = Some(blk);
+                        } else {
+                            self.cur_block = Some(OpenBlock::new(
+                                BlockKind::ListItem { level: *level as usize, ordered, list_style_none: false },
+                                st.align,
+                            ));
+                        }
                         self.styles.push(st);
                         work.push(Step::Leave(LeaveAction::EndPara));
                         for child in visible_children(self.nodes, id).into_iter().rev() {
@@ -2046,22 +2256,6 @@ impl<'a> Emitter<'a> {
                         }
                         return;
                     }
-                }
-
-                if let Some(lvl) = heading {
-                    if let Some(cell) = &mut self.cell_buf {
-                        if cell.align == Align::Left && st.align != Align::Left { cell.align = st.align; }
-                        if !cell.parts.is_empty() { self.cell_need_br = true; }
-                    } else {
-                        self.flush_block();
-                        self.cur_block = Some(OpenBlock::new(BlockKind::Heading(lvl), st.align));
-                    }
-                    self.styles.push(st);
-                    work.push(Step::Leave(LeaveAction::EndHeading));
-                    for child in visible_children(self.nodes, id).into_iter().rev() {
-                        work.push(Step::Enter(child));
-                    }
-                    return;
                 }
 
                 match tag {
@@ -2077,6 +2271,7 @@ impl<'a> Emitter<'a> {
                             self.styles.push(st);
                             work.push(Step::Leave(LeaveAction::PopStyle));
                         } else {
+                            self.discard_empty_li();
                             self.flush_block();
                             self.close_lists();
                             self.out.push_str("<pre>");
@@ -2094,6 +2289,7 @@ impl<'a> Emitter<'a> {
                             self.styles.push(st);
                             work.push(Step::Leave(LeaveAction::PopStyle));
                         } else {
+                            self.discard_empty_li();
                             self.flush_block();
                             self.close_lists();
                             self.out.push_str("<blockquote>");
@@ -2105,7 +2301,10 @@ impl<'a> Emitter<'a> {
                         }
                     }
                     "ul" | "ol" => {
-                        if self.cell_buf.is_none() { self.flush_block(); }
+                        if self.cell_buf.is_none() {
+                            self.discard_empty_li();
+                            self.flush_block();
+                        }
                         self.dom_lists.push(tag == "ol");
                         self.styles.push(st);
                         work.push(Step::Leave(LeaveAction::EndDomList));
@@ -2140,16 +2339,32 @@ impl<'a> Emitter<'a> {
                         }
                     }
                     "table" => {
-                        self.table_depth += 1;
-                        if self.table_depth == 1 {
+                        let children = visible_children(self.nodes, id);
+                        if self.table_depth == 0 {
+                            self.discard_empty_li();
                             self.flush_block();
                             self.close_lists();
-                            self.out.push_str("<table>");
-                        }
-                        self.styles.push(st);
-                        work.push(Step::Leave(LeaveAction::EndTable));
-                        for child in visible_children(self.nodes, id).into_iter().rev() {
-                            work.push(Step::Enter(child));
+                            let (captions, rest): (Vec<_>, Vec<_>) = children.into_iter().partition(|&c| {
+                                matches!(&self.nodes[c].data, NodeData::Element { name, .. } if &*name.local == "caption")
+                            });
+                            self.styles.push(st);
+                            if captions.is_empty() {
+                                self.table_depth = 1;
+                                self.out.push_str("<table>");
+                                work.push(Step::Leave(LeaveAction::EndTable));
+                                for child in rest.into_iter().rev() { work.push(Step::Enter(child)); }
+                            } else {
+                                // Emit <caption> blocks before <table> so they do not corrupt row/col indices
+                                work.push(Step::Leave(LeaveAction::EndTable));
+                                for child in rest.into_iter().rev() { work.push(Step::Enter(child)); }
+                                work.push(Step::Leave(LeaveAction::OpenTable));
+                                for cap in captions.into_iter().rev() { work.push(Step::Enter(cap)); }
+                            }
+                        } else {
+                            self.table_depth += 1;
+                            self.styles.push(st);
+                            work.push(Step::Leave(LeaveAction::EndTable));
+                            for child in children.into_iter().rev() { work.push(Step::Enter(child)); }
                         }
                     }
                     "thead" | "tbody" | "tfoot" => {
@@ -2212,7 +2427,9 @@ impl<'a> Emitter<'a> {
                         }
                     }
                     "div" | "section" | "article" | "header" | "footer" | "center" | "address"
-                    | "main" | "aside" | "nav" | "figure" | "figcaption" | "dd" | "dt" | "dl" => {
+                    | "main" | "aside" | "nav" | "figure" | "figcaption" | "dd" | "dt" | "dl"
+                    | "form" | "fieldset" | "legend" | "details" | "summary" | "hgroup"
+                    | "menu" | "caption" | "dialog" => {
                         let children = visible_children(self.nodes, id);
                         let has_block = children.iter().any(|&c| is_block_node(self.nodes, c));
                         if let Some(cell) = &mut self.cell_buf {
@@ -2226,7 +2443,7 @@ impl<'a> Emitter<'a> {
                             self.flush_block();
                         }
                         self.styles.push(st);
-                        work.push(Step::Leave(LeaveAction::PopDivLike { had_block_child: has_block }));
+                        work.push(Step::Leave(LeaveAction::PopDivLike));
                         for child in children.into_iter().rev() {
                             work.push(Step::Enter(child));
                         }
@@ -2290,10 +2507,11 @@ impl<'a> Emitter<'a> {
 
 fn push_part_text(runs: &mut Vec<BlockPart>, marks: &RunMarks, text: &str) {
     if text.is_empty() { return; }
+    let marks = finalize_marks(marks.clone());
     if let Some(BlockPart::Text(prev, s)) = runs.last_mut() {
-        if prev == marks { s.push_str(text); return; }
+        if *prev == marks { s.push_str(text); return; }
     }
-    runs.push(BlockPart::Text(marks.clone(), text.to_string()));
+    runs.push(BlockPart::Text(marks, text.to_string()));
 }
 
 fn push_ws_text(ws: WhiteSpace, marks: &RunMarks, raw: &str, runs: &mut Vec<BlockPart>) {
@@ -2330,12 +2548,7 @@ fn attr_align(attrs: &[Attribute]) -> Option<Align> {
 
 fn is_block_node(nodes: &[Node], id: NodeId) -> bool {
     let NodeData::Element { name, .. } = &nodes[id].data else { return false; };
-    matches!(
-        &*name.local,
-        "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "li"
-        | "table" | "blockquote" | "pre" | "section" | "article" | "header" | "footer"
-        | "main" | "aside" | "nav" | "center" | "figure" | "dl" | "dt" | "dd" | "hr"
-    )
+    is_block_tag(&name.local)
 }
 
 // ---------------------------------------------------------------- Public entry point
@@ -2345,6 +2558,11 @@ fn is_block_node(nodes: &[Node], id: NodeId) -> bool {
 pub fn clean_for_import(html: &str) -> (String, bool) {
     let (head_bytes, frag_bytes) = extract_cf_html_bytes(html.as_bytes());
     let frag_str = String::from_utf8_lossy(frag_bytes);
+    // Copies exported by mdmail itself already use our canonical HTML and must keep their exact
+    // colours, sizes, backgrounds and whitespace without external-paste filtering.
+    if frag_str.trim_start().starts_with(crate::rte::html::BODY_WRAPPER) {
+        return (frag_str.into_owned(), false);
+    }
     let (frag_html, excel) = match super::orphan_cells(&frag_str) {
         Some(table) => (Cow::Owned(table), true),
         None => (frag_str, false),
@@ -2709,11 +2927,239 @@ second</code></p>
         // Over-long head drops its styles instead of rejecting the paste; oversized fragment rejects
         let big_head = format!("<head><style>p {{ color: #ff0000; }} /* {} */</style></head>", "a".repeat(2048));
         let cf = make_cf_html(&big_head, "<p>Kept</p>");
-        let prepared = prepare_cf_html(cf.as_bytes(), 1024).expect("over-long head should not lose paste");
+        let prepared = prepare_cf_html(cf.as_bytes(), 1024).expect("over-long head should not lose paste").unwrap();
         assert_eq!(import_cleaned(&prepared)[0].text(), "Kept");
         assert_eq!(import_cleaned(&prepared)[0].runs[0].marks.color, None, "over-long head loses styles");
 
         let big_frag = make_cf_html("<head></head>", &format!("<p>{}</p>", "x".repeat(2048)));
         assert_eq!(prepare_cf_html(big_frag.as_bytes(), 1024), Err(Oversized));
+    }
+
+    #[test]
+    fn review_1_light_neutral_text_and_dark_neutral_highlight_dropped_while_colors_stay() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let html = r#"
+          <table>
+            <tr><th style="background-color:#1f2937;color:#ffffff">Header</th><th style="background-color:#1f2937;color:#e5e7eb">Col</th></tr>
+            <tr><td>A</td><td>B</td></tr>
+          </table>
+          <div style="background-color:#0d1117;color:#e6edf3">Dark page</div>
+          <p><span style="background-color:#1e1e1e;color:#d4d4d4">VSCode</span>
+             <span style="background-color:#1d4ed8;color:#ffffff">Badge</span>
+             <span style="color:#c00000">Red</span>
+             <span style="background-color:#fef08a">Yellow</span></p>"#;
+        let blocks = import_cleaned(html);
+        let hdr = blocks.iter().find(|b| b.text() == "Header").unwrap();
+        assert_eq!(hdr.runs[0].marks.color, None, "white on dropped dark th must be dropped");
+        assert_eq!(hdr.runs[0].marks.highlight, None);
+        let dark = blocks.iter().find(|b| b.text() == "Dark page").unwrap();
+        assert_eq!(dark.runs[0].marks.color, None, "light neutral on dropped dark div must be dropped");
+        assert_eq!(dark.runs[0].marks.highlight, None);
+        let p = blocks.last().unwrap();
+        let vs = p.runs.iter().find(|r| r.text.contains("VSCode")).unwrap();
+        assert_eq!(vs.marks.color, None, "light neutral on dark neutral span drops fg");
+        assert_eq!(vs.marks.highlight, None, "light neutral on dark neutral span drops bg");
+        let badge = p.runs.iter().find(|r| r.text == "Badge").unwrap();
+        assert_eq!(badge.marks.color.as_deref(), Some("#ffffff"));
+        assert_eq!(badge.marks.highlight.as_deref(), Some("#1d4ed8"));
+        let red = p.runs.iter().find(|r| r.text == "Red").unwrap();
+        assert_eq!(red.marks.color.as_deref(), Some("#c00000"));
+        let yellow = p.runs.iter().find(|r| r.text == "Yellow").unwrap();
+        assert_eq!(yellow.marks.highlight.as_deref(), Some("#fef08a"));
+    }
+
+    #[test]
+    fn review_2_block_backgrounds_are_not_highlights_while_inline_highlights_stay() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let html = r#"<body style="background-color:#fef08a">
+          <div style="background-color:#d0e8ff">Div text</div>
+          <p style="background-color:#fef08a">Para text <span style="background-color:#fef08a">Marked</span></p>
+          <section style="background-color:#fce7f3"><h2 style="background-color:#e0f2fe">Title</h2></section>
+          <ul style="background-color:#dcfce7"><li style="background-color:#fef08a">Item</li></ul>
+        </body>"#;
+        let blocks = import_cleaned(html);
+        for b in &blocks {
+            for r in &b.runs {
+                if r.text == "Marked" {
+                    assert_eq!(r.marks.highlight.as_deref(), Some("#fef08a"));
+                } else {
+                    assert_eq!(r.marks.highlight, None, "block bg leaked onto {:?}: {:?}", b.kind, r);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review_3_word_numbered_headings_and_non_matching_list_ordinals() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        // (a) Numbered heading keeps "1.1 " before heading text
+        let heading = r#"<h1 style='mso-list:l0 level1 lfo1'><![if !supportLists]><span style='mso-list:Ignore'>1.1&nbsp;&nbsp;</span><![endif]>Scope<o:p></o:p></h1>"#;
+        let hb = import_cleaned(heading);
+        assert_eq!(hb[0].kind, Kind::Heading(1));
+        assert_eq!(hb[0].text(), "1.1 Scope");
+
+        // (b) Continuation "2." after a paragraph stays a paragraph starting with "2. "
+        let continued = r#"
+          <p style='mso-list:l0 level1 lfo1'><![if !supportLists]><span style='mso-list:Ignore'>1.&nbsp;</span><![endif]>First</p>
+          <p class=MsoNormal>Interlude</p>
+          <p style='mso-list:l0 level1 lfo1'><![if !supportLists]><span style='mso-list:Ignore'>2.&nbsp;</span><![endif]>Second</p>"#;
+        let cb = import_cleaned(continued);
+        assert_eq!(
+            cb.iter().map(|b| (&b.kind, b.text())).collect::<Vec<_>>(),
+            vec![
+                (&Kind::Ordered, "First".into()),
+                (&Kind::Para, "Interlude".into()),
+                (&Kind::Para, "2. Second".into()),
+            ]
+        );
+
+        // (b) List starting at 5 stays paragraphs with typed numbers
+        let start5 = r#"
+          <p style='mso-list:l1 level1 lfo2'><![if !supportLists]><span style='mso-list:Ignore'>5.&nbsp;</span><![endif]>Fifth</p>
+          <p style='mso-list:l1 level1 lfo2'><![if !supportLists]><span style='mso-list:Ignore'>6.&nbsp;</span><![endif]>Sixth</p>"#;
+        let s5 = import_cleaned(start5);
+        assert_eq!(
+            s5.iter().map(|b| (&b.kind, b.text())).collect::<Vec<_>>(),
+            vec![(&Kind::Para, "5. Fifth".into()), (&Kind::Para, "6. Sixth".into())]
+        );
+
+        // (b) Letters and roman numerals at the right ordinal stay list items; shifted ones stay paragraphs
+        let roman_and_alpha = r#"
+          <p style='mso-list:l2 level1 lfo3'><![if !supportLists]><span style='mso-list:Ignore'>i.&nbsp;</span><![endif]>One</p>
+          <p style='mso-list:l2 level1 lfo3'><![if !supportLists]><span style='mso-list:Ignore'>ii.&nbsp;</span><![endif]>Two</p>
+          <p style='mso-list:l2 level2 lfo3'><![if !supportLists]><span style='mso-list:Ignore'>a)&nbsp;</span><![endif]>Sub A</p>
+          <p style='mso-list:l2 level2 lfo3'><![if !supportLists]><span style='mso-list:Ignore'>b)&nbsp;</span><![endif]>Sub B</p>
+          <p style='mso-list:l2 level1 lfo3'><![if !supportLists]><span style='mso-list:Ignore'>iii.&nbsp;</span><![endif]>Three</p>
+          <p class=MsoNormal>Break</p>
+          <p style='mso-list:l2 level1 lfo3'><![if !supportLists]><span style='mso-list:Ignore'>iv.&nbsp;</span><![endif]>Four</p>"#;
+        let ra = import_cleaned(roman_and_alpha);
+        assert_eq!(
+            ra.iter().map(|b| (&b.kind, b.indent, b.text())).collect::<Vec<_>>(),
+            vec![
+                (&Kind::Ordered, 0, "One".into()),
+                (&Kind::Ordered, 0, "Two".into()),
+                (&Kind::Ordered, 1, "Sub A".into()),
+                (&Kind::Ordered, 1, "Sub B".into()),
+                (&Kind::Ordered, 0, "Three".into()),
+                (&Kind::Para, 0, "Break".into()),
+                (&Kind::Para, 0, "iv. Four".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn review_4_div_tail_flushes_and_semantic_blocks_separate() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let blocks = import_cleaned("<div>a<p>b</p>tail</div>after");
+        assert_eq!(blocks.iter().map(Block::text).collect::<Vec<_>>(), ["a", "b", "tail", "after"]);
+
+        let semantic = "<form><fieldset><legend>Form title</legend><details><summary>More</summary>Body</details></fieldset></form>\
+            <hgroup><h2>Head</h2><p>Sub</p></hgroup><menu>Menu text</menu>\
+            <table><caption>Quarterly</caption><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table>";
+        let sb = import_cleaned(semantic);
+        let texts: Vec<_> = sb.iter().map(Block::text).collect();
+        assert_eq!(texts, ["Form title", "More", "Body", "Head", "Sub", "Menu text", "Quarterly", "A", "B", "C", "D"]);
+        let cells: Vec<_> = sb.iter().filter(|b| b.kind.is_cell()).map(Block::text).collect();
+        assert_eq!(cells, ["A", "B", "C", "D"]);
+    }
+
+    #[test]
+    fn review_5_list_item_heading_and_nested_blocks_make_no_empty_bullet() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        // Heading inside <li> becomes bold item text, not an empty bullet + separate heading
+        let card = import_cleaned("<ul><li><h3>Title</h3>text</li></ul>");
+        assert_eq!(card.len(), 1, "{card:?}");
+        assert_eq!(card[0].kind, Kind::Bullet);
+        assert_eq!(card[0].text(), "Title\ntext");
+        assert!(card[0].runs.iter().any(|r| r.text == "Title" && r.marks.bold));
+        assert!(card[0].runs.iter().any(|r| r.text.contains("text") && !r.marks.bold));
+
+        // Nested ul/ol/table/pre/blockquote opening in an item with no text yet leave no empty bullet
+        for nested in [
+            "<ul><li><ul><li>Deep</li></ul></li></ul>",
+            "<ul><li><ol><li>One</li></ol></li></ul>",
+            "<ul><li><table><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table></li></ul>",
+            "<ul><li><pre>code</pre></li></ul>",
+            "<ul><li><blockquote>quote</blockquote></li></ul>",
+        ] {
+            let b = import_cleaned(nested);
+            assert!(
+                !b.iter().any(|x| x.kind.is_list() && x.is_empty()),
+                "unexpected empty bullet for {nested}: {b:?}"
+            );
+        }
+
+        // A genuinely empty <li></li> stays as today
+        let empty_li = import_cleaned("<ul><li></li><li>Second</li></ul>");
+        assert_eq!(empty_li.len(), 2);
+        assert_eq!(empty_li[0].kind, Kind::Bullet);
+        assert!(empty_li[0].is_empty());
+        assert_eq!(empty_li[1].text(), "Second");
+    }
+
+    #[test]
+    fn review_6_open_dialog_kept_closed_dialog_skipped() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let blocks = import_cleaned("<p>Before</p><dialog>Closed secret</dialog><dialog open>Open text</dialog>");
+        assert_eq!(blocks.iter().map(Block::text).collect::<Vec<_>>(), ["Before", "Open text"]);
+    }
+
+    #[test]
+    fn review_7_apple_interchange_newline_leaves_no_extra_line() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let trailing = import_cleaned(r#"<p>Hello</p><br class="Apple-interchange-newline">"#);
+        assert_eq!(trailing.iter().map(Block::text).collect::<Vec<_>>(), ["Hello"]);
+
+        let inside = import_cleaned(r#"<p>Hello<br class="Apple-interchange-newline"></p>"#);
+        assert_eq!(inside.iter().map(Block::text).collect::<Vec<_>>(), ["Hello"]);
+    }
+
+    #[test]
+    fn review_8_non_ascii_comment_and_hex_color_do_not_panic() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        // Call clean_for_import directly (no catch_unwind) so any panic fails the test
+        let (cleaned, _) = clean_for_import("<!--[€ x--><p style=\"color:#€€;background-color:#€€ab\">OK</p>");
+        let blocks = html::import(&cleaned);
+        assert_eq!(blocks.iter().map(Block::text).collect::<Vec<_>>(), ["OK"]);
+        assert_eq!(blocks[0].runs[0].marks.color, None);
+        assert_eq!(blocks[0].runs[0].marks.highlight, None);
+    }
+
+    #[test]
+    fn review_9_hostile_unclosed_conditionals_and_many_rules_finish_fast() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        // 50k unclosed conditional comments under one parent
+        let mut conds = String::with_capacity(50_000 * 12 + 16);
+        conds.push_str("<div>");
+        for _ in 0..50_000 { conds.push_str("<![if x]>"); }
+        conds.push_str("ok</div>");
+        let t0 = std::time::Instant::now();
+        let (cleaned, _) = clean_for_import(&conds);
+        assert!(t0.elapsed().as_secs() < 5, "unclosed conditionals took {:?}", t0.elapsed());
+        assert!(cleaned.contains("ok"));
+
+        // 4,096 rules matching `p` x 50,000 `<p>` elements
+        let mut css = String::with_capacity(4096 * 22);
+        for _ in 0..4096 { css.push_str("p{color:#c00000;}\n"); }
+        let mut doc = String::with_capacity(css.len() + 50_000 * 8 + 64);
+        doc.push_str("<style>");
+        doc.push_str(&css);
+        doc.push_str("</style>");
+        for _ in 0..50_000 { doc.push_str("<p>x</p>"); }
+        doc.push_str("<p style=\"color:#1d4ed8\">end</p>");
+        let t1 = std::time::Instant::now();
+        let (cleaned, _) = clean_for_import(&doc);
+        assert!(t1.elapsed().as_secs() < 5, "4096 rules x 50k <p> took {:?}", t1.elapsed());
+        assert!(cleaned.contains("color:#1d4ed8"), "inline style still works past rule budget");
+        assert!(cleaned.ends_with("</p>"));
+    }
+
+    #[test]
+    fn review_11_empty_cf_html_returns_none() {
+        assert_eq!(prepare_cf_html(b"", 1024), Ok(None));
+        assert_eq!(prepare_cf_html(b"\0\0", 1024), Ok(None));
+        assert_eq!(prepare_cf_html(b"   \r\n", 1024), Ok(None));
+        let empty_frag = make_cf_html("<head><style>p{color:red}</style></head>", "   ");
+        assert_eq!(prepare_cf_html(empty_frag.as_bytes(), 1024), Ok(None));
     }
 }
