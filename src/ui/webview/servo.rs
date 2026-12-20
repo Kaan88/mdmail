@@ -2875,6 +2875,37 @@ mod tests {
         r.mouse(MouseKind::Wheel, 120, (794.0, 5.0));
         assert!(soon(|| r.at().1 < 225.0), "the wheel over the bar: {:?}", r.at());
 
+        // a drag goes on over a Copy code button (it stays at the top of a block that is on screen)
+        r.show(7, "<pre style=\"margin:0;height:1000px\"><code>code</code></pre>");
+        r.run("window.__bb.cur().contentWindow.scrollTo(0,9999)");
+        assert!(soon(|| near(r.at().1, 701.0, 1.0) && r.down().is_some_and(|t| t.1 >= 296.0)), "{:?}", r.down());
+        r.mouse(MouseKind::Move, 0, (794.0, 215.0));
+        r.mouse(MouseKind::Down(Btn::Left), 0, (794.0, 215.0));
+        assert!(r.drag((750.0, 13.0), |at| near(at.1, 27.0, 8.0)), "over the button: {:?}", r.at());
+        let on: bool = r.read("(function(){var c=window.__bb.codes()[0];return c.shown&&c.x<750&&c.x+c.w>751&&c.y<13&&c.y+c.h>14})()");
+        assert!(on, "the button is there");
+        assert!(r.drag((600.0, 115.0), |at| near(at.1, 367.0, 8.0)), "and on from it: {:?}", r.at());
+        r.mouse(MouseKind::Up(Btn::Left), 0, (600.0, 115.0));
+        assert!(!r.began("code:"), "the button was not clicked");
+
+        // a selection dragged out of the view goes to its edge, and ends where the button is let go
+        r.show(8, &format!("<style>html{{overflow:hidden}}</style><div style=\"font:16px/30px monospace\">{}</div>", (1..=12).map(|i| format!("line{i}<br>")).collect::<String>()));
+        idle(200);
+        let picked = || r.read::<String>(SELECTION_JS);
+        r.mouse(MouseKind::Move, 0, (1.0, 15.0));
+        r.mouse(MouseKind::Down(Btn::Left), 0, (1.0, 15.0));
+        idle(60);
+        let all = soon(|| {
+            r.wobble.set(1.0 - r.wobble.get());
+            r.mouse(MouseKind::Move, 0, (30.0 + r.wobble.get(), 340.0));
+            let t = picked();
+            t.contains("line1") && t.contains("line9")
+        });
+        assert!(all, "{:?}", picked());
+        r.mouse(MouseKind::Up(Btn::Left), 0, (30.0, 340.0));
+        for x in 0..10 { r.mouse(MouseKind::Move, 0, (40.0 - x as f32 * 3.0, 45.0)); idle(20); }
+        assert!(picked().contains("line9"), "let go outside, it is over: {:?}", picked());
+
         // a page that fits, or one that hides what is longer, has none
         r.show(2, "<div style=\"height:100px\"></div>");
         assert!(soon(|| r.down().is_none()) && near(r.inner(), 800.0, 0.1), "none where the page fits");

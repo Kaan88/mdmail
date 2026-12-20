@@ -313,7 +313,9 @@ b.t.addEventListener('mouseover',function(){b.hot=true;hbLook(b)});b.t.addEventL
 // the thumb is dragged; a press beside it scrolls by a view, less a little, towards the pointer
 b.s.addEventListener('mousedown',function(e){e.preventDefault();var f=cur;if(e.button!==0||!f)return;try{var a=hbAt(f,v),l=a.room*a.p/a.max,x=v?e.clientY:e.clientX;
 if(x>=a.n)return;if(x<l||x>=l+a.len){hbTo(f,v,a,a.p+(x<l?-1:1)*Math.max(a.n*.875,a.n-40));return}
-hbDrag={f:f,b:b,x:x,p:a.p};hbCover.style.display='block';hbLook(b)}catch(x){}});
+// (the cover goes last in the body, above the Copy code buttons and the link bubble, which share its
+// z-index; buttons made during a drag end it: codeClear)
+hbDrag={f:f,b:b,x:x,p:a.p};document.body.appendChild(hbCover);hbCover.style.display='block';hbLook(b)}catch(x){}});
 // the wheel over the bar scrolls the message (up and down in a conversation is the reader's: wh)
 b.s.addEventListener('wheel',function(e){var f=cur;if(e.defaultPrevented||!f)return;e.preventDefault();var k=wheelPx(e);
 try{f.contentWindow.scrollBy(e.deltaX*k,e.deltaY*k)}catch(x){}},{passive:false});
