@@ -124,6 +124,9 @@ planned, or delete it:
      fragment, and the clipboard code hands over only the fragment, so read the whole "HTML Format" data.
      `Kind::Cell` has no place for a cell's look yet.
   3. Merged cells that really span (a later step).
+- **Paste from Word and web pages with a real HTML parser (owner, 2026-12-20: for the release after 0.19.1).**
+  Pasting only: `html5ever` reads the copied page and its styles, and hands clean HTML to today's importer.
+  Drafts, quotes and signatures keep the importer as it is.
 - **Cache avatars better.** mdmail already keeps sender pictures on disk for each account
   (`src/avatars.rs`, `src/avatars/disk.rs`): photos and favicons for 14 days, brand logos (BIMI) and "no
   picture" answers for 1 day, up to 32 MB. What still makes a known sender show initials first, from

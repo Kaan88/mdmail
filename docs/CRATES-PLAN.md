@@ -72,7 +72,7 @@ Run on 2026-12-20 against `9d0b2508`. Each belongs in the pull request's own tes
 | Idea | Crate | What would start it |
 |---|---|---|
 | All dates and times | `jiff` instead of `chrono` (about 100 files) | after item 2 has held up; new code uses `jiff` already |
-| One real HTML parser for pasting and drafts | `html5ever` or `scraper` | the `ammonia` trial succeeds |
+| One real HTML parser for drafts and quotes too | `html5ever` or `scraper` | the `ammonia` trial succeeds. For pasting, the owner moved it to the release after 0.19.1 (2026-12-20) |
 | Saved sign-ins through one library | `keyring-core` and its stores | `keyring` 3 becomes a problem: a mistake signs people out |
 | Drag an attachment out to Explorer, drop the softbuffer fork | `winit` 0.31, next `softbuffer` (toolkit) | both are stable |
 | Better right-to-left and kerning | `parley` 0.14 (toolkit) | the next toolkit text change |
