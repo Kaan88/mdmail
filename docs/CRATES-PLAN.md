@@ -13,17 +13,17 @@ How a fault is known: **run** = reproduced with a test; **code** = read in our c
 
 ## Part 1: easy switches
 
-After 0.19.1. One pull request each, in this order. Sizes: S = a small change, M = a
+Not started: waits for the owner's go, after 0.19.1. One pull request each, in this order. Sizes: S = a small change, M = a
 normal feature-sized pull request.
 
 | # | Change | Crate | What gets better | Size |
 |---|---|---|---|---|
 | 1 | **Upkeep** | `url` 2.5.9 (lockfile only); `cargo-deny` weekly in CI for both lockfiles | Closes RUSTSEC-2026-0592 (a crafted address can crash the app; source). mdmail has no advisory check today | S |
-| 2 | **Domain list** | `psl` | `avatars::root_domain`, `body_menu::registrable_labels` and `auth::aligned` use the full public list. Today `firm.com.pl` becomes `com.pl`, and two servers on `duckdns.org` count as the same one (`auth::same_server`) (run) | S |
-| 3 | **Text decoding** | `mail-parser` (ours already), `chardetng` | One entity decoder and one charset decoder. `&uuml;` and the like no longer show raw (run). Turkish (1254) text files read right, also when the file names its charset, which we ignore today (run); `winmail.dat` names too (code). Also fix a missing `</head>`, which empties the quote and the text view (our code; run) | S-M |
-| 4 | **Search without accents, file types** | `icu_normalizer` (ours already), `mime_guess` | "sumeyye" finds "Sümeyye", "istanbul" finds "İstanbul" (add a rule for `ı`); .odt, .heic, .7z, .mov, .json, .md are sent with their real type (all run) | S |
-| 5 | **Upright photos** | `image` (ours already) | Phone photos follow their rotation tag (code: nothing reads it). One shared decode function instead of four | S |
-| 6 | **Time zones** | `jiff`, zone conversion only | `chrono-tz` is unmaintained and its rules are from March 2025 (source): Vancouver, Alberta and Manitoba dropped the clock change in 2026, so our winter times there are an hour off (run, against IANA 2026f) | M |
+| 2 | **Time zones** | `jiff`, zone conversion only | `chrono-tz` is unmaintained and its rules are from March 2025 (source): Vancouver, Alberta and Manitoba dropped the clock change in 2026, so our winter times there are an hour off (run, against IANA 2026f) | M |
+| 3 | **Domain list** | `psl` | `avatars::root_domain`, `body_menu::registrable_labels` and `auth::aligned` use the full public list. Today `firm.com.pl` becomes `com.pl`, and two servers on `duckdns.org` count as the same one (`auth::same_server`) (run) | S |
+| 4 | **Text decoding** | `mail-parser` (ours already), `chardetng` | One entity decoder and one charset decoder. `&uuml;` and the like no longer show raw (run). Turkish (1254) text files read right, also when the file names its charset, which we ignore today (run); `winmail.dat` names too (code). Also fix a missing `</head>`, which empties the quote and the text view (our code; run) | S-M |
+| 5 | **Search without accents, file types** | `icu_normalizer` (ours already), `mime_guess` | "sumeyye" finds "Sümeyye", "istanbul" finds "İstanbul" (add a rule for `ı`); .odt, .heic, .7z, .mov, .json, .md are sent with their real type (all run) | S |
+| 6 | **Upright photos** | `image` (ours already) | Phone photos follow their rotation tag (code: nothing reads it). One shared decode function instead of four | S |
 | 7 | **Excel tables** | `clipboard-win` (in the tree), `css-inline`, `color` | The owner todo in `GAPS.md`: read the whole clipboard, turn Excel's classes into cell styles, parse the colours (`gold`, `lightblue` and `rgb(0 0 0)` are dropped today; run). Widths and merged cells stay our own work | M |
 | 8 | **Assistant Markdown** | the toolkit's `mdshared-md-core` (ours already) | Drops about 1,150 lines of a second Markdown parser; keep the `email` draft block and the link rules | M |
 | 9 | **Small duplicates** | `percent-encoding` and `ring` (both in the tree) | Four URL encoders become one; `sha1` goes. Seven file savers use `settings::write_text` (syncs, unique name, retries), the settings-sync and calendar journals first | S |
@@ -39,15 +39,15 @@ Run on 2026-12-20 against `9d0b2508`. Each belongs in the pull request's own tes
 
 | Item | Input | Today | Should be |
 |---|---|---|---|
-| 2 | `root_domain("mx.firm.com.pl")`, `("www.x.bel.tr")`, `("a.gov.vn")` | `com.pl`, `bel.tr`, `gov.vn` | `firm.com.pl`, `x.bel.tr`, `a.gov.vn` |
-| 2 | `same_server("evil.duckdns.org", "mail.me.duckdns.org")` | true | false |
-| 3 | `<p>&uuml;&ouml;&ccedil;</p>` in `reader_text`, `html_text`, `import`, `html_to_text` | codes shown raw | `üöç` |
-| 3 | `&#8217;` in `html_to_text` | shown raw (the other three are right) | `’` |
-| 3 | `<head>` never closed before `<body>`, in `quoted`, `reader_text`, `import` | empty | the body's text |
-| 3 | `Sipari\xfe \xddstanbul`, `text/plain; charset=windows-1254` | `Sipariþ Ýstanbul` | `Sipariş İstanbul` |
-| 4 | `match_rank("sumeyye", ["Sümeyye"])`, `("istanbul", ["İstanbul"])` | no match | match |
-| 4 | `mime_for` with .odt .heic .7z .mov .json .md | `application/octet-stream` | the real type (.mp4 and .mp3 are right) |
-| 6 | Vancouver, Edmonton, Winnipeg in January 2027 | -8, -7, -6 | -7, -6, -5 |
+| 2 | Vancouver, Edmonton, Winnipeg in January 2027 | -8, -7, -6 | -7, -6, -5 |
+| 3 | `root_domain("mx.firm.com.pl")`, `("www.x.bel.tr")`, `("a.gov.vn")` | `com.pl`, `bel.tr`, `gov.vn` | `firm.com.pl`, `x.bel.tr`, `a.gov.vn` |
+| 3 | `same_server("evil.duckdns.org", "mail.me.duckdns.org")` | true | false |
+| 4 | `<p>&uuml;&ouml;&ccedil;</p>` in `reader_text`, `html_text`, `import`, `html_to_text` | codes shown raw | `üöç` |
+| 4 | `&#8217;` in `html_to_text` | shown raw (the other three are right) | `’` |
+| 4 | `<head>` never closed before `<body>`, in `quoted`, `reader_text`, `import` | empty | the body's text |
+| 4 | `Sipari\xfe \xddstanbul`, `text/plain; charset=windows-1254` | `Sipariþ Ýstanbul` | `Sipariş İstanbul` |
+| 5 | `match_rank("sumeyye", ["Sümeyye"])`, `("istanbul", ["İstanbul"])` | no match | match |
+| 5 | `mime_for` with .odt .heic .7z .mov .json .md | `application/octet-stream` | the real type (.mp4 and .mp3 are right) |
 
 ## Part 2: potentials for later
 
@@ -70,7 +70,7 @@ Run on 2026-12-20 against `9d0b2508`. Each belongs in the pull request's own tes
 
 | Idea | Crate | What would start it |
 |---|---|---|
-| All dates and times | `jiff` instead of `chrono` (about 100 files) | after item 6 has held up; new code uses `jiff` already |
+| All dates and times | `jiff` instead of `chrono` (about 100 files) | after item 2 has held up; new code uses `jiff` already |
 | One real HTML parser for pasting and drafts | `html5ever` or `scraper` | the `ammonia` trial succeeds |
 | Saved sign-ins through one library | `keyring-core` and its stores | `keyring` 3 becomes a problem: a mistake signs people out |
 | Drag an attachment out to Explorer, drop the softbuffer fork | `winit` 0.31, next `softbuffer` (toolkit) | both are stable |
