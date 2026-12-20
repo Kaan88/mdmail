@@ -63,6 +63,30 @@ pub(super) fn clipboard_paste_availability() -> (bool, bool) {
 // A rich clipboard fragment can hold a base64-encoded inline image as well as text.
 const MAX_CLIPBOARD_HTML: usize = crate::jmap::DEFAULT_MAX_UPLOAD.div_ceil(3) * 4 + mdshared_ui::textarea::MAX_PASTE_BYTES;
 
+#[derive(Debug, PartialEq, Eq)]
+enum ClipboardHtml { None, Ready(String), Oversized }
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn classify_cf_html(raw: &[u8]) -> ClipboardHtml {
+    match crate::rte::paste::prepare_cf_html(raw, MAX_CLIPBOARD_HTML) {
+        Ok(Some(html)) => ClipboardHtml::Ready(html),
+        Ok(None) => ClipboardHtml::None,
+        Err(_) => ClipboardHtml::Oversized,
+    }
+}
+
+fn read_clipboard_html(clipboard: &mut arboard::Clipboard) -> ClipboardHtml {
+    #[cfg(windows)]
+    if let Some(res) = crate::platform::with_clipboard_html(classify_cf_html) {
+        return res;
+    }
+    match clipboard.get().html().ok().filter(|h| !h.trim().is_empty()) {
+        Some(html) if html.len() <= MAX_CLIPBOARD_HTML => ClipboardHtml::Ready(html),
+        Some(_) => ClipboardHtml::Oversized,
+        None => ClipboardHtml::None,
+    }
+}
+
 struct ClipboardSelection {
     html: String,
     plain: String,
@@ -188,6 +212,24 @@ struct Style {
     area: Area,
     colors: AreaColors,
     link: Rgb,
+    /// What the text stands on.
+    paper: Rgb,
+}
+
+/// The colour a run is shown in, when it is not the plain one. The message keeps the colours it has,
+/// and most readers show them on white: on a dark page a colour too dark for it is lightened, and
+/// text marked with a light colour is dark, as it will be there.
+fn shown_ink(color: Option<Rgb>, highlight: Option<Rgb>, plain: Rgb, paper: Rgb) -> Option<Rgb> {
+    use super::calendar_page::{contrast, readable_tint};
+    const BLACK: Rgb = [0; 3];
+    const WHITE: Rgb = [255; 3];
+    if contrast(paper, WHITE) < contrast(paper, BLACK) { return color; }
+    let under = highlight.unwrap_or(paper);
+    if contrast(color.unwrap_or(plain), under) >= 4.5 { return color; }
+    // both colours were picked together: white on a coloured label stays as it is
+    if color.is_some() && highlight.is_some() { return color; }
+    let ink = if contrast(under, WHITE) >= contrast(under, BLACK) { WHITE } else { BLACK };
+    Some(color.map_or(ink, |color| readable_tint(color, ink, &[under])))
 }
 
 struct Row {
@@ -799,6 +841,8 @@ impl RichBody {
         if self.in_code(index) { base = base.mono().line_height(1.45); }
         let mut spans = Vec::new();
         let mut stamp = DefaultHasher::new();
+        let paper = style.paper;
+        paper.hash(&mut stamp);
         for b in index..=end {
             self.projected.revisions[b].hash(&mut stamp);
             let mut at = self.projected.starts[b] - range.start;
@@ -828,10 +872,12 @@ impl RichBody {
                     if m.link.is_some() {
                         style = style.link(1).ink(Ink::Link);
                     }
-                    if let Some(color) = m.color.as_deref().and_then(rgb) {
+                    let highlight = m.highlight.as_deref().and_then(rgb);
+                    let plain = if m.link.is_some() { link } else { ink };
+                    if let Some(color) = shown_ink(m.color.as_deref().and_then(rgb), highlight, plain, paper) {
                         style = style.ink(Ink::Rgb(color));
                     }
-                    if let Some(highlight) = m.highlight.as_deref().and_then(rgb) {
+                    if let Some(highlight) = highlight {
                         style = style.highlight(highlight);
                     }
                     if mask { style = style.ink(Ink::Rgb([0; 3])); }
@@ -1043,7 +1089,7 @@ impl RichBody {
         hot: bool,
         find: &[Range<usize>],
     ) -> Frame {
-        let style = Style { area, colors: AreaColors::from_palette(palette), link: palette.accent };
+        let style = Style { area, colors: AreaColors::from_palette(palette), link: palette.accent, paper: palette.page };
         self.style = Some(style);
         self.prepare(p.gfx, style);
         let view = area.rect;
@@ -1448,12 +1494,12 @@ impl RichBody {
                         if !text.is_empty() { return self.paste_plain(&text); }
                     }
                 }
-                let html = clipboard.get().html().ok();
-                if let Some(html) = html.as_deref().filter(|html| html.len() <= MAX_CLIPBOARD_HTML) {
+                let html = read_clipboard_html(clipboard);
+                if let ClipboardHtml::Ready(ref html) = html {
                     if self.paste_html(html) { return Outcome::Edited; }
                 }
                 // no HTML: a spreadsheet's tab-separated cells still paste as a table
-                if html.is_none() {
+                if matches!(html, ClipboardHtml::None) {
                     if let Some(table) = clipboard.get_text().ok().as_deref().and_then(tsv_table) {
                         return edit_outcome(self.insert_pasted(table, false));
                     }
@@ -1462,7 +1508,7 @@ impl RichBody {
                     if self.paste_image(image) { return Outcome::Edited; }
                 }
                 if let Ok(text) = clipboard.get_text() { return self.paste_plain(&text); }
-                if self.oversized_paste || html.is_some_and(|html| html.len() > MAX_CLIPBOARD_HTML) {
+                if self.oversized_paste || matches!(html, ClipboardHtml::Oversized) {
                     self.oversized_paste = true;
                     return Outcome::Redraw;
                 }
@@ -1471,6 +1517,19 @@ impl RichBody {
             clipboard.get_text().ok().map_or(Outcome::Taken, |text| self.paste_plain(&text))
         }).unwrap_or(Outcome::Taken)
     }
+
+    /// The probes' paste: `raw` is what "HTML Format" holds (a saved copy from Word, Excel or a
+    /// browser), taken the way `paste_clipboard` takes it, without touching the clipboard.
+    pub(super) fn paste_clipboard_bytes(&mut self, raw: &[u8]) -> &'static str {
+        match classify_cf_html(raw) {
+            ClipboardHtml::Ready(html) => if self.paste_html(&html) { "pasted" } else { "nothing to paste" },
+            ClipboardHtml::None => "no HTML",
+            ClipboardHtml::Oversized => "too large",
+        }
+    }
+
+    /// The probes' copy: the HTML a copy of the selection puts on the clipboard.
+    pub(super) fn copied_html(&self) -> Option<String> { self.clipboard_selection().map(|copy| copy.html) }
 
     pub(super) fn paste_html(&mut self, html: &str) -> bool {
         let (blocks, has_image) = clipboard_blocks(html);
@@ -1782,9 +1841,12 @@ fn editing_shortcut(key: &KeyPress) -> Option<MenuAction> {
 /// Only a grid stays a table (two rows and two columns or more; from Excel also one row or one
 /// column): a single cell, or a web page's one-column layout table, comes as paragraphs.
 fn clipboard_blocks(html: &str) -> (Vec<Block>, bool) {
-    use crate::rte::{clipboard_source, html::safe_html_link};
-    let (fragment, excel) = clipboard_source(html);
-    let mut blocks = crate::rte::html::import(&fragment);
+    let (fragment, excel) = crate::rte::paste::clean_or_fallback(html);
+    finalize_clipboard_blocks(crate::rte::html::import(&fragment), excel)
+}
+
+fn finalize_clipboard_blocks(mut blocks: Vec<Block>, excel: bool) -> (Vec<Block>, bool) {
+    use crate::rte::html::safe_html_link;
     let mut i = 0;
     while i < blocks.len() {
         let Some(table) = blocks[i].kind.table() else { i += 1; continue; };
@@ -2254,6 +2316,7 @@ mod tests {
             area: Area::new(Rect::new(10.0, 10.0, 140.0, 100.0), Face::Ui, 14.0, 1.0),
             colors: AreaColors::from_palette(&mdshared_ui::theme::LIGHT),
             link: [0, 0, 0],
+            paper: mdshared_ui::theme::LIGHT.page,
         }
     }
 
@@ -2720,5 +2783,162 @@ mod tests {
                 assert!(body.row_width(style, i) >= width * 0.8, "{cols}: padding leaves the text room");
             }
         }
+    }
+
+    #[test]
+    fn paste_html_cleans_word_cf_html_google_docs_and_web_computed_styles() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let word = "Version:0.9\r\nStartHTML:0000000097\r\nEndHTML:0000000500\r\nStartFragment:0000000210\r\nEndFragment:0000000480\r\n\
+            <html><head><style>p.MsoNormal{font-size:11pt;color:windowtext;} .Hi{color:#c00000;font-weight:bold;}</style></head><body>\
+            <!--StartFragment--><p class=MsoHeading1>Title<o:p></o:p></p>\
+            <p class=MsoListParagraph style='mso-list:l0 level1 lfo1'><![if !supportLists]><span style='mso-list:Ignore'>·&nbsp;</span><![endif]><span class=Hi>Gr&uuml;&szlig;e</span><o:p></o:p></p>\
+            <!--EndFragment--></body></html>";
+        let mut body = RichBody::new(Doc::default());
+        assert!(body.paste_html(word));
+        let blocks = &body.editor.doc.blocks;
+        assert_eq!(blocks[0].kind, Kind::Heading(1));
+        assert_eq!(blocks[0].text(), "Title");
+        assert_eq!(blocks[1].kind, Kind::Bullet);
+        assert_eq!(blocks[1].text(), "Grüße");
+        assert!(blocks[1].runs[0].marks.bold);
+        assert_eq!(blocks[1].runs[0].marks.color.as_deref(), Some("#c00000"));
+
+        // Hidden-only HTML pastes nothing (returns false so clipboard falls through cleanly)
+        let mut body = RichBody::new(Doc::default());
+        assert!(!body.paste_html(r#"<div style="display:none">secret</div><button>OK</button>"#));
+    }
+
+    #[test]
+    fn review_10_mdmail_own_copy_round_trips_identically_through_clipboard_blocks() {
+        use crate::rte::model::{Marks, Run};
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let mut b1 = Block::with_text(Kind::Bullet, "Bullet 1", Marks::default());
+        b1.indent = 0;
+        let mut b2 = Block::with_text(Kind::Bullet, "Bullet 2", Marks::default());
+        b2.indent = 1;
+        let mut o1 = Block::with_text(Kind::Ordered, "Order 1", Marks::default());
+        o1.indent = 0;
+        let mut o2 = Block::with_text(Kind::Ordered, "Order 2", Marks::default());
+        o2.indent = 1;
+        let mut right_p = Block::para("Right  two\ttab\nline2");
+        right_p.align = Align::Right;
+        let mut center_p = Block::para("Centered");
+        center_p.align = Align::Center;
+        let mut justify_p = Block::para("Justified");
+        justify_p.align = Align::Justify;
+        let mut styled_p = Block::new(Kind::Para);
+        styled_p.runs = vec![
+            Run { text: "plain-link ".into(), marks: Marks { link: Some("https://example.test/a".into()), ..Default::default() } },
+            Run { text: "colored-link ".into(), marks: Marks { link: Some("https://example.test/b".into()), color: Some("#c00000".into()), ..Default::default() } },
+            Run { text: "hl ".into(), marks: Marks { highlight: Some("#fef08a".into()), ..Default::default() } },
+            Run { text: "s10 ".into(), marks: Marks { size: Some(10), ..Default::default() } },
+            Run { text: "s13 ".into(), marks: Marks { size: Some(13), ..Default::default() } },
+            Run { text: "s15 ".into(), marks: Marks { size: Some(15), ..Default::default() } },
+            Run { text: "s16 ".into(), marks: Marks { size: Some(16), ..Default::default() } },
+            Run { text: "s20 ".into(), marks: Marks { size: Some(20), ..Default::default() } },
+            Run { text: "nearblack ".into(), marks: Marks { color: Some("#222222".into()), ..Default::default() } },
+            Run { text: "white ".into(), marks: Marks { color: Some("#ffffff".into()), ..Default::default() } },
+            Run { text: "biusc".into(), marks: Marks { bold: true, italic: true, underline: true, strike: true, code: true, ..Default::default() } },
+        ];
+        // Table with header row and a merged cell representation (spanned empty neighbor cell)
+        let mut table_blocks = vec![
+            Block::with_text(Kind::Cell { table: 0, row: 0, col: 0, header: true }, "Col A", Marks::default()),
+            Block::with_text(Kind::Cell { table: 0, row: 0, col: 1, header: true }, "Col B", Marks::default()),
+            Block::with_text(Kind::Cell { table: 0, row: 1, col: 0, header: false }, "Merged", Marks::default()),
+            Block::with_text(Kind::Cell { table: 0, row: 1, col: 1, header: false }, "", Marks::default()),
+        ];
+        table_blocks[2].align = Align::Right;
+
+        let mut blocks = vec![
+            Block::with_text(Kind::Heading(1), "H1", Marks::default()),
+            Block::with_text(Kind::Heading(2), "H2", Marks::default()),
+            Block::with_text(Kind::Heading(3), "H3", Marks::default()),
+            Block::with_text(Kind::Quote, "Quoted line", Marks::default()),
+            Block::with_text(Kind::Code, "let a = 1;\n  let b = 2;", Marks::default()),
+            b1, b2, o1, o2,
+            Block::para(""),
+            right_p, center_p, justify_p, styled_p,
+            Block::para(""),
+            Block::para("After empty"),
+        ];
+        blocks.append(&mut table_blocks);
+
+        let exported = crate::rte::html::export(&Doc { blocks });
+        // Also check Windows CF_HTML-wrapped, macOS arboard-wrapped, and merged-cell mdmail copies
+        let cf_wrapped = format!("Version:1.0\r\nStartHTML:0000000097\r\nEndHTML:0000000097\r\nStartFragment:0000000097\r\nEndFragment:0000000097\r\n<html><body><!--StartFragment-->{exported}<!--EndFragment--></body></html>");
+        let macos_wrapped = format!("<html><head><meta charset=\"utf-8\"></head><body class=\"paste\">{exported}</body></html>");
+        let merged_own = format!(
+            "{}<table><tr><th>H1</th><th>H2</th></tr><tr><td colspan=\"2\">Wide</td></tr></table></div>",
+            crate::rte::html::BODY_WRAPPER
+        );
+        for sample in [exported.as_str(), cf_wrapped.as_str(), macos_wrapped.as_str(), merged_own.as_str()] {
+            let (legacy_frag, legacy_excel) = crate::rte::clipboard_source(sample);
+            let expected = finalize_clipboard_blocks(crate::rte::html::import(&legacy_frag), legacy_excel);
+            let actual = clipboard_blocks(sample);
+            assert_eq!(actual, expected, "mdmail own copy differed on paste");
+        }
+        // Spot-check that sizes 13/15/16, near-black and white colours survived untouched
+        let (got, _) = clipboard_blocks(&exported);
+        let styled = got.iter().find(|b| b.text().contains("nearblack")).unwrap();
+        for (txt, sz) in [("s10", 10), ("s13", 13), ("s15", 15), ("s16", 16), ("s20", 20)] {
+            assert!(styled.runs.iter().any(|r| r.text.contains(txt) && r.marks.size == Some(sz)), "{txt}: {:?}", styled.runs);
+        }
+        assert!(styled.runs.iter().any(|r| r.text.contains("nearblack") && r.marks.color.as_deref() == Some("#222222")));
+        assert!(styled.runs.iter().any(|r| r.text.contains("white") && r.marks.color.as_deref() == Some("#ffffff")));
+    }
+
+    /// Only on GitHub's machines: anywhere else it would replace what the user has copied.
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_clipboard_gives_back_the_whole_html() {
+        if std::env::var_os("GITHUB_ACTIONS").is_none() { return; }
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let mut body = RichBody::new(Doc::default());
+        assert!(body.paste_html("<h1>Müller</h1><p>Plain <b>bold</b></p><ul><li>One</li></ul>"));
+        let html = crate::rte::html::export(&body.editor.doc);
+        let mut clipboard = arboard::Clipboard::new().unwrap();
+        clipboard.set_html(html.as_str(), Some("plain")).unwrap();
+        let raw = crate::platform::with_clipboard_html(|raw| String::from_utf8(raw.to_vec()).unwrap()).expect("HTML Format");
+        assert!(raw.contains("StartFragment:") && raw.contains(&html), "{raw}");
+        let ClipboardHtml::Ready(read) = read_clipboard_html(&mut clipboard) else { panic!("no HTML read") };
+        assert_eq!(clipboard_blocks(&read), clipboard_blocks(&html));
+    }
+
+    #[test]
+    fn pasted_colours_are_readable_on_the_dark_page() {
+        use crate::ui::calendar_page::contrast;
+        let (dark, light) = (mdshared_ui::theme::DARK, mdshared_ui::theme::LIGHT);
+        let (yellow, heading, red) = ([255, 255, 0], [0x2f, 0x54, 0x96], [0xc0, 0, 0]);
+        // marked words, as from Word: dark on the yellow
+        let ink = shown_ink(None, Some(yellow), dark.text, dark.page).expect("an ink of its own");
+        assert!(contrast(ink, yellow) >= 4.5);
+        for color in [heading, red, [0x05, 0x63, 0xc1]] {
+            let shown = shown_ink(Some(color), None, dark.text, dark.page).unwrap();
+            assert!(contrast(shown, dark.page) >= 4.5 && shown != color, "{shown:?}");
+            // on the light page every colour is what the message says
+            assert_eq!(shown_ink(Some(color), None, light.text, light.page), Some(color));
+        }
+        assert_eq!(shown_ink(None, Some(yellow), light.text, light.page), None);
+        assert_eq!(shown_ink(None, None, dark.text, dark.page), None);
+        // a label keeps the pair of colours it came with
+        assert_eq!(shown_ink(Some([255; 3]), Some([0xff, 0x80, 0]), dark.text, dark.page), Some([255; 3]));
+    }
+
+    #[test]
+    fn review_11_empty_windows_html_format_falls_back_to_tsv_table() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        for empty in [
+            b"".as_slice(),
+            b"\0\0",
+            b"   \r\n",
+            b"Version:0.9\r\nStartHTML:0000000097\r\nEndHTML:0000000145\r\nStartFragment:0000000120\r\nEndFragment:0000000120\r\n<html><body><!--StartFragment--><!--EndFragment--></body></html>",
+        ] {
+            assert_eq!(classify_cf_html(empty), ClipboardHtml::None);
+        }
+        // When ClipboardHtml::None is returned, the TSV fallback builds a 2x2 table
+        let mut body = RichBody::new(Doc::default());
+        let table = tsv_table("Item\tQty\nApples\t3").expect("TSV grid");
+        assert!(body.insert_pasted(table, false));
+        assert_eq!(cells(&body), ["Item", "Qty", "Apples", "3"]);
     }
 }

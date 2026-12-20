@@ -58,7 +58,8 @@ contacts. mdmail signs in once and uses what Stalwart itself offers:
 - **Attachments:** PDFs, pictures, text, code, CSV tables, contacts and calendar files open in
   mdmail's own preview.
 - **Writing:** a formatted or plain-text composer, in the main window or one of its own. Cells
-  copied from a spreadsheet paste as a table.
+  copied from a spreadsheet paste as a table, and text from Word and web pages keeps its
+  formatting.
 - **Calendar and tasks:** day, week, month and agenda views, invitations you can answer from the
   event, reminders, recurring events, and a tasks workspace.
 - **Contacts:** address books, categories, merging duplicates, and vCard import and export that

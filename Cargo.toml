@@ -40,6 +40,10 @@ webpki = { package = "rustls-webpki", version = "0.103", default-features = fals
 rustls-pki-types = { version = "1", features = ["std"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 arboard = "3.7"
+# HTML and CSS parsing for pasted clipboard HTML (src/rte/paste.rs); already in the lockfile
+# through wry, at the same versions so no second copy is built
+html5ever = "0.40.1"
+cssparser = "0.38.0"
 # NFD for the "Strip diacritics" download setting (src/dlnames.rs) and the Files search;
 # already in the tree through idna
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }

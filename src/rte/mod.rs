@@ -6,6 +6,7 @@ pub mod editor;
 pub mod html;
 pub mod layout;
 pub mod model;
+pub mod paste;
 pub mod quote;
 pub(crate) mod origin;
 pub mod sanitize;
@@ -628,7 +629,7 @@ pub fn clipboard_source(h: &str) -> (String, bool) {
 /// Excel opens its fragment inside the table, so the fragment (all Windows hands over) starts
 /// with the table's `<col>`s and rows (a copied range) or with a cell (one cell) whose `<table>`
 /// and `<tr>` were left outside. Put them back.
-fn orphan_cells(fragment: &str) -> Option<String> {
+pub(crate) fn orphan_cells(fragment: &str) -> Option<String> {
     // only a fragment whose first tag (past white space and comments) is a part of a table
     static FIRST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?is)\A(?:\s|<!--.*?-->)*<(colgroup|col|thead|tbody|tfoot|tr|td|th)[\s>/]").unwrap()

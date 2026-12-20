@@ -4102,6 +4102,20 @@ impl Shell {
                 cx.request_redraw_all();
                 "ok".into()
             }
+            // paste-file PATH: a saved "HTML Format" copy goes into the body as a paste would put it
+            // there; copy-file PATH: writes the HTML a copy of the selection makes. Neither touches the clipboard.
+            "paste-file" if self.demo && crate::automation::enabled() => {
+                let raw = match std::fs::read(arg.trim()) { Ok(raw) => raw, Err(error) => return format!("error {error}") };
+                let Some(k) = self.composer.as_mut() else { return "no composer".into() };
+                let result = k.paste_clipboard_bytes(&raw);
+                k.body_dirty = true;
+                cx.request_redraw_all();
+                result.into()
+            }
+            "copy-file" if self.demo && crate::automation::enabled() => {
+                let Some(html) = self.composer.as_ref().and_then(|k| k.copied_html()) else { return "error nothing selected".into() };
+                match std::fs::write(arg.trim(), html) { Ok(()) => "ok".into(), Err(error) => format!("error {error}") }
+            }
             "focus-part" if self.demo && crate::automation::enabled() => {
                 let part = match arg.trim() {
                     "body" => CPart::Body,

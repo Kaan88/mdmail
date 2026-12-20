@@ -469,6 +469,50 @@ pub(crate) fn clipboard_formats() -> (bool, bool, bool) {
     }
 }
 
+/// Calls `read` with the full raw UTF-8 bytes of the Windows `"HTML Format"` clipboard payload
+/// (up to the first NUL), including the CF_HTML header and `<head>` styles that arboard strips.
+#[cfg(windows)]
+pub(crate) fn with_clipboard_html<R>(read: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClipboardFormatW(name: *const u16) -> u32;
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+        fn OpenClipboard(owner: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(mem: *mut c_void) -> i32;
+        fn GlobalSize(mem: *mut c_void) -> usize;
+    }
+    unsafe {
+        let fmt = RegisterClipboardFormatW(utf16z("HTML Format").as_ptr());
+        if fmt == 0 || IsClipboardFormatAvailable(fmt) == 0 { return None; }
+        let mut opened = false;
+        for _ in 0..10 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 { opened = true; break; }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        if !opened { return None; }
+        let h = GetClipboardData(fmt);
+        let mut out = None;
+        if !h.is_null() {
+            let p = GlobalLock(h) as *const u8;
+            if !p.is_null() {
+                let slice = std::slice::from_raw_parts(p, GlobalSize(h));
+                let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+                out = Some(read(&slice[..end]));
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn copy_clipboard_png(html: &str, plain: &str, png: &[u8]) -> bool {
     const START: &str = "<html><body><!--StartFragment-->";
