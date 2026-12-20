@@ -361,7 +361,8 @@ function codeStyle(dark){return 'all:initial;position:fixed;display:block;box-si
 function darkBg(bg){var m=/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(bg||'');if(!m)return false;return (parseInt(m[1],16)*299+parseInt(m[2],16)*587+parseInt(m[3],16)*114)/1000<128}
 function codeBuild(){codeClear();hbPlace(true);var f=cur,d=null;if(!f)return;try{d=f.contentDocument}catch(e){}if(!d)return;codeSheet(d);
 var pres=qsa.call(d,'pre'),list=[];for(var i=0;i<pres.length&&list.length<80;i++){var c=qs1.call(pres[i],'code');if(c)list.push([pres[i],c])}
-if(!list.length)return;var st=codeStyle(darkBg(f._bg));
+// (Servo hands the pointer to the frame under an element unless that element is a scrolling one)
+if(!list.length)return;var st=codeStyle(darkBg(f._bg))+(frameRO?'overflow:auto;':'');
 cbox=document.createElement('div');cbox.style.cssText='all:initial;position:fixed;left:0;top:0;width:0;height:0;overflow:visible;z-index:2147483647';
 // the wheel over a button scrolls the message under it (in a conversation the reader takes it: wh)
 cbox.addEventListener('wheel',function(e){if(conv)return;e.preventDefault();try{f.contentWindow.scrollBy(e.deltaX,e.deltaY)}catch(x){}},{passive:false});

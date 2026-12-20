@@ -2577,8 +2577,47 @@ mod tests {
         let (grew, posted) = grows_after_show(&crate::mailview::servo_shell_html(&nonce, false), &nonce);
         assert!(grew, "the growth is reported with no input: {posted:?}");
 
+        // the shell's Copy code button, over the message, takes a click
+        copy_code_takes_a_click(&crate::mailview::servo_shell_html(&nonce, false), &nonce);
+
         // a message wider than its view has the shell's own horizontal scrollbar
         wide_message_has_a_bar(&crate::mailview::servo_shell_html(&nonce, false), &nonce);
+    }
+
+    /// A click on the shell's "Copy code" button, drawn over the message's frame, posts the block's
+    /// text for the app's preview (Servo gave the click to the message under the button).
+    fn copy_code_takes_a_click(shell: &str, token: &str) {
+        use crate::ui::webview::layer_input::{Btn, MouseKind};
+        let heard: Rc<RefCell<Vec<String>>> = Rc::default();
+        let at: Rc<RefCell<Option<String>>> = Rc::default();
+        let (h, a, t) = (heard.clone(), at.clone(), token.to_owned());
+        let view = View::new(800, 300, 1.0, move |ev| match ev {
+            Event::Message(m) => if let Some(m) = m.strip_prefix(&t) { h.borrow_mut().push(m.to_owned()) },
+            Event::Script(_, v) => *a.borrow_mut() = Some(v.to_owned()),
+            _ => {}
+        }).unwrap();
+        view.load(shell);
+        let wait = |what: &str| assert!(spin_until(Duration::from_secs(30), || heard.borrow().iter().any(|m| m.starts_with(what))), "{what}: {:?}", heard.borrow());
+        wait("shell");
+        let (shown, _) = page("<!doctype html><html><body><pre style=\"font:16px/24px monospace\"><code>one\ntwo\nthree</code></pre></body></html>");
+        view.script(&format!("window.__bb.show(1,{},\"#ffffff\",{},[])", serde_json::Value::from(shown.as_ref()),
+            serde_json::Value::from(crate::mailview::mail_sandbox(false))), 0);
+        wait("ready:1:");
+        view.script("window.__bb.reveal(1,false)", 0);
+        wait("revealed:1");
+        // (drawn, so that the pointer finds it: a click is tried until one lands)
+        let clicked = spin_until(Duration::from_secs(10), || {
+            at.borrow_mut().take();
+            view.script("(function(){var c=window.__bb.codes()[0];return [c.x+c.w/2,c.y+c.h/2]})()", 1);
+            assert!(spin_until(Duration::from_secs(10), || at.borrow().is_some()));
+            let (x, y): (f32, f32) = serde_json::from_str(at.borrow().as_deref().unwrap()).unwrap();
+            view.mouse(mouse(MouseKind::Move, 0, 1.0), (x, y), 0);
+            view.mouse(mouse(MouseKind::Down(Btn::Left), 0, 1.0), (x, y), 0);
+            view.mouse(mouse(MouseKind::Up(Btn::Left), 0, 1.0), (x, y), 0);
+            spin_until(Duration::from_millis(300), || heard.borrow().iter().any(|m| m.starts_with("code:")))
+        });
+        assert!(clicked, "the button takes the click: {:?}", heard.borrow());
+        assert!(heard.borrow().iter().any(|m| m == "code:[1,\"one\\ntwo\\nthree\"]"), "{:?}", heard.borrow());
     }
 
     /// A message wider than its view shows a horizontal scrollbar at the bottom of the view, as the
