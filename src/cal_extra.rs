@@ -500,7 +500,7 @@ pub fn tasks_view(events: &[Value], cals: &[Value], hidden: &std::collections::H
             id: t["id"].as_str().unwrap_or("").into(),
             tick_target,
             title: t["title"].as_str().filter(|x| !x.is_empty()).unwrap_or("(untitled task)").into(),
-            notes: t["description"].as_str().unwrap_or("").lines().next().unwrap_or("").into(),
+            notes: crate::cal_editor::description_text(&t).lines().next().unwrap_or("").into(),
             due, due_tone: tone,
             done: t["progress"] == "completed",
             finished: t["progress"] == "completed" || t["progress"] == "cancelled",
@@ -575,6 +575,8 @@ pub fn own_lists<'a>(cals: &'a [Value], subs: &[String]) -> Vec<&'a Value> {
 pub struct TaskForm {
     pub title: String,
     pub notes: String,
+    /// The stored task carries `descriptionContentType` (so editing notes writes `text/plain`).
+    pub has_description_type: bool,
     pub due_date: String,
     pub has_time: bool,
     pub due_time: String,
@@ -756,7 +758,8 @@ pub fn task_form(t: Option<&Value>) -> TaskForm {
     });
     TaskForm {
         title: t["title"].as_str().unwrap_or("").into(),
-        notes: t["description"].as_str().unwrap_or("").into(),
+        notes: crate::cal_editor::description_text(t),
+        has_description_type: t["descriptionContentType"].is_string(),
         due_date: due.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default(),
         has_time: timed,
         due_time: due.filter(|_| timed).map(|d| d.format("%H:%M").to_string()).unwrap_or_else(|| "09:00".into()),
@@ -793,6 +796,9 @@ pub fn task_patch(old: &TaskForm, new: &TaskForm, tz: &str) -> Map<String, Value
     let fields = |f: &TaskForm| task_fields(&f.title, &f.notes, &f.due_date, f.has_time.then_some(f.due_time.as_str()), f.priority, f.progress, f.repeat, f.alert, tz).unwrap_or_default();
     let (a, mut b) = (fields(old), fields(new));
     b.retain(|k, v| a.get(k) != Some(v));
+    if b.contains_key("description") && old.has_description_type {
+        b.insert("descriptionContentType".into(), json!("text/plain"));
+    }
     if new.title.trim().is_empty() { b.remove("title"); }
     if new.steps != old.steps {
         b.insert("checklist".into(), if new.steps.is_empty() { Value::Null } else { Value::Array(new.steps.iter().map(|(t, d)| json!({"title": t, "done": d})).collect()) });
@@ -954,15 +960,174 @@ pub fn import_event(src: &Value, cal: &str, keep_alerts: bool) -> Value {
     if !d.contains_key("@type") { d.insert("@type".into(), json!("Event")); }
     if !keep_alerts { drop_alerts(&mut d); }
     d.insert("calendarIds".into(), json!({ cal: true }));
-    Value::Object(d)
+    let mut out = Value::Object(d);
+    normalize_utc_start(&mut out);
+    out
+}
+
+fn is_utc_zone(z: &str) -> bool { z.eq_ignore_ascii_case("etc/utc") || z.eq_ignore_ascii_case("utc") }
+
+/// Treat a timed `start` ending in `Z` without a zone as UTC (`LocalDateTime` + `Etc/UTC`),
+/// converting into an explicit valid `timeZone` when one is already set (bulwarkmail/desktop#14).
+/// Floating times (no `Z`, no zone) and all-day events stay untouched.
+pub fn normalize_utc_start(e: &mut Value) {
+    if e["showWithoutTime"] == true { return; }
+    let Some(raw) = e["start"].as_str().map(str::trim) else { return };
+    if !raw.ends_with(['Z', 'z']) { return; }
+    let Some(utc_wall) = parse_local(raw) else { return };
+    let explicit = e["timeZone"].as_str().map(str::trim).filter(|z| !z.is_empty() && recurrence::tz_of(z).is_some()).map(String::from);
+    match explicit {
+        Some(z) => {
+            let tz = recurrence::tz_of(&z).unwrap();
+            let local = chrono::TimeZone::from_utc_datetime(&chrono::Utc, &utc_wall).with_timezone(&tz).naive_local();
+            e["start"] = json!(recurrence::fmt_local(local));
+        }
+        None => {
+            e["start"] = json!(recurrence::fmt_local(utc_wall));
+            e["timeZone"] = json!("Etc/UTC");
+        }
+    }
+}
+
+/// Parse an RFC 5545 UTC timestamp (`YYYYMMDDTHHMMSSZ`) into `(LocalDateTime, unix_secs)`.
+fn parse_ics_utc_stamp(raw: &str) -> Option<(String, i64)> {
+    let s = raw.trim();
+    if s.len() != 16 || !s.ends_with(['Z', 'z']) || s.as_bytes()[8] != b'T' { return None; }
+    let dt = chrono::NaiveDateTime::parse_from_str(&s[..15], "%Y%m%dT%H%M%S").ok()?;
+    Some((recurrence::fmt_local(dt), dt.and_utc().timestamp()))
+}
+
+fn ics_has_param(params: &str, name: &str, expected: Option<&str>) -> bool {
+    if params.is_empty() { return false; }
+    let mut parts = Vec::new();
+    let (mut start, mut in_quotes) = (0, false);
+    for (i, ch) in params.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => { parts.push(&params[start..i]); start = i + 1; }
+            _ => {}
+        }
+    }
+    parts.push(&params[start..]);
+    parts.into_iter().any(|part| {
+        let Some((k, v)) = part.split_once('=') else { return false };
+        if !k.trim().eq_ignore_ascii_case(name) { return false; }
+        match expected {
+            None => true,
+            Some(want) => v.trim().trim_matches('"').eq_ignore_ascii_case(want),
+        }
+    })
+}
+
+fn split_ics_line(line: &str) -> Option<(&str, &str, &str)> {
+    let mut in_quotes = false;
+    let colon = line.char_indices().find_map(|(i, ch)| {
+        if ch == '"' { in_quotes = !in_quotes; None } else if ch == ':' && !in_quotes { Some(i) } else { None }
+    })?;
+    if colon == 0 { return None; }
+    let (head, value) = (&line[..colon], &line[colon + 1..]);
+    let (name, params) = head.split_once(';').unwrap_or((head, ""));
+    Some((name.trim(), params, value))
+}
+
+/// Reconcile master VEVENTs whose raw `.ics` `DTSTART` used UTC (`...Z`) against what
+/// `CalendarEvent/parse` returned, so a server that drops `Z` or tags `X-WR-TIMEZONE` still
+/// produces a UTC timed event (bulwarkmail/desktop#14). Named `TZID`, `VALUE=DATE` and floating
+/// events stay untouched.
+pub fn reconcile_ics_utc_times(events: &mut [Value], ics_text: &str) {
+    if events.is_empty() || !ics_text.to_ascii_uppercase().contains("BEGIN:VEVENT") { return; }
+    // RFC 5545 §3.1 line unfolding.
+    let mut unfolded = Vec::<String>::new();
+    for raw in ics_text.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if let Some(rest) = line.strip_prefix([' ', '\t']) {
+            if let Some(prev) = unfolded.last_mut() { prev.push_str(rest); continue; }
+        }
+        unfolded.push(line.to_string());
+    }
+    let mut by_uid: std::collections::HashMap<String, (String, Option<String>)> = std::collections::HashMap::new();
+    let mut ambiguous = std::collections::HashSet::<String>::new();
+    let mut total_masters = 0usize;
+    let mut single_fallback: Option<(String, Option<String>)> = None;
+    let mut stack = Vec::<String>::new();
+    let (mut in_master, mut uid, mut has_rid, mut dt_start, mut dt_end) = (false, None::<String>, false, None::<(String, i64)>, None::<(String, i64)>);
+    for line in &unfolded {
+        let Some((name, params, value)) = split_ics_line(line) else { continue };
+        if name.eq_ignore_ascii_case("BEGIN") {
+            let comp = value.trim().to_ascii_uppercase();
+            stack.push(comp.clone());
+            if comp == "VEVENT" && stack.len() == 2 && stack[0] == "VCALENDAR" {
+                in_master = true; uid = None; has_rid = false; dt_start = None; dt_end = None;
+            }
+            continue;
+        }
+        if name.eq_ignore_ascii_case("END") {
+            let comp = value.trim().to_ascii_uppercase();
+            if in_master && comp == "VEVENT" && stack.len() == 2 && stack[1] == "VEVENT" {
+                if !has_rid {
+                    total_masters += 1;
+                    if let Some((start_local, start_s)) = dt_start.take() {
+                        let dur = dt_end.take().filter(|(_, e)| *e >= start_s)
+                            .map(|(_, e)| recurrence::elapsed_duration_string(e - start_s));
+                        let timing = (start_local, dur);
+                        if let Some(u) = uid.take() {
+                            if by_uid.get(&u).is_some_and(|prev| prev != &timing) {
+                                ambiguous.insert(u.clone());
+                                by_uid.remove(&u);
+                            } else if !ambiguous.contains(&u) {
+                                by_uid.insert(u, timing);
+                            }
+                        } else {
+                            single_fallback = Some(timing);
+                        }
+                    }
+                }
+                in_master = false; uid = None; has_rid = false; dt_start = None; dt_end = None;
+            }
+            stack.pop();
+            continue;
+        }
+        if !in_master || stack.len() != 2 { continue; }
+        if name.eq_ignore_ascii_case("UID") {
+            uid = Some(value.replace("\\\\", "\\").replace("\\,", ",").replace("\\;", ";").trim().to_string());
+        } else if name.eq_ignore_ascii_case("RECURRENCE-ID") {
+            has_rid = true;
+        } else if name.eq_ignore_ascii_case("DTSTART") {
+            if !ics_has_param(params, "TZID", None) && !ics_has_param(params, "VALUE", Some("DATE")) {
+                dt_start = parse_ics_utc_stamp(value);
+            }
+        } else if name.eq_ignore_ascii_case("DTEND") {
+            if !ics_has_param(params, "TZID", None) && !ics_has_param(params, "VALUE", Some("DATE")) {
+                dt_end = parse_ics_utc_stamp(value);
+            }
+        }
+    }
+    let fallback = (total_masters == 1).then_some(single_fallback).flatten();
+    if by_uid.is_empty() && fallback.is_none() { return; }
+    let single = events.len() == 1;
+    for ev in events.iter_mut() {
+        if ev["recurrenceId"].is_string() { continue; }
+        let timing = ev["uid"].as_str().and_then(|u| by_uid.get(u))
+            .or_else(|| (ev["uid"].as_str().is_none_or(str::is_empty) && single).then_some(fallback.as_ref()).flatten());
+        let Some((start, dur)) = timing else { continue };
+        ev["start"] = json!(start);
+        if !ev["timeZone"].as_str().is_some_and(is_utc_zone) { ev["timeZone"] = json!("Etc/UTC"); }
+        if ev["showWithoutTime"] == true { ev["showWithoutTime"] = json!(false); }
+        if ev["duration"].as_str().is_none_or(str::is_empty) {
+            if let Some(d) = dur { ev["duration"] = json!(d); }
+        }
+    }
 }
 
 /// Upload an iCalendar file and let the server read it (CalendarEvent/parse).
 pub fn parse_ics(c: &Client, data: Vec<u8>) -> Result<Vec<Value>, String> {
+    let raw = String::from_utf8_lossy(&data).into_owned();
     let acc = c.account_for(CAL);
     let (blob, _) = c.upload_to(&acc, data, "text/calendar")?;
     let r = c.call(json!([["CalendarEvent/parse", {"accountId": acc, "blobIds": [blob]}, "p"]]))?;
-    parsed_calendar(method_body(&r, "CalendarEvent/parse")?, &blob)
+    let mut events = parsed_calendar(method_body(&r, "CalendarEvent/parse")?, &blob)?;
+    reconcile_ics_utc_times(&mut events, &raw);
+    Ok(events)
 }
 
 /// Let the server read an iCalendar file it already holds in account `acc` (a mail attachment,
@@ -986,7 +1151,7 @@ fn parsed_blob(response: &Value, blob: &str) -> Result<Vec<Value>, String> {
     let list = items.into_iter().flat_map(|e| {
         if e["@type"] == "Group" { e["entries"].as_array().map(Vec::as_slice).unwrap_or_default() } else { std::slice::from_ref(e) }
     }).filter(|e| e["@type"] == "Event" || e["@type"] == "Task" || e["start"].is_string());
-    validate_calendar(list).map(|items| items.into_iter().cloned().collect())
+    validate_calendar(list).map(|items| items.into_iter().cloned().map(|mut e| { normalize_utc_start(&mut e); e }).collect())
 }
 
 fn method_body<'a>(responses: &'a [Value], method: &str) -> Result<&'a Value, String> {
@@ -1000,7 +1165,7 @@ fn parsed_calendar(response: &Value, blob: &str) -> Result<Vec<Value>, String> {
     let list = items.into_iter().flatten().flat_map(|e| {
         if e["@type"] == "Group" { e["entries"].as_array().map(Vec::as_slice).unwrap_or_default() } else { std::slice::from_ref(e) }
     }).filter(|e| e["@type"] == "Event" || e["@type"] == "Task" || e["start"].is_string());
-    validate_calendar(list).map(|items| items.into_iter().cloned().collect())
+    validate_calendar(list).map(|items| items.into_iter().cloned().map(|mut e| { normalize_utc_start(&mut e); e }).collect())
 }
 
 const MAX_IMPORT_ITEMS: usize = 20_000;
@@ -1330,7 +1495,8 @@ fn feed_patch(incoming: &Value, current: &Value, cal: &str) -> Map<String, Value
     FIELDS.into_iter().filter_map(|key| {
         let (a, b) = (&clean[key], &current[key]);
         let recurrence = matches!(key, "recurrenceRule" | "recurrenceRules");
-        (a != b && !(recurrence && recurrence::same_rules(a, b))).then(|| (key.into(), a.clone()))
+        let same_utc = key == "timeZone" && a.as_str().zip(b.as_str()).is_some_and(|(x, y)| is_utc_zone(x) && is_utc_zone(y));
+        (a != b && !same_utc && !(recurrence && recurrence::same_rules(a, b))).then(|| (key.into(), a.clone()))
     }).collect()
 }
 
@@ -2633,5 +2799,154 @@ mod tests {
         done[0]["progress"] = json!("completed");
         assert!(sub_rows(&done).iter().find(|t| t.id == "c").is_some_and(|t| !t.done && t.depth == 1));
         assert_eq!(listed(&ev[1..]), vec![("c".into(), 0)]);
+    }
+
+    #[test]
+    fn utc_z_starts_are_normalized_on_import_and_subscription_while_floating_and_all_day_stay() {
+        // Z-suffixed start with no timeZone -> LocalDateTime + Etc/UTC
+        let z_ev = json!({"@type": "Event", "uid": "dinner", "title": "Christmas Dinner",
+            "start": "2026-12-26T00:00:00Z", "duration": "PT1H", "showWithoutTime": false});
+        let imp = sanitize_import(&z_ev, "cal");
+        assert_eq!(imp["start"], "2026-12-26T00:00:00");
+        assert_eq!(imp["timeZone"], "Etc/UTC");
+        let feed = sanitize_feed(&z_ev, "cal");
+        assert_eq!(feed["start"], "2026-12-26T00:00:00");
+        assert_eq!(feed["timeZone"], "Etc/UTC");
+
+        // parsed_calendar and parsed_blob also normalize Z-suffixed starts.
+        let parsed = parsed_calendar(&json!({"parsed": {"b": [z_ev.clone()]}}), "b").unwrap();
+        assert_eq!(parsed[0]["start"], "2026-12-26T00:00:00");
+        assert_eq!(parsed[0]["timeZone"], "Etc/UTC");
+        let blob = parsed_blob(&json!({"parsed": {"b": z_ev.clone()}}), "b").unwrap();
+        assert_eq!(blob[0]["start"], "2026-12-26T00:00:00");
+        assert_eq!(blob[0]["timeZone"], "Etc/UTC");
+
+        // Floating time (no Z, no zone) and all-day events stay untouched.
+        let floating = sanitize_import(&json!({"@type": "Event", "uid": "f", "start": "2026-12-26T09:00:00", "duration": "PT1H"}), "cal");
+        assert_eq!(floating["start"], "2026-12-26T09:00:00");
+        assert!(floating.get("timeZone").is_none());
+        let all_day = sanitize_import(&json!({"@type": "Event", "uid": "a", "start": "2026-12-25T00:00:00", "duration": "P1D", "showWithoutTime": true}), "cal");
+        assert_eq!(all_day["start"], "2026-12-25T00:00:00");
+        assert_eq!(all_day["showWithoutTime"], true);
+        assert!(all_day.get("timeZone").is_none());
+
+        // Reconciling a raw .ics feed with X-WR-TIMEZONE fixes DTSTART:...Z without touching TZID or VALUE=DATE.
+        let ics = [
+            "BEGIN:VCALENDAR", "VERSION:2.0", "X-WR-TIMEZONE:America/Toronto",
+            "BEGIN:VEVENT", "UID:dinner", "DTSTART:20261226T000000Z", "DTEND:20261226T010000Z", "SUMMARY:Dinner", "END:VEVENT",
+            "BEGIN:VEVENT", "UID:zoned", "DTSTART;TZID=America/Toronto:20261221T090000", "DTEND;TZID=America/Toronto:20261221T100000", "SUMMARY:Standup", "END:VEVENT",
+            "BEGIN:VEVENT", "UID:day", "DTSTART;VALUE=DATE:20261225", "DTEND;VALUE=DATE:20261226", "SUMMARY:Holiday", "END:VEVENT",
+            "BEGIN:VEVENT", "UID:float", "DTSTART:20261227T080000", "DTEND:20261227T090000", "SUMMARY:Float", "END:VEVENT",
+            "END:VCALENDAR",
+        ].join("\r\n");
+        let mut from_server = vec![
+            json!({"uid": "dinner", "start": "2026-12-26T00:00:00", "timeZone": "America/Toronto", "duration": "PT1H", "showWithoutTime": false}),
+            json!({"uid": "zoned", "start": "2026-12-21T09:00:00", "timeZone": "America/Toronto", "duration": "PT1H", "showWithoutTime": false}),
+            json!({"uid": "day", "start": "2026-12-25T00:00:00", "duration": "P1D", "showWithoutTime": true}),
+            json!({"uid": "float", "start": "2026-12-27T08:00:00", "duration": "PT1H", "showWithoutTime": false}),
+        ];
+        reconcile_ics_utc_times(&mut from_server, &ics);
+        assert_eq!(from_server[0]["start"], "2026-12-26T00:00:00");
+        assert_eq!(from_server[0]["timeZone"], "Etc/UTC");
+        assert_eq!(from_server[1]["timeZone"], "America/Toronto");
+        assert_eq!(from_server[2]["showWithoutTime"], true);
+        assert!(from_server[2].get("timeZone").is_none());
+        assert!(from_server[3].get("timeZone").is_none());
+
+        // feed_patch treats UTC and Etc/UTC as the same zone so refresh stays read-only.
+        let mut stored_utc = sanitize_feed(&z_ev, "cal");
+        stored_utc["timeZone"] = json!("UTC");
+        assert!(feed_patch(&z_ev, &stored_utc, "cal").is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires Stalwart on the configured disposable port"]
+    fn live_ics_utc_z_import() {
+        let password = std::env::var("MDMAIL_TEST_ALICE_PASSWORD").expect("MDMAIL_TEST_ALICE_PASSWORD");
+        let c = crate::live_stalwart::connect("alice@barbican.test", &password);
+        let acc = c.account_for(CAL);
+        let tag = format!("ics-utc-z-{}", chrono::Utc::now().timestamp_millis());
+        let reply = c.call(json!([["Calendar/set", {"accountId": acc, "create": {"fixture": {"name": &tag}}}, "c"]])).unwrap();
+        let cal_id = reply[0][1]["created"]["fixture"]["id"].as_str().expect("fixture calendar id").to_string();
+        struct Cleanup<'a>(&'a Client, &'a str, &'a str);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.call(json!([["Calendar/set", {"accountId": self.1, "destroy": [self.2], "onDestroyRemoveEvents": true}, "d"]]));
+            }
+        }
+        let _cleanup = Cleanup(&c, &acc, &cal_id);
+
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//mdmail//UTC Z Fixture//EN\r\nX-WR-TIMEZONE:America/Toronto\r\n\
+             BEGIN:VEVENT\r\nUID:{tag}\r\nDTSTAMP:20261201T000000Z\r\nDTSTART:20261226T000000Z\r\nDTEND:20261226T010000Z\r\nSUMMARY:UTC Z Dinner\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        // 1. Inspect raw CalendarEvent/parse output from Stalwart.
+        let (blob, _) = c.upload_to(&acc, ics.clone().into_bytes(), "text/calendar").expect("upload .ics");
+        let raw_parse = c.call(json!([["CalendarEvent/parse", {"accountId": acc, "blobIds": [blob]}, "p"]])).expect("raw CalendarEvent/parse");
+        let raw_ev = &raw_parse[0][1]["parsed"][&blob];
+        eprintln!("Stalwart raw CalendarEvent/parse for DTSTART:20261226T000000Z: {raw_ev}");
+
+        // 2. Parse and import through mdmail's own code.
+        let parsed = parse_ics(&c, ics.into_bytes()).expect("parse_ics");
+        assert_eq!(parsed.len(), 1);
+        eprintln!("mdmail parse_ics normalized: start={}, timeZone={}", parsed[0]["start"], parsed[0]["timeZone"]);
+        let res = import_events(&c, &cal_id, parsed, true).expect("import_events");
+        assert_eq!((res.created, res.failed.len()), (1, 0), "import failed: {}", import_summary(&res));
+
+        // 3. Read back the stored event from Stalwart and check what mdmail displays.
+        let ids = c.query_all("CalendarEvent/query", &acc, json!({"filter": {"uid": &tag}})).expect("query imported event");
+        let stored = c.get_all("CalendarEvent/get", &acc, &ids, None).expect("get imported event").remove(0);
+        eprintln!("Stalwart stored event: start={}, timeZone={}, showWithoutTime={}, utcStart={}",
+            stored["start"], stored["timeZone"], stored["showWithoutTime"], stored["utcStart"]);
+        assert_eq!(stored["start"], "2026-12-26T00:00:00");
+        assert!(stored["timeZone"].as_str().is_some_and(is_utc_zone), "expected UTC timeZone, got {}", stored["timeZone"]);
+        assert_ne!(stored["showWithoutTime"], true);
+
+        let from = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let to = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+        let occs = calendar::expand(&[stored], &[], &calendar::cal_prefs(), from, to);
+        assert_eq!(occs.len(), 1);
+        let expected_local = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 12, 26, 0, 0, 0)
+            .single().unwrap().with_timezone(&Local).naive_local();
+        eprintln!("mdmail displayed local start={}, expected local start={} (UTC 2026-12-26T00:00:00Z)", occs[0].start, expected_local);
+        assert_eq!(occs[0].start, expected_local);
+    }
+
+    #[test]
+    fn html_task_notes_show_as_text_and_save_plain_only_when_edited() {
+        let html_task = json!({
+            "id": "t-html", "@type": "Task", "title": "Review spec",
+            "description": "<p>Check <b>section 2</b><br/>and sign &amp; return.</p>",
+            "descriptionContentType": "text/html",
+            "priority": 5, "progress": "needs-action", "calendarIds": {"c1": true}
+        });
+        let (rows, _) = tasks_view(&[html_task.clone()], &[], &Default::default(), 0, None, d("2026-12-20"), &crate::cal_fmt::DateFmt::default());
+        assert_eq!(rows[0].notes, "Check section 2");
+        let old = task_form(Some(&html_task));
+        assert_eq!(old.notes, "Check section 2\nand sign & return.");
+        assert!(old.has_description_type);
+
+        // Editing another field leaves HTML description and its content type untouched.
+        let mut other = old.clone();
+        other.priority = 1;
+        let p = task_patch(&old, &other, "UTC");
+        assert_eq!(p.keys().collect::<Vec<_>>(), ["priority"]);
+        assert!(!p.contains_key("description") && !p.contains_key("descriptionContentType"));
+
+        // Editing the notes writes plain text and switches descriptionContentType to text/plain.
+        let mut edited = old.clone();
+        edited.notes = "Check section 3.".into();
+        let p = task_patch(&old, &edited, "UTC");
+        assert_eq!(p["description"], "Check section 3.");
+        assert_eq!(p["descriptionContentType"], "text/plain");
+
+        // Plain task without descriptionContentType does not add one.
+        let plain = json!({"id": "t-plain", "@type": "Task", "title": "Plain", "description": "Old", "calendarIds": {"c1": true}});
+        let plain_old = task_form(Some(&plain));
+        let mut plain_new = plain_old.clone();
+        plain_new.notes = "New".into();
+        let p = task_patch(&plain_old, &plain_new, "UTC");
+        assert_eq!(p["description"], "New");
+        assert!(!p.contains_key("descriptionContentType"));
     }
 }

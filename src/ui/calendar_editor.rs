@@ -135,6 +135,7 @@ pub struct Editor {
     cust: Option<Box<RepeatDialog>>,
     organizer: bool,
     organizer_email: String,
+    organizer_on_behalf: Option<ce::OrganizerOnBehalf>,
     cals: Vec<(String, String, Rgb)>,
     calendar_records: Vec<Value>,
     cal: usize,
@@ -223,7 +224,7 @@ impl Editor {
             guest_tf: TokenField::new().removable().with_placeholder("Add guests by email"), guest_layout: tokenfield::Layout::default(), guest_frame: Rect::default(),
             title_in: textin::input("mdmail.field.cal-title"), location_in: textin::input("mdmail.field.cal-location"), link_in: textin::input("mdmail.field.cal-link"), guest_in: textin::input("mdmail.field.cal-guests"),
             zone_in: textin::input("mdmail.field.cal-zone"), attachment_in: textin::input("mdmail.field.cal-attachment"),
-            guests: vec![], sources: None, sug: vec![], sug_at: 0, sug_for: String::new(), cust: None, organizer: true, organizer_email: me.first().cloned().unwrap_or_default(),
+            guests: vec![], sources: None, sug: vec![], sug_at: 0, sug_for: String::new(), cust: None, organizer: true, organizer_email: me.first().cloned().unwrap_or_default(), organizer_on_behalf: None,
             cals: list, calendar_records: cals.to_vec(), cal: 0, all_day: Toggle::new(false),
             start: DatePicker::new(None).with_time(Time::new(9, 0).unwrap()).with_time_list(time_list()), end: DatePicker::new(None).with_time(Time::new(10, 0).unwrap()).with_time_list(time_list()),
             repeat: 0, custom: None, rows: vec![], kept: Map::new(), reserved: vec![], use_default: true, default_alerts: None, freebusy: 0, privacy: None, color: None, links: Map::new(), status: 0, others: vec![], h12: false,
@@ -244,6 +245,7 @@ impl Editor {
         e.zone.field_mut().set_text(&tz);
         e.set_times(start, if all_day { start } else { end }, all_day);
         e.refresh_defaults();
+        e.sync_organizer();
         e.initial = Some(e.form());
         e
     }
@@ -300,6 +302,7 @@ impl Editor {
         e.occ = occ;
         e.event = Some(event);
         e.refresh_defaults();
+        e.sync_organizer();
         e.initial = Some(e.form());
         e
     }
@@ -337,7 +340,7 @@ impl Editor {
         e.series = false;
         if one { e.repeat = 0; e.custom = None; }
         e.organizer = true;
-        e.organizer_email = e.me.first().cloned().unwrap_or_default();
+        e.sync_organizer();
         // a copy starts confirmed, as in Bulwark
         e.status = 0;
         // The copy is unsaved even before another field changes.
@@ -514,6 +517,7 @@ impl Editor {
             kept: if self.use_default { Map::new() } else { self.kept.clone() },
             reserved_alert_ids: self.reserved.clone(), attendees: self.guests.clone(), send: self.send, organizer: self.organizer,
             freebusy: self.freebusy, privacy: self.privacy, color: self.color.clone(), links: self.links.clone(), status: self.status, me: self.me.clone(),
+            organizer_on_behalf: self.organizer_on_behalf.clone(),
         }
     }
 
@@ -570,6 +574,25 @@ impl Editor {
         let cal = self.calendar_records.iter().find(|c| c["id"] == id);
         self.default_alerts = ce::editor_defaults(self.event.as_ref(), cal, id, self.all_day.on());
         self.reserved = ce::reserved_alert_ids(&self.calendar_records, id, self.event.as_ref());
+    }
+
+    /// Keep organizer and delegate state aligned with the selected calendar (#2158).
+    fn sync_organizer(&mut self) {
+        let id = self.cals.get(self.cal).map_or("", |c| c.0.as_str());
+        let cal = self.calendar_records.iter().find(|c| c["id"] == id);
+        let owner = cal.and_then(ce::calendar_owner);
+        let on_behalf = owner.as_ref().and_then(|o| ce::organizer_on_behalf_of(o, &self.me));
+        let existing = self.event.as_ref().and_then(ce::event_organizer);
+        self.organizer_on_behalf = match (&on_behalf, &existing, &owner) {
+            (Some(ob), None, _) => Some(ob.clone()),
+            (Some(ob), Some(ex), Some(o)) if o.emails.iter().any(|e| e.eq_ignore_ascii_case(ex.email.trim())) => {
+                Some(ce::OrganizerOnBehalf { email: ex.email.clone(), ..ob.clone() })
+            }
+            _ => None,
+        };
+        self.organizer_email = existing.map(|p| p.email)
+            .or_else(|| self.organizer_on_behalf.as_ref().map(|o| o.email.clone()))
+            .unwrap_or_else(|| self.me.first().cloned().unwrap_or_default());
     }
 
     fn attachment_ids(&self) -> impl Iterator<Item = &str> {
@@ -1037,7 +1060,7 @@ impl Editor {
     fn choose(&mut self, kind: DropKind, i: usize) {
         match kind {
             DropKind::Calendar => {
-                if i < self.cals.len() { self.cal = i; self.refresh_defaults(); }
+                if i < self.cals.len() { self.cal = i; self.refresh_defaults(); self.sync_organizer(); }
             }
             DropKind::Repeat => { if i < 5 { self.repeat = i as i32; self.custom = None; } else { self.open_cust(); } }
             DropKind::FreeBusy => self.freebusy = i as i32,

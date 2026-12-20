@@ -85,11 +85,25 @@ pub fn organizer(ev: &Value) -> Option<(String, String)> {
 }
 
 /// The user's own participant (id, status) unless the user only organises the event.
+/// When several of the user's addresses are invited (#1793), the one that answered wins, then the
+/// one whose address comes first in `mine`.
 pub fn my_participant(ev: &Value, mine: &[String]) -> Option<(String, String)> {
-    let mine: Vec<String> = mine.iter().map(|m| m.to_lowercase()).collect();
-    ev["participants"].as_object()?.iter().find(|(_, p)| {
-        participant_email(p).is_some_and(|e| mine.contains(&e)) && !(is_organizer(p) && p["roles"]["attendee"] != true)
-    }).map(|(id, p)| (id.clone(), p["participationStatus"].as_str().unwrap_or("needs-action").to_string()))
+    let ps = ev["participants"].as_object()?;
+    let lower: Vec<String> = mine.iter().map(|m| m.trim().to_lowercase()).collect();
+    let matches = |p: &Value, addr: &str| {
+        p["email"].as_str().is_some_and(|e| norm_addr(e) == addr)
+            || p["calendarAddress"].as_str().is_some_and(|e| norm_addr(e) == addr)
+            || p["sendTo"].as_object().is_some_and(|o| o.values().any(|v| v.as_str().is_some_and(|e| norm_addr(e) == addr)))
+    };
+    let mut best: Option<(usize, &String, &str)> = None;
+    for (id, p) in ps {
+        if is_organizer(p) && p["roles"]["attendee"] != true { continue; }
+        let Some(pos) = lower.iter().position(|m| !m.is_empty() && matches(p, m)) else { continue };
+        let status = p["participationStatus"].as_str().filter(|s| !s.is_empty()).unwrap_or("needs-action");
+        let rank = if status != "needs-action" { 0 } else { lower.len() } + pos;
+        if best.is_none_or(|(r, _, _)| rank < r) { best = Some((rank, id, status)); }
+    }
+    best.map(|(_, id, status)| (id.clone(), status.to_string()))
 }
 
 /// Whether the user organises it.
@@ -966,6 +980,45 @@ mod tests {
         assert!(my_participant(&only_owner, &["o@x".into()]).is_none());
         let stalwart = json!({"organizerCalendarAddress": "mailto:boss@x.org", "participants": {"b": {"calendarAddress": "mailto:boss@x.org", "name": "Boss"}}});
         assert_eq!(organizer(&stalwart), Some(("Boss".into(), "boss@x.org".into())));
+    }
+
+    #[test]
+    fn several_own_addresses_invited_picks_answered_and_answers_right_participant() {
+        let ev = json!({
+            "id": "ev1", "uid": "u1",
+            "participants": {
+                "a_team": {"calendarAddress": "mailto:team@example.com", "roles": {"attendee": true}, "participationStatus": "needs-action"},
+                "b_me": {"calendarAddress": "mailto:me@example.com", "roles": {"attendee": true}, "participationStatus": "accepted"}
+            }
+        });
+        assert_eq!(my_participant(&ev, &["team@example.com".into(), "me@example.com".into()]), Some(("b_me".into(), "accepted".into())));
+        // Changing an answer on the stored copy patches b_me (the answered participant), not a_team.
+        let patched = std::sync::Arc::new(std::sync::Mutex::new(Value::Null));
+        let log = patched.clone();
+        let ev_stored = ev.clone();
+        let c = crate::jmap::Client::fake("https://mx.test", "acc", &[CAP], move |calls| {
+            let m = calls[0][0].as_str().unwrap();
+            let res = match m {
+                "CalendarEvent/query" => vec![
+                    json!(["CalendarEvent/query", {"ids": ["ev1"]}, "q"]),
+                    json!(["CalendarEvent/get", {"list": [ev_stored]}, "g"]),
+                ],
+                "CalendarEvent/set" => {
+                    *log.lock().unwrap() = calls[0][1]["update"]["ev1"].clone();
+                    vec![json!(["CalendarEvent/set", {"updated": {"ev1": null}}, "s"])]
+                }
+                other => panic!("unexpected {other}"),
+            };
+            Ok(res)
+        });
+        answer(&c, &ev, &["team@example.com".into(), "me@example.com".into()], "declined").unwrap();
+        assert_eq!(*patched.lock().unwrap(), json!({"participants/b_me/participationStatus": "declined"}));
+
+        // When neither answered, the first address in `mine` is picked and answered.
+        let mut open = ev;
+        open["participants"]["b_me"]["participationStatus"] = json!("needs-action");
+        assert_eq!(my_participant(&open, &["me@example.com".into(), "team@example.com".into()]), Some(("b_me".into(), "needs-action".into())));
+        assert_eq!(my_participant(&open, &["team@example.com".into(), "me@example.com".into()]), Some(("a_team".into(), "needs-action".into())));
     }
 
     #[test]

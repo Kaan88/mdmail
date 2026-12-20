@@ -16,11 +16,93 @@ use std::collections::HashMap;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Person { pub name: String, pub email: String }
 
+/// The owner of a shared account (Bulwark lib/calendar-delegate.ts `AccountOwner`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AccountOwner {
+    pub name: String,
+    /// Lower-case addresses the owner's participant may carry.
+    pub emails: Vec<String>,
+    pub is_group: bool,
+}
+
+/// Who organizes a meeting for someone else: a shared calendar's owner, with the delegate's
+/// address in `sent_by` (Bulwark `OrganizerOnBehalf`, #2158).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OrganizerOnBehalf {
+    pub name: String,
+    pub email: String,
+    /// `mailto:<delegate>`; None for a group account or when no delegate address is known.
+    pub sent_by: Option<String>,
+}
+
 const EMAIL_OK: fn(&str) -> bool = |s: &str| {
     let s = s.trim();
     let Some((a, d)) = s.split_once('@') else { return false };
     !a.is_empty() && d.contains('.') && !d.starts_with('.') && !d.ends_with('.') && !s.contains(char::is_whitespace) && s.matches('@').count() == 1
 };
+
+/// The owner from `Principal/get`, else from the session's account name (Bulwark `accountOwnerOf`).
+/// Returns `None` when no real email address is known; never guesses one.
+pub fn account_owner_of(principal: Option<&Value>, account_name: Option<&str>) -> Option<AccountOwner> {
+    let mut emails = Vec::new();
+    let mut push = |raw: Option<&str>| {
+        let Some(s) = raw.map(str::trim).filter(|s| EMAIL_OK(s)) else { return };
+        let lower = s.to_lowercase();
+        if !emails.contains(&lower) { emails.push(lower); }
+    };
+    push(principal.and_then(|p| p["email"].as_str()));
+    push(account_name);
+    if emails.is_empty() { return None; }
+    let name = principal.and_then(|p| p["description"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| principal.and_then(|p| p["name"].as_str().map(str::trim).filter(|s| !s.is_empty())))
+        .or_else(|| account_name.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or(&emails[0]).to_string();
+    Some(AccountOwner { name, emails, is_group: principal.is_some_and(|p| p["type"] == "group") })
+}
+
+/// The organizer to write on behalf of `owner` when `me` saves in their shared calendar.
+/// None when the calendar belongs to one of `me`'s own addresses (unless it is a group).
+pub fn organizer_on_behalf_of(owner: &AccountOwner, me: &[String]) -> Option<OrganizerOnBehalf> {
+    if !owner.is_group && owner.emails.iter().any(|e| is_me(e, me)) { return None; }
+    let email = owner.emails.first()?.clone();
+    let sent_by = (!owner.is_group).then(|| me.first().map(|m| m.trim()).filter(|m| !m.is_empty()).map(|m| format!("mailto:{m}"))).flatten();
+    // Avoid duplicating a bare email address as the participant's display name.
+    let name = if owner.name.eq_ignore_ascii_case(&email) { String::new() } else { owner.name.clone() };
+    Some(OrganizerOnBehalf { name, email, sent_by })
+}
+
+/// The owner of a shared calendar record when the user has write-all access and the owner's
+/// email is known on the calendar (`_ownerEmail` or `_owner`).
+pub fn calendar_owner(cal: &Value) -> Option<AccountOwner> {
+    if cal["_shared"] != true { return None; }
+    if cal["myRights"].is_object() && cal["myRights"]["mayWriteAll"] != true { return None; }
+    let account_name = cal["_owner"].as_str();
+    let owner_email = cal["_ownerEmail"].as_str();
+    let is_group = cal["_ownerGroup"] == true;
+    let principal = (owner_email.is_some() || is_group).then(|| json!({
+        "email": owner_email, "name": account_name, "type": if is_group { "group" } else { "individual" }
+    }));
+    account_owner_of(principal.as_ref(), account_name)
+}
+
+/// Resolve the owner of another JMAP account (`acc`) from `Principal/get` (when supported) and
+/// the session's account name. Never guesses an address when neither provides one.
+pub fn fetch_account_owner(c: &Client, acc: &str) -> Option<AccountOwner> {
+    let session = c.session_snapshot();
+    let account_name = session["accounts"][acc]["name"].as_str();
+    let principal = if c.has("urn:ietf:params:jmap:principals") {
+        let p_acc = c.account_for("urn:ietf:params:jmap:principals");
+        c.request_using(
+            &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:principals"],
+            json!([["Principal/get", {"accountId": p_acc, "ids": [acc], "properties": ["id", "type", "name", "description", "email"]}, "p"]]),
+        ).ok().and_then(|r| {
+            (r.first()?[0] == "Principal/get").then(|| r[0][1]["list"].as_array()?.iter().find(|p| p["id"] == acc).cloned()).flatten()
+        })
+    } else {
+        None
+    };
+    account_owner_of(principal.as_ref(), account_name)
+}
 
 pub fn initials(name: &str, email: &str) -> String {
     let src = if name.trim().is_empty() { email.split('@').next().unwrap_or("") } else { name };
@@ -85,6 +167,10 @@ pub fn attendees_of(e: &Value) -> Vec<Person> {
 /// attendee once. Known addresses keep their participant id and answer, unless the user as the
 /// organizer moved the event (`ask_again`): then attendees answer anew, but the user's own stays.
 pub fn build_participant_map(organizer: &Person, attendees: &[Person], existing: Option<&Value>, ask_again: bool, me: &[String]) -> Map<String, Value> {
+    build_participant_map_with_sent_by(organizer, None, attendees, existing, ask_again, me)
+}
+
+fn build_participant_map_with_sent_by(organizer: &Person, sent_by: Option<&str>, attendees: &[Person], existing: Option<&Value>, ask_again: bool, me: &[String]) -> Map<String, Value> {
     let mut known: HashMap<String, (String, Option<String>, Value)> = HashMap::new();
     if let Some(ps) = existing.and_then(|v| v.as_object()) {
         for (id, p) in ps {
@@ -107,6 +193,7 @@ pub fn build_participant_map(organizer: &Person, attendees: &[Person], existing:
     let oid = id_for(&ok, &out);
     let mut o = json!({"@type": "Participant", "email": organizer.email.trim(), "calendarAddress": format!("mailto:{}", organizer.email.trim()),
         "roles": {"owner": true}, "participationStatus": ostatus, "scheduleAgent": "server", "expectReply": false, "kind": "individual"});
+    if let Some(sb) = sent_by.filter(|s| !s.is_empty()) { o["sentBy"] = json!(sb); }
     named(&mut o, &organizer.name);
     out.insert(oid, o);
     let mut seen = vec![ok];
@@ -133,11 +220,20 @@ pub fn build_participant_map(organizer: &Person, attendees: &[Person], existing:
 
 /// The participant fields of a save (Bulwark participantFieldsToSave).
 pub fn participant_fields(event: Option<&Value>, attendees: &[Person], me: &[String], rescheduled: bool) -> Map<String, Value> {
+    participant_fields_for(event, attendees, me, rescheduled, None)
+}
+
+/// `participant_fields`, optionally organizing on behalf of a shared calendar's owner (#2158).
+pub fn participant_fields_for(event: Option<&Value>, attendees: &[Person], me: &[String], rescheduled: bool, on_behalf: Option<&OrganizerOnBehalf>) -> Map<String, Value> {
     let mut f = Map::new();
     if !attendees.is_empty() && !me.is_empty() {
-        let organizer = event.and_then(event_organizer).unwrap_or(Person { name: String::new(), email: me[0].clone() });
+        let organizer = event.and_then(event_organizer).unwrap_or_else(|| match on_behalf {
+            Some(o) => Person { name: o.name.clone(), email: o.email.clone() },
+            None => Person { name: String::new(), email: me[0].clone() },
+        });
+        let sent_by = on_behalf.and_then(|o| o.sent_by.as_deref().filter(|_| o.email.trim().eq_ignore_ascii_case(organizer.email.trim())));
         let ask = rescheduled && event.is_none_or(|e| user_organizes(e, me));
-        f.insert("participants".into(), Value::Object(build_participant_map(&organizer, attendees, event.map(|e| &e["participants"]), ask, me)));
+        f.insert("participants".into(), Value::Object(build_participant_map_with_sent_by(&organizer, sent_by, attendees, event.map(|e| &e["participants"]), ask, me)));
         if event.is_none_or(|e| !e["organizerCalendarAddress"].is_string()) {
             f.insert("organizerCalendarAddress".into(), json!(format!("mailto:{}", organizer.email)));
         }
@@ -200,6 +296,8 @@ pub struct Form {
     /// Status: 0 confirmed, 1 tentative, 2 cancelled (Bulwark 1.22.1 #1909; the organizer's).
     pub status: i32,
     pub me: Vec<String>,
+    /// Shared calendar owner organizing on behalf of the delegate (Bulwark #2158).
+    pub organizer_on_behalf: Option<OrganizerOnBehalf>,
 }
 
 /// Timing that the date pickers cannot show for a `showWithoutTime` event.
@@ -423,7 +521,7 @@ pub fn build_data(f: &Form, event: Option<&Value>, occ: Option<(NaiveDateTime, N
     // guests: only the organizer invites
     let reschedule = start_changed || d.contains_key("duration") || tz_changed || rule_changed;
     if f.organizer && (reschedule && !f.attendees.is_empty() || event.is_none_or(|e| attendees_of(e) != f.attendees)) {
-        for (key, value) in participant_fields(event, &f.attendees, &f.me, event.is_some() && reschedule) {
+        for (key, value) in participant_fields_for(event, &f.attendees, &f.me, event.is_some() && reschedule, f.organizer_on_behalf.as_ref()) {
             if event.is_none_or(|e| e[&key] != value) { d.insert(key, value); }
         }
     }
@@ -565,7 +663,7 @@ pub fn occurrence_event(master: &Value, rid: &str) -> Value {
     event
 }
 
-fn series_changes(master: &Value, rid: &str, data: &Map<String, Value>, me: &[String], splitting: bool) -> Map<String, Value> {
+fn series_changes(master: &Value, rid: &str, data: &Map<String, Value>, me: &[String], splitting: bool, on_behalf: Option<&OrganizerOnBehalf>) -> Map<String, Value> {
     let mut writes = data.clone();
     let changed = |root: &str| data.keys().any(|k| k == root || k.split_once('/').is_some_and(|(parent, _)| parent == root));
     let rescheduled = ["start", "duration", "timeZone", "showWithoutTime"].iter().any(|key| data.contains_key(*key))
@@ -595,7 +693,7 @@ fn series_changes(master: &Value, rid: &str, data: &Map<String, Value>, me: &[St
                 else { target.push(person); }
             }
             if !target.is_empty() || !attendees_of(master).is_empty() {
-                writes.extend(participant_fields(Some(master), &target, me, rescheduled && !splitting));
+                writes.extend(participant_fields_for(Some(master), &target, me, rescheduled && !splitting, on_behalf));
             }
         }
     }
@@ -647,6 +745,10 @@ pub fn truncate_patch(master: &Value, rid: &str) -> Map<String, Value> {
 /// (or the editor's new rule), a UID of its own and every attendee asked again. Also returns
 /// the number of future exceptions left out of the successor.
 pub fn following_series(master: &Value, rid: &str, data: &Map<String, Value>, me: &[String]) -> (Map<String, Value>, usize) {
+    following_series_for(master, rid, data, me, None)
+}
+
+pub fn following_series_for(master: &Value, rid: &str, data: &Map<String, Value>, me: &[String], on_behalf: Option<&OrganizerOnBehalf>) -> (Map<String, Value>, usize) {
     const KEEP: [&str; 18] = ["title", "description", "descriptionContentType", "locations", "virtualLocations", "links", "keywords", "categories", "color",
         "locale", "status", "freeBusyStatus", "privacy", "calendarIds", "useDefaultAlerts", "duration", "timeZone", "showWithoutTime"];
     let mut n = Map::new();
@@ -656,7 +758,7 @@ pub fn following_series(master: &Value, rid: &str, data: &Map<String, Value>, me
     if master["organizerCalendarAddress"].is_string() { n.insert("organizerCalendarAddress".into(), master["organizerCalendarAddress"].clone()); }
     let key = rule_key(master);
     let changed_rule = rule_edit(data, key).filter(|r| !recurrence::same_rules(r, &master[key]));
-    let rebased = series_changes(master, rid, data, me, true);
+    let rebased = series_changes(master, rid, data, me, true, on_behalf);
     let data = &rebased;
     let mut link_changes = Map::new();
     for (k, v) in data {
@@ -763,7 +865,11 @@ pub fn series_update(master: &Value, occ_start: NaiveDateTime, data: &Map<String
 }
 
 pub(crate) fn scoped_series_update(master: &Value, rid: &str, occ_start: NaiveDateTime, data: &Map<String, Value>, me: &[String]) -> Map<String, Value> {
-    series_update(master, occ_start, &series_changes(master, rid, data, me, false))
+    scoped_series_update_for(master, rid, occ_start, data, me, None)
+}
+
+pub(crate) fn scoped_series_update_for(master: &Value, rid: &str, occ_start: NaiveDateTime, data: &Map<String, Value>, me: &[String], on_behalf: Option<&OrganizerOnBehalf>) -> Map<String, Value> {
+    series_update(master, occ_start, &series_changes(master, rid, data, me, false, on_behalf))
 }
 
 // ---------------- opening ----------------
@@ -1327,7 +1433,11 @@ fn keep_original_at(c: &Client, path: &std::path::Path, uid: Option<&str>) -> Re
 }
 
 fn split_plan(c: &Client, master: &Value, rid: &str, data: &Map<String, Value>, send: bool, me: &[String]) -> Value {
-    let (mut next, dropped) = following_series(master, rid, data, me);
+    split_plan_for(c, master, rid, data, send, me, None)
+}
+
+fn split_plan_for(c: &Client, master: &Value, rid: &str, data: &Map<String, Value>, send: bool, me: &[String], on_behalf: Option<&OrganizerOnBehalf>) -> Value {
+    let (mut next, dropped) = following_series_for(master, rid, data, me, on_behalf);
     if let Some(ci) = next.get("calendarIds").cloned() { next.insert("calendarIds".into(), calendar::server_calendar_ids(&ci)); }
     let (account, id) = server_ref(c, master["id"].as_str().unwrap_or(""));
     json!({"account": account, "id": id, "rid": rid, "title": master["title"], "before": split_schedule(master),
@@ -1437,6 +1547,11 @@ pub fn effective_scope(master: &Value, rid: &str, choice: i32) -> i32 {
 /// what the editor built, `occ_start` the occurrence's start as opened.
 #[allow(clippy::too_many_arguments)]
 pub fn save_scoped(c: &Client, master: &Value, rid: &str, data: &Map<String, Value>, send: bool, choice: i32, occ_start: Option<NaiveDateTime>, me: &[String]) -> Result<usize, String> {
+    save_scoped_for(c, master, rid, data, send, choice, occ_start, me, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn save_scoped_for(c: &Client, master: &Value, rid: &str, data: &Map<String, Value>, send: bool, choice: i32, occ_start: Option<NaiveDateTime>, me: &[String], on_behalf: Option<&OrganizerOnBehalf>) -> Result<usize, String> {
     if data.is_empty() { return Ok(0); }
     let mid = master["id"].as_str().unwrap_or("").to_string();
     if let Some(color) = color_only(data) {
@@ -1462,9 +1577,9 @@ pub fn save_scoped(c: &Client, master: &Value, rid: &str, data: &Map<String, Val
         }
         1 => {
             let (original, state) = split_source.ok_or("The split has no current series.")?;
-            save_split(c, &split_journal(c, &mid), split_plan(c, &original, rid, data, send && user_organizes(&original, me), me), &state)
+            save_split(c, &split_journal(c, &mid), split_plan_for(c, &original, rid, data, send && user_organizes(&original, me), me, on_behalf), &state)
         }
-        _ => update(c, &mid, scoped_series_update(master, rid, old_start, data, me), send && user_organizes(master, me)).map(|_| 0),
+        _ => update(c, &mid, scoped_series_update_for(master, rid, old_start, data, me, on_behalf), send && user_organizes(master, me)).map(|_| 0),
     }
 }
 
@@ -2099,7 +2214,7 @@ mod tests {
         Form { title: " Review ".into(), description: "".into(), location: "".into(), link: "".into(), start: dt("2026-11-20T10:00:00"), end: dt("2026-11-20T11:30:00"),
             all_day: false, tz: Some("Europe/Berlin".into()), copied_hidden_timing: None, calendar: "a".into(), repeat: 0, custom: None, use_default_alerts: true, default_alerts: None,
             rows: vec![], kept: Map::new(), reserved_alert_ids: vec![], attendees: vec![], send: true, organizer: true, freebusy: 0, privacy: Some(0), color: None, links: Map::new(), status: 0,
-            me: vec!["me@x.org".into()] }
+            me: vec!["me@x.org".into()], organizer_on_behalf: None }
     }
 
     #[test]
@@ -2484,7 +2599,7 @@ mod wave3_tests {
         Form { title: "Review".into(), description: "".into(), location: "".into(), link: "".into(), start: dt("2026-11-20T10:00:00"), end: dt("2026-11-20T11:00:00"),
             all_day: false, tz: None, copied_hidden_timing: None, calendar: "c1".into(), repeat: 0, custom: None, use_default_alerts: true, default_alerts: None,
             rows: vec![], kept: Map::new(), reserved_alert_ids: vec![], attendees: vec![], send: true, organizer: true, freebusy: 0, privacy: Some(0), color: None, links: Map::new(), status: 0,
-            me: vec!["me@x.org".into()] }
+            me: vec!["me@x.org".into()], organizer_on_behalf: None }
     }
 
     #[test]
@@ -2607,5 +2722,96 @@ mod wave3_tests {
         let n = event_draft_from_mail(&long, &[]).notes;
         assert_eq!(n.chars().count(), MAX_DESCRIPTION_CHARS + 1);
         assert!(n.ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn shared_calendar_meeting_is_organized_by_owner_and_existing_events_keep_theirs() {
+        let me = vec!["bob@example.org".to_string()];
+        // Account owner from Principal/get, session account name, or unknown (never guessed).
+        let alice = account_owner_of(None, Some("Alice@Example.org")).unwrap();
+        assert_eq!(alice.emails, vec!["alice@example.org"]);
+        assert!(!alice.is_group);
+        assert!(account_owner_of(None, Some("shared-calendar")).is_none(), "non-email name must not be guessed");
+        let team = account_owner_of(Some(&json!({"type": "group", "name": "Team", "email": "team@example.org"})), None).unwrap();
+        assert!(team.is_group);
+        let team_org = organizer_on_behalf_of(&team, &me).unwrap();
+        assert_eq!(team_org.email, "team@example.org");
+        assert!(team_org.sent_by.is_none(), "group organizer omits sentBy");
+
+        // Own shared calendar (not a group) returns None.
+        let self_owner = account_owner_of(None, Some("bob@example.org")).unwrap();
+        assert!(organizer_on_behalf_of(&self_owner, &me).is_none());
+
+        let alice_org = organizer_on_behalf_of(&alice, &me).unwrap();
+        assert_eq!(alice_org.email, "alice@example.org");
+        assert_eq!(alice_org.sent_by.as_deref(), Some("mailto:bob@example.org"));
+
+        // New meeting in Alice's shared calendar: Alice organizes with sentBy Bob, and Bob can be a guest.
+        let guests = vec![Person { name: String::new(), email: "guest@example.net".into() }, Person { name: String::new(), email: "bob@example.org".into() }];
+        let f = participant_fields_for(None, &guests, &me, false, Some(&alice_org));
+        assert_eq!(f["organizerCalendarAddress"], "mailto:alice@example.org");
+        let ps = f["participants"].as_object().unwrap();
+        let org = ps.values().find(|p| p["roles"]["owner"] == true).unwrap();
+        assert_eq!(org["email"], "alice@example.org");
+        assert_eq!(org["sentBy"], "mailto:bob@example.org");
+        assert!(ps.values().any(|p| p["email"] == "bob@example.org" && p["roles"]["attendee"] == true));
+        assert!(ps.values().any(|p| p["email"] == "guest@example.net" && p["roles"]["attendee"] == true));
+
+        // Existing event organized by Alice keeps organizerCalendarAddress and writes sentBy.
+        let existing_alice = json!({"id": "e1", "organizerCalendarAddress": "mailto:Alice@Example.org", "isOrigin": true,
+            "participants": {
+                "o": {"email": "Alice@Example.org", "roles": {"owner": true}, "participationStatus": "accepted"},
+                "g": {"email": "guest@example.net", "roles": {"attendee": true}, "participationStatus": "accepted"}
+            }});
+        let f = participant_fields_for(Some(&existing_alice), &guests[..1], &me, false, Some(&alice_org));
+        assert!(!f.contains_key("organizerCalendarAddress"));
+        assert_eq!(f["participants"]["o"]["sentBy"], "mailto:bob@example.org");
+
+        // Existing event with another organizer keeps that organizer and does not write sentBy.
+        let existing_carol = json!({"id": "e2", "organizerCalendarAddress": "mailto:carol@example.org",
+            "participants": {"o": {"email": "carol@example.org", "roles": {"owner": true}}}});
+        let f = participant_fields_for(Some(&existing_carol), &guests[..1], &me, false, Some(&alice_org));
+        assert_eq!(f["participants"]["o"]["email"], "carol@example.org");
+        assert!(f["participants"]["o"].get("sentBy").is_none());
+
+        // Series edit on an event without an organizer yet in Alice's shared calendar uses Alice as organizer.
+        let series = json!({"id": "a~s1", "title": "Weekly", "start": "2026-12-01T09:00:00", "duration": "PT1H",
+            "recurrenceRule": {"frequency": "weekly"}, "calendarIds": {"a~c1": true}});
+        let mut form = form();
+        form.calendar = "a~c1".into();
+        form.me = me.clone();
+        form.attendees = vec![Person { name: String::new(), email: "guest@example.net".into() }];
+        form.organizer_on_behalf = Some(alice_org.clone());
+        let (data, send) = build_data(&form, Some(&series), None);
+        assert!(send);
+        let all_patch = scoped_series_update_for(&series, "2026-12-08T09:00:00", dt("2026-12-08T09:00:00"), &data, &me, Some(&alice_org));
+        assert_eq!(all_patch["organizerCalendarAddress"], "mailto:alice@example.org");
+        let all_org = all_patch["participants"].as_object().unwrap().values().find(|p| p["roles"]["owner"] == true).unwrap();
+        assert_eq!(all_org["sentBy"], "mailto:bob@example.org");
+        let (next, _) = following_series_for(&series, "2026-12-08T09:00:00", &data, &me, Some(&alice_org));
+        assert_eq!(next["organizerCalendarAddress"], "mailto:alice@example.org");
+
+        // Editor switches cleanly between Alice's shared calendar and Bob's own calendar.
+        let rights = json!({"mayReadItems": true, "mayWriteAll": true, "mayWriteOwn": true, "mayRSVP": true});
+        let cals = vec![
+            json!({"id": "own", "name": "Personal", "isDefault": true, "myRights": rights}),
+            json!({"id": "a~c1", "_shared": true, "_owner": "alice@example.org", "name": "Alice", "myRights": rights}),
+            json!({"id": "a~ro", "_shared": true, "_owner": "alice@example.org", "name": "Read-only", "myRights": {"mayReadItems": true, "mayWriteAll": false}}),
+            json!({"id": "a~anon", "_shared": true, "_owner": "Team Calendar", "name": "Unknown", "myRights": rights}),
+        ];
+        assert!(calendar_owner(&cals[0]).is_none());
+        assert!(calendar_owner(&cals[1]).is_some());
+        assert!(calendar_owner(&cals[2]).is_none(), "read-only shared calendar has no delegate organizer");
+        assert!(calendar_owner(&cals[3]).is_none(), "shared calendar without email owner keeps today's behaviour");
+        let mut ed = crate::ui::calendar_editor::Editor::new_event(
+            dt("2026-12-28T10:00:00"), dt("2026-12-28T11:00:00"), false, &cals, me.clone(), "Etc/UTC".into(), Some("a~c1"),
+        );
+        assert_eq!(ed.form().organizer_on_behalf.as_ref().map(|o| o.email.as_str()), Some("alice@example.org"));
+        ed.add_guest_text("bob@example.org").unwrap();
+        assert_eq!(ed.form().attendees.len(), 1, "delegate can be invited when owner organizes");
+        assert!(ed.set_calendar_named("own"));
+        assert!(ed.form().organizer_on_behalf.is_none(), "switching back to own calendar clears delegate organizer");
+        let (own_data, _) = build_data(&ed.form(), None, None);
+        assert!(own_data.get("participants").is_none() || own_data["organizerCalendarAddress"] == "mailto:bob@example.org");
     }
 }
