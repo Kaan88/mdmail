@@ -1551,6 +1551,8 @@ struct OpenBlock {
     had_dropped: bool,
     /// True if an explicit blank indicator (`<br>`, `<o:p>`, or `&nbsp;`) appeared.
     had_explicit_empty: bool,
+    /// A list item's number, typed before the text once the block is written.
+    prefix: Option<String>,
 }
 
 enum BlockPart {
@@ -1560,7 +1562,7 @@ enum BlockPart {
 
 impl OpenBlock {
     fn new(kind: BlockKind, align: Align) -> Self {
-        Self { kind, align, runs: Vec::new(), had_dropped: false, had_explicit_empty: false }
+        Self { kind, align, runs: Vec::new(), had_dropped: false, had_explicit_empty: false, prefix: None }
     }
 
     fn push_br(&mut self) {
@@ -1664,6 +1666,31 @@ struct CellBuf {
     parts: Vec<BlockPart>,
 }
 
+/// An open `<ul>`/`<ol>` and the number its next item has.
+struct DomList { ordered: bool, next: i64, style: u8 }
+
+impl DomList {
+    fn new(tag: &str, attrs: &[Attribute]) -> Self {
+        let next = attr_val(attrs, "start").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(1);
+        let style = attr_val(attrs, "type").and_then(|v| v.trim().bytes().next()).unwrap_or(b'1');
+        Self { ordered: tag == "ol", next, style }
+    }
+
+    /// The number and the typed marker of the item that opens now; None in a bullet list.
+    fn number(&mut self, li: &[Attribute]) -> Option<(i64, String)> {
+        if !self.ordered { return None; }
+        let n = attr_val(li, "value").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(self.next);
+        self.next = n.saturating_add(1);
+        let marker = match self.style {
+            b'a' | b'A' if (1..=26).contains(&n) => ((self.style + (n - 1) as u8) as char).to_string(),
+            b'i' if (1..=3999).contains(&n) => to_roman(n as usize),
+            b'I' if (1..=3999).contains(&n) => to_roman(n as usize).to_ascii_uppercase(),
+            _ => n.to_string(),
+        };
+        Some((n, marker + ". "))
+    }
+}
+
 enum LeaveAction {
     PopStyle,
     PopDivLike,
@@ -1693,7 +1720,7 @@ struct Emitter<'a> {
     excel: bool,
     out: String,
     styles: Vec<Inherited>,
-    dom_lists: Vec<bool>,
+    dom_lists: Vec<DomList>,
     open_lists: Vec<bool>,
     /// Consecutive ordered-item counts per 0-based indent, mirroring `Doc::ordinal`.
     list_ordinals: Vec<usize>,
@@ -1786,9 +1813,12 @@ impl<'a> Emitter<'a> {
     }
 
     fn flush_block(&mut self) {
-        let Some(blk) = self.cur_block.take() else { return; };
+        let Some(mut blk) = self.cur_block.take() else { return; };
         let visible = blk.has_visible_text();
         let has_parts = blk.has_any_parts();
+        if let Some(prefix) = blk.prefix.take().filter(|_| visible || has_parts) {
+            blk.runs.insert(0, BlockPart::Text(RunMarks::default(), prefix));
+        }
         match blk.kind {
             BlockKind::ImplicitPara => {
                 if !visible && !has_parts { return; }
@@ -2305,7 +2335,7 @@ impl<'a> Emitter<'a> {
                             self.discard_empty_li();
                             self.flush_block();
                         }
-                        self.dom_lists.push(tag == "ol");
+                        self.dom_lists.push(DomList::new(tag, attrs));
                         self.styles.push(st);
                         work.push(Step::Leave(LeaveAction::EndDomList));
                         for child in visible_children(self.nodes, id).into_iter().rev() {
@@ -2323,12 +2353,22 @@ impl<'a> Emitter<'a> {
                                 .filter(|&n| n >= 1);
                             let level = aria_level.unwrap_or_else(|| self.dom_lists.len().max(1));
                             let ordered = decls.list_style_ordered
-                                .unwrap_or_else(|| self.dom_lists.last().copied().unwrap_or(false));
+                                .unwrap_or_else(|| self.dom_lists.last().is_some_and(|l| l.ordered));
                             let list_style_none = decls.list_style_none == Some(true);
-                            self.cur_block = Some(OpenBlock::new(
-                                BlockKind::ListItem { level, ordered, list_style_none },
-                                st.align,
-                            ));
+                            let number = self.dom_lists.last_mut().and_then(|l| l.number(attrs));
+                            // an item whose number the editor would not show (a list that goes on after a
+                            // paragraph, `start`, `value`) is a paragraph with that number typed
+                            match number.filter(|&(n, _)| ordered && !list_style_none && n != self.expected_ordinal(level) as i64) {
+                                Some((_, marker)) => {
+                                    let mut blk = OpenBlock::new(BlockKind::Para, st.align);
+                                    blk.prefix = Some(marker);
+                                    self.cur_block = Some(blk);
+                                }
+                                None => self.cur_block = Some(OpenBlock::new(
+                                    BlockKind::ListItem { level, ordered, list_style_none },
+                                    st.align,
+                                )),
+                            }
                         }
                         self.in_li += 1;
                         self.li_need_br = false;
@@ -3152,6 +3192,31 @@ second</code></p>
         assert!(t1.elapsed().as_secs() < 5, "4096 rules x 50k <p> took {:?}", t1.elapsed());
         assert!(cleaned.contains("color:#1d4ed8"), "inline style still works past rule budget");
         assert!(cleaned.ends_with("</p>"));
+    }
+
+    #[test]
+    fn a_numbered_list_that_goes_on_keeps_its_numbers() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let got = |html: &str| import_cleaned(html).iter().map(|b| (b.kind.clone(), b.indent, b.text())).collect::<Vec<_>>();
+        let p = |t: &str| (Kind::Para, 0, t.to_string());
+        let o = |i, t: &str| (Kind::Ordered, i, t.to_string());
+        // Word's clipboard, as copied: top-level items in <ol start>, the deeper ones as paragraphs
+        let sub = |m: &str, t: &str| format!("<p class=MsoNormal style='mso-list:l0 level2 lfo2'><![if !supportLists]><span style='mso-list:Ignore'>{m}<span style='font:7.0pt \"Times New Roman\"'>&nbsp;&nbsp; </span></span><![endif]>{t}</p>");
+        let word = format!("<ol style='margin-top:0in' start=1 type=1><li class=MsoNormal style='mso-list:l0 level1 lfo2'>Step one</li>\
+            <li class=MsoNormal style='mso-list:l0 level1 lfo2'>Step two</li></ol>{}{}\
+            <ol style='margin-top:0in' start=3 type=1><li class=MsoNormal style='mso-list:l0 level1 lfo2'>Step three</li></ol>\
+            <p class=MsoNormal>Between.</p>\
+            <ol style='margin-top:0in' start=4 type=1><li class=MsoNormal style='mso-list:l0 level1 lfo2'>Step four</li>\
+            <li class=MsoNormal style='mso-list:l0 level1 lfo2'>Step five</li></ol>", sub("a)", "Sub a"), sub("b)", "Sub b"));
+        assert_eq!(got(&word), [o(0, "Step one"), o(0, "Step two"), o(1, "Sub a"), o(1, "Sub b"), o(0, "Step three"),
+            p("Between."), p("4. Step four"), p("5. Step five")]);
+        // Google Docs wraps the item's text in a paragraph
+        assert_eq!(got("<ol><li><p>One</p></li></ol><p>Text</p><ol start=\"2\"><li><p>Two</p></li></ol>"), [o(0, "One"), p("Text"), p("2. Two")]);
+        assert_eq!(got("<ol type=a start=3><li>C</li></ol><ol type=I start=4><li>Four</li></ol>"), [p("c. C"), p("IV. Four")]);
+        assert_eq!(got("<ol><li>One</li><li value=7>Seven</li><li>Eight</li></ol>"), [o(0, "One"), p("7. Seven"), p("8. Eight")]);
+        // an ordinary nested list stays a list
+        assert_eq!(got("<ol><li>One<ol><li>In</li><li>Deeper</li></ol></li><li>Two</li></ol>"), [o(0, "One"), o(1, "In"), o(1, "Deeper"), o(0, "Two")]);
+        assert_eq!(got("<ol><li>One<ul><li>Dot</li></ul></li><li>Two</li></ol>").last(), Some(&o(0, "Two")));
     }
 
     #[test]

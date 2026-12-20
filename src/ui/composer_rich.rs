@@ -212,6 +212,24 @@ struct Style {
     area: Area,
     colors: AreaColors,
     link: Rgb,
+    /// What the text stands on.
+    paper: Rgb,
+}
+
+/// The colour a run is shown in, when it is not the plain one. The message keeps the colours it has,
+/// and most readers show them on white: on a dark page a colour too dark for it is lightened, and
+/// text marked with a light colour is dark, as it will be there.
+fn shown_ink(color: Option<Rgb>, highlight: Option<Rgb>, plain: Rgb, paper: Rgb) -> Option<Rgb> {
+    use super::calendar_page::{contrast, readable_tint};
+    const BLACK: Rgb = [0; 3];
+    const WHITE: Rgb = [255; 3];
+    if contrast(paper, WHITE) < contrast(paper, BLACK) { return color; }
+    let under = highlight.unwrap_or(paper);
+    if contrast(color.unwrap_or(plain), under) >= 4.5 { return color; }
+    // both colours were picked together: white on a coloured label stays as it is
+    if color.is_some() && highlight.is_some() { return color; }
+    let ink = if contrast(under, WHITE) >= contrast(under, BLACK) { WHITE } else { BLACK };
+    Some(color.map_or(ink, |color| readable_tint(color, ink, &[under])))
 }
 
 struct Row {
@@ -823,6 +841,8 @@ impl RichBody {
         if self.in_code(index) { base = base.mono().line_height(1.45); }
         let mut spans = Vec::new();
         let mut stamp = DefaultHasher::new();
+        let paper = style.paper;
+        paper.hash(&mut stamp);
         for b in index..=end {
             self.projected.revisions[b].hash(&mut stamp);
             let mut at = self.projected.starts[b] - range.start;
@@ -852,10 +872,12 @@ impl RichBody {
                     if m.link.is_some() {
                         style = style.link(1).ink(Ink::Link);
                     }
-                    if let Some(color) = m.color.as_deref().and_then(rgb) {
+                    let highlight = m.highlight.as_deref().and_then(rgb);
+                    let plain = if m.link.is_some() { link } else { ink };
+                    if let Some(color) = shown_ink(m.color.as_deref().and_then(rgb), highlight, plain, paper) {
                         style = style.ink(Ink::Rgb(color));
                     }
-                    if let Some(highlight) = m.highlight.as_deref().and_then(rgb) {
+                    if let Some(highlight) = highlight {
                         style = style.highlight(highlight);
                     }
                     if mask { style = style.ink(Ink::Rgb([0; 3])); }
@@ -1067,7 +1089,7 @@ impl RichBody {
         hot: bool,
         find: &[Range<usize>],
     ) -> Frame {
-        let style = Style { area, colors: AreaColors::from_palette(palette), link: palette.accent };
+        let style = Style { area, colors: AreaColors::from_palette(palette), link: palette.accent, paper: palette.page };
         self.style = Some(style);
         self.prepare(p.gfx, style);
         let view = area.rect;
@@ -2294,6 +2316,7 @@ mod tests {
             area: Area::new(Rect::new(10.0, 10.0, 140.0, 100.0), Face::Ui, 14.0, 1.0),
             colors: AreaColors::from_palette(&mdshared_ui::theme::LIGHT),
             link: [0, 0, 0],
+            paper: mdshared_ui::theme::LIGHT.page,
         }
     }
 
@@ -2878,6 +2901,26 @@ mod tests {
         assert!(raw.contains("StartFragment:") && raw.contains(&html), "{raw}");
         let ClipboardHtml::Ready(read) = read_clipboard_html(&mut clipboard) else { panic!("no HTML read") };
         assert_eq!(clipboard_blocks(&read), clipboard_blocks(&html));
+    }
+
+    #[test]
+    fn pasted_colours_are_readable_on_the_dark_page() {
+        use crate::ui::calendar_page::contrast;
+        let (dark, light) = (mdshared_ui::theme::DARK, mdshared_ui::theme::LIGHT);
+        let (yellow, heading, red) = ([255, 255, 0], [0x2f, 0x54, 0x96], [0xc0, 0, 0]);
+        // marked words, as from Word: dark on the yellow
+        let ink = shown_ink(None, Some(yellow), dark.text, dark.page).expect("an ink of its own");
+        assert!(contrast(ink, yellow) >= 4.5);
+        for color in [heading, red, [0x05, 0x63, 0xc1]] {
+            let shown = shown_ink(Some(color), None, dark.text, dark.page).unwrap();
+            assert!(contrast(shown, dark.page) >= 4.5 && shown != color, "{shown:?}");
+            // on the light page every colour is what the message says
+            assert_eq!(shown_ink(Some(color), None, light.text, light.page), Some(color));
+        }
+        assert_eq!(shown_ink(None, Some(yellow), light.text, light.page), None);
+        assert_eq!(shown_ink(None, None, dark.text, dark.page), None);
+        // a label keeps the pair of colours it came with
+        assert_eq!(shown_ink(Some([255; 3]), Some([0xff, 0x80, 0]), dark.text, dark.page), Some([255; 3]));
     }
 
     #[test]
