@@ -197,32 +197,26 @@ fn style_prop(attrs: &[(String, String)], prop: &str) -> Option<String> {
         .map(|(_, v)| v.trim().trim_end_matches("!important").trim().to_string())
 }
 
-/// Normalize a CSS colour to `#rrggbb` when possible.
+/// Normalize a CSS colour to `#rrggbb` when possible (hex, `rgb(0 0 0)`, `rgba`, `hsl`, and CSS names).
 pub fn norm_color(v: &str) -> Option<String> {
-    let v = v.trim().to_ascii_lowercase();
-    if let Some(h) = v.strip_prefix('#') {
-        return match h.len() {
-            3 => Some(format!("#{}", h.chars().flat_map(|c| [c, c]).collect::<String>())),
-            6 => Some(format!("#{h}")),
-            8 => Some(format!("#{}", &h[..6])),
-            _ => None,
-        };
+    match super::paste::parse_css_color(v)? {
+        super::paste::CssColor::Rgba(r, g, b, a) if a > 0 => Some(format!("#{r:02x}{g:02x}{b:02x}")),
+        _ => None,
     }
-    if let Some(inner) = v.strip_prefix("rgba(").or_else(|| v.strip_prefix("rgb(")) {
-        let n: Vec<f32> = inner.trim_end_matches(')').split(',').filter_map(|x| x.trim().parse().ok()).collect();
-        if n.len() >= 3 {
-            if n.len() == 4 && n[3] == 0.0 { return None; }
-            return Some(format!("#{:02x}{:02x}{:02x}", n[0] as u8, n[1] as u8, n[2] as u8));
-        }
-        return None;
+}
+
+fn css_rgb(v: &str) -> Option<[u8; 3]> {
+    match super::paste::parse_css_color(v)? {
+        super::paste::CssColor::Rgba(r, g, b, a) if a >= 38 => Some([r, g, b]),
+        _ => None,
     }
-    let named = match v.as_str() {
-        "red" => "#ff0000", "green" => "#008000", "blue" => "#0000ff", "black" => "#000000", "white" => "#ffffff",
-        "yellow" => "#ffff00", "orange" => "#ffa500", "purple" => "#800080", "gray" | "grey" => "#808080",
-        "navy" => "#000080", "maroon" => "#800000", "teal" => "#008080", "silver" => "#c0c0c0",
-        _ => return None,
-    };
-    Some(named.into())
+}
+
+fn css_bg_rgb(v: &str) -> Option<[u8; 3]> {
+    match super::paste::parse_background_color(v)? {
+        super::paste::CssColor::Rgba(r, g, b, a) if a >= 38 => Some([r, g, b]),
+        _ => None,
+    }
 }
 
 fn css_size_px(v: &str) -> Option<u8> {
@@ -230,7 +224,8 @@ fn css_size_px(v: &str) -> Option<u8> {
     let (num, mul) = if let Some(n) = v.strip_suffix("px") { (n, 1.0) } else if let Some(n) = v.strip_suffix("pt") { (n, 4.0 / 3.0) }
         else if let Some(n) = v.strip_suffix("em") { (n, 14.0) } else if let Some(n) = v.strip_suffix("rem") { (n, 14.0) }
         else { match v.as_str() { "small" | "x-small" => return Some(12), "large" => return Some(18), "x-large" => return Some(24), "xx-large" => return Some(30), _ => return None } };
-    num.trim().parse::<f32>().ok().map(|n| (n * mul).round().clamp(6.0, 72.0) as u8)
+    let n = num.trim().parse::<f32>().ok()?;
+    (n.is_finite() && n > 0.0).then(|| (n * mul).round().clamp(6.0, 72.0) as u8)
 }
 
 fn font_size_attr(v: &str) -> Option<u8> {
@@ -254,6 +249,11 @@ struct Builder {
     /// `rowspan` above them.
     next_col: u32,
     spanned: std::collections::HashSet<(i32, u32)>,
+    table_start: usize,
+    table_width_px: f32,
+    col_widths: Vec<u16>,
+    cell_widths: Vec<u16>,
+    look_cache: std::collections::HashMap<CellLook, Arc<CellLook>>,
     heading: Option<u8>,
     pending_space: bool,
     verbatim_spans: Vec<bool>,
@@ -265,11 +265,30 @@ impl Builder {
     fn align(&self) -> Align { self.aligns.last().map(|a| a.1).unwrap_or_default() }
 
     fn kind(&self) -> Kind {
-        if let Some((t, r, c)) = self.table { if self.table_depth == 1 { return Kind::Cell { table: t, row: r.max(0) as u32, col: (c - 1).max(0) as u32, header: false }; } }
+        if let Some((t, r, c)) = self.table { if self.table_depth == 1 { return Kind::cell(t, r.max(0) as u32, (c - 1).max(0) as u32, false); } }
         if self.pre > 0 { return Kind::Code; }
         if let Some(h) = self.heading { return Kind::Heading(h); }
         if self.quote > 0 { return Kind::Quote; }
         Kind::Para
+    }
+
+    fn intern_look(&mut self, look: CellLook) -> Option<Arc<CellLook>> {
+        if look.is_empty() { return None; }
+        if let Some(cached) = self.look_cache.get(&look) { return Some(Arc::clone(cached)); }
+        let arc = Arc::new(look.clone());
+        if self.look_cache.len() < 1024 { self.look_cache.insert(look, Arc::clone(&arc)); }
+        Some(arc)
+    }
+
+    fn finish_table_widths(&mut self) {
+        if self.col_widths.iter().all(|&w| w == 0) && self.cell_widths.iter().all(|&w| w == 0) { return; }
+        for blk in &mut self.blocks[self.table_start..] {
+            if let Kind::Cell { col, width, .. } = &mut blk.kind {
+                let ci = *col as usize;
+                let cw = self.col_widths.get(ci).copied().unwrap_or(0);
+                *width = if cw > 0 { cw } else { self.cell_widths.get(ci).copied().unwrap_or(0) };
+            }
+        }
     }
 
     fn in_cell(&self) -> bool { self.table.is_some() && self.table_depth >= 1 && self.cur.as_ref().is_some_and(|b| b.kind.is_cell()) }
@@ -455,8 +474,9 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
     let rich = crate::compose::rich_editor_enabled();
     let mut b = Builder {
         blocks: vec![], cur: None, marks: vec![], lists: vec![], quote: 0, pre: 0, aligns: vec![], table: None,
-        table_depth: 0, next_table: 0, next_col: 0, spanned: Default::default(), heading: None, pending_space: false,
-        verbatim_spans: Vec::new(), keep_trailing_space: false,
+        table_depth: 0, next_table: 0, next_col: 0, spanned: Default::default(), table_start: 0,
+        table_width_px: 680.0, col_widths: Vec::new(), cell_widths: Vec::new(), look_cache: Default::default(),
+        heading: None, pending_space: false, verbatim_spans: Vec::new(), keep_trailing_space: false,
     };
     let mut para_start = None;
     let mut omitted: Option<(String, usize)> = None;
@@ -537,7 +557,26 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
                             b.table = Some((b.next_table, -1, 0));
                             b.next_table += 1;
                             b.spanned.clear();
+                            b.table_start = b.blocks.len();
+                            b.table_width_px = style_prop(&attrs, "width")
+                                .and_then(|v| super::paste::parse_css_width_px(&v, 680.0))
+                                .or_else(|| attr(&attrs, "width").and_then(|v| super::paste::parse_html_width_px(v, 680.0)))
+                                .map(f32::from).unwrap_or(680.0);
+                            b.col_widths.clear();
+                            b.cell_widths.clear();
                         } else { b.block_break(); }
+                    }
+                    "col" => {
+                        if b.table_depth == 1 {
+                            let span = attr(&attrs, "span").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 256);
+                            let w = style_prop(&attrs, "width")
+                                .and_then(|v| super::paste::parse_css_width_px(&v, b.table_width_px))
+                                .or_else(|| attr(&attrs, "width").and_then(|v| super::paste::parse_html_width_px(v, b.table_width_px)))
+                                .unwrap_or(0);
+                            for _ in 0..span {
+                                if b.col_widths.len() < 512 { b.col_widths.push(w); }
+                            }
+                        }
                     }
                     "tr" => {
                         if b.table_depth == 1 { if let Some(t) = &mut b.table { t.1 += 1; t.2 = 0; } b.next_col = 0; b.flush(); } else { b.block_break(); }
@@ -547,6 +586,30 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
                             b.flush();
                             // an unclosed cell's marks end where the next cell starts
                             b.pop_to("th");
+                            let is_mdmail_cell = style_prop(&attrs, "padding").as_deref() == Some("6px 10px")
+                                && style_prop(&attrs, "vertical-align").as_deref() == Some("top");
+                            let bg = style_prop(&attrs, "background-color")
+                                .or_else(|| style_prop(&attrs, "background"))
+                                .and_then(|v| css_bg_rgb(&v))
+                                .or_else(|| attr(&attrs, "bgcolor").and_then(css_rgb))
+                                .filter(|&c| c != [255, 255, 255] && !(n == "th" && is_mdmail_cell && c == [0xf4, 0xf4, 0xf5]));
+                            let mut borders = attr(&attrs, "style").and_then(super::paste::parse_inline_borders);
+                            if is_mdmail_cell && borders == Some([Some(Border { width: 1, color: [0xd4, 0xd4, 0xd8] }); 4]) {
+                                borders = None;
+                            }
+                            let cell_color = style_prop(&attrs, "color").and_then(|c| css_rgb(&c));
+                            // bold and italic set on the cell itself (Google Sheets, Outlook, Excel)
+                            // (in the formatted editor a header cell is bold as a header, not by
+                            // marks on its text: its own weight is not read, so a saved table
+                            // reopens the same; the text editor keeps marking it bold)
+                            let weight = style_prop(&attrs, "font-weight").map(|w| w.to_ascii_lowercase()).filter(|_| !rich || n != "th");
+                            let slant = style_prop(&attrs, "font-style").map(|s| s.to_ascii_lowercase());
+                            let cell_bold = weight.as_deref().is_some_and(|w| w == "bold" || w == "bolder" || w.parse::<u32>().is_ok_and(|n| n >= 600));
+                            let cell_italic = slant.as_deref().is_some_and(|s| s == "italic" || s == "oblique");
+                            let cell_size = style_prop(&attrs, "font-size").and_then(|s| css_size_px(&s)).filter(|&s| s != 14);
+                            let look = b.intern_look(CellLook {
+                                bg, borders, color: cell_color, bold: cell_bold, italic: cell_italic, size: cell_size,
+                            });
                             if let Some(t) = &mut b.table {
                                 if t.1 < 0 { t.1 = 0; b.next_col = 0; }
                                 // a merged cell (colspan, rowspan) keeps its place; the places
@@ -560,22 +623,33 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
                                 }
                                 b.next_col = col + cols;
                                 t.2 = col as i32 + 1;
-                                let mut blk = Block::new(Kind::Cell { table: t.0, row: t.1 as u32, col, header: n == "th" });
+                                if cols == 1 && (col as usize) < 512 {
+                                    // mdmail exports the outer column width in `width` and content-box
+                                    // width (`w - 20`) in `style`, so prefer the attribute on its cells.
+                                    let w = if is_mdmail_cell {
+                                        attr(&attrs, "width").and_then(|v| super::paste::parse_html_width_px(v, b.table_width_px))
+                                            .or_else(|| style_prop(&attrs, "width").and_then(|v| super::paste::parse_css_width_px(&v, b.table_width_px)))
+                                    } else {
+                                        style_prop(&attrs, "width").and_then(|v| super::paste::parse_css_width_px(&v, b.table_width_px))
+                                            .or_else(|| attr(&attrs, "width").and_then(|v| super::paste::parse_html_width_px(v, b.table_width_px)))
+                                    }.unwrap_or(0);
+                                    if w > 0 {
+                                        if b.cell_widths.len() <= col as usize { b.cell_widths.resize(col as usize + 1, 0); }
+                                        if b.cell_widths[col as usize] == 0 { b.cell_widths[col as usize] = w; }
+                                    }
+                                }
+                                let mut blk = Block::new(Kind::Cell { table: t.0, row: t.1 as u32, col, header: n == "th", width: 0, look });
                                 blk.align = align.unwrap_or_default();
                                 b.cur = Some(blk);
                             }
-                            // bold and italic set on the cell itself (Google Sheets, Outlook)
-                            // (in the formatted editor a header cell is bold as a header, not by
-                            // marks on its text: its own weight is not read, so a saved table
-                            // reopens the same; the text editor keeps marking it bold)
-                            let weight = style_prop(&attrs, "font-weight").map(|w| w.to_ascii_lowercase()).filter(|_| !rich || n != "th");
-                            let slant = style_prop(&attrs, "font-style").map(|s| s.to_ascii_lowercase());
                             let header_bold = !rich && n == "th";
-                            if !self_close && (header_bold || weight.is_some() || slant.is_some()) {
+                            if !self_close && (header_bold || weight.is_some() || slant.is_some() || cell_color.is_some() || cell_size.is_some()) {
                                 b.push_marks("th", |m| {
                                     m.bold |= header_bold;
-                                    if let Some(w) = weight { m.bold = w == "bold" || w == "bolder" || w.parse::<u32>().is_ok_and(|n| n >= 600); }
-                                    if let Some(s) = slant { m.italic = s == "italic" || s == "oblique"; }
+                                    if weight.is_some() { m.bold = cell_bold; }
+                                    if slant.is_some() { m.italic = cell_italic; }
+                                    if let Some([r, g, b]) = cell_color { m.color = Some(format!("#{r:02x}{g:02x}{b:02x}")); }
+                                    if let Some(s) = cell_size { m.size = Some(s); }
                                 });
                             }
                         } else {
@@ -659,7 +733,7 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
                     }
                     "tr" => { if b.table_depth == 1 { b.flush(); b.pop_to("th"); } }
                     "table" => {
-                        if b.table_depth == 1 { b.flush(); b.pop_to("th"); b.table = None; }
+                        if b.table_depth == 1 { b.flush(); b.pop_to("th"); b.finish_table_widths(); b.table = None; }
                         b.table_depth = b.table_depth.saturating_sub(1);
                     }
                     _ => b.pop_to(n),
@@ -668,6 +742,7 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
         }
     }
     b.flush();
+    if b.table.is_some() { b.finish_table_widths(); }
     let mut blocks = b.blocks;
     // drop leading/trailing empty paragraphs produced by wrappers
     if !rich || !preserve_empty_tail {
@@ -677,23 +752,32 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
     blocks
 }
 
-/// Make every table rectangular.
+/// Make every table rectangular without cloning blocks when already rectangular.
 fn pad_tables(blocks: &mut Vec<Block>) {
     let mut i = 0;
     while i < blocks.len() {
         let Some(t) = blocks[i].kind.table() else { i += 1; continue };
         let s = i;
-        while i < blocks.len() && blocks[i].kind.table() == Some(t) { i += 1; }
-        let d = Doc { blocks: blocks[s..i].to_vec() };
-        let r = 0..d.blocks.len();
-        let (rows, cols) = d.table_dims(&r);
+        let (mut rows, mut cols) = (0u32, 0u32);
+        while i < blocks.len() && blocks[i].kind.table() == Some(t) {
+            if let Kind::Cell { row, col, .. } = blocks[i].kind {
+                rows = rows.max(row + 1);
+                cols = cols.max(col + 1);
+            }
+            i += 1;
+        }
         if rows as usize * cols as usize != i - s {
+            let d = Doc { blocks: blocks[s..i].to_vec() };
+            let r = 0..d.blocks.len();
             let grid = d.table_grid(&r);
-            let mut cells = vec![];
+            let mut cells = Vec::with_capacity(rows as usize * cols as usize);
             for (ri, row) in grid.into_iter().enumerate() {
                 for (ci, mut c) in row.into_iter().enumerate() {
-                    let header = matches!(c.kind, Kind::Cell { header: true, .. });
-                    c.kind = Kind::Cell { table: t, row: ri as u32, col: ci as u32, header };
+                    let (header, width, look) = match c.kind {
+                        Kind::Cell { header, width, look, .. } => (header, width, look),
+                        _ => (false, 0, None),
+                    };
+                    c.kind = Kind::Cell { table: t, row: ri as u32, col: ci as u32, header, width, look };
                     cells.push(c);
                 }
             }
@@ -727,7 +811,7 @@ pub fn import_tsv(text: &str) -> Option<Vec<Block>> {
         return None;
     }
     Some(rows.into_iter().enumerate().flat_map(|(r, row)| row.into_iter().enumerate().map(move |(c, cell)| {
-        Block::with_text(Kind::Cell { table: 0, row: r as u32, col: c as u32, header: false }, cell.trim(), Marks::default())
+        Block::with_text(Kind::cell(0, r as u32, c as u32, false), cell.trim(), Marks::default())
     })).collect())
 }
 
@@ -927,25 +1011,103 @@ fn export_with_whitespace(doc: &Doc, exact_whitespace: bool) -> String {
             }
             Kind::Cell { .. } => {
                 let r = doc.table_range(i).unwrap_or(i..i + 1);
-                let grid = doc.table_grid(&r);
-                h.push_str("<table style=\"border-collapse:collapse;margin:6px 0\" cellpadding=\"0\" cellspacing=\"0\">");
-                for row in &grid {
+                let (rows, cols) = doc.table_dims(&r);
+                let mut col_widths = vec![0u16; cols as usize];
+                let mut grid: Vec<Vec<Option<&Block>>> = vec![vec![None; cols as usize]; rows as usize];
+                for blk in &doc.blocks[r.clone()] {
+                    if let Kind::Cell { row, col, width, .. } = blk.kind {
+                        if width > 0 && col_widths[col as usize] == 0 { col_widths[col as usize] = width; }
+                        grid[row as usize][col as usize] = Some(blk);
+                    }
+                }
+                let has_widths = col_widths.iter().any(|&w| w > 0);
+                let total_w: u32 = if has_widths && col_widths.iter().all(|&w| w > 0) {
+                    col_widths.iter().map(|&w| u32::from(w)).sum()
+                } else { 0 };
+                if total_w > 0 && total_w <= 99_999 {
+                    h.push_str(&format!("<table width=\"{total_w}\" style=\"border-collapse:collapse;margin:6px 0;width:{total_w}px\" cellpadding=\"0\" cellspacing=\"0\">"));
+                } else {
+                    h.push_str("<table style=\"border-collapse:collapse;margin:6px 0\" cellpadding=\"0\" cellspacing=\"0\">");
+                }
+                if has_widths {
+                    h.push_str("<colgroup>");
+                    for &w in &col_widths {
+                        if w > 0 { h.push_str(&format!("<col width=\"{w}\" style=\"width:{w}px\">")); }
+                        else { h.push_str("<col>"); }
+                    }
+                    h.push_str("</colgroup>");
+                }
+                let empty_cell = Block::new(Kind::cell(0, 0, 0, false));
+                for (ri, row) in grid.iter().enumerate() {
                     h.push_str("<tr>");
-                    for c in row {
+                    for (ci, cell) in row.iter().enumerate() {
+                        let c = cell.unwrap_or(&empty_cell);
                         let header = matches!(c.kind, Kind::Cell { header: true, .. });
+                        let look = c.kind.cell_look();
                         let tag = if header { "th" } else { "td" };
-                        let bg = if header { "background-color:#f4f4f5;font-weight:700;" } else { "" };
+                        let col_w = if ri == 0 { col_widths[ci] } else { 0 };
                         const CELL: &str = "border:1px solid #d4d4d8;padding:6px 10px;vertical-align:top;";
-                        if rich {
-                            // one text-align, and the cell's text exactly (a trailing break kept),
-                            // so a saved draft reopens with the same table
-                            let inner = block_html(c, true, exact_whitespace);
-                            h.push_str(&format!("<{tag} style=\"{CELL}{bg}text-align:{}\">{inner}</{tag}>", c.align.css()));
+                        if look.is_none() && col_w == 0 {
+                            let bg = if header { "background-color:#f4f4f5;font-weight:700;" } else { "" };
+                            if rich {
+                                // one text-align, and the cell's text exactly (a trailing break kept),
+                                // so a saved draft reopens with the same table
+                                let inner = block_html(c, true, exact_whitespace);
+                                h.push_str(&format!("<{tag} style=\"{CELL}{bg}text-align:{}\">{inner}</{tag}>", c.align.css()));
+                            } else {
+                                // the text editor's tables are sent as before
+                                let inner = runs_html(&c.runs, false);
+                                let al = align_style(c.align);
+                                h.push_str(&format!("<{tag} style=\"{CELL}text-align:left;{bg}{al}\">{}</{tag}>", if inner.is_empty() { "<br>".into() } else { inner }));
+                            }
                         } else {
-                            // the text editor's tables are sent as before
-                            let inner = runs_html(&c.runs, false);
-                            let al = align_style(c.align);
-                            h.push_str(&format!("<{tag} style=\"{CELL}text-align:left;{bg}{al}\">{}</{tag}>", if inner.is_empty() { "<br>".into() } else { inner }));
+                            let mut style = String::new();
+                            if let Some(borders) = look.and_then(|l| l.borders) {
+                                super::paste::write_borders_css(&borders, &mut style);
+                            } else {
+                                style.push_str("border:1px solid #d4d4d8;");
+                            }
+                            style.push_str("padding:6px 10px;vertical-align:top;");
+                            // Content-box CSS width excludes the 20 px horizontal padding so Gmail
+                            // and Apple Mail match the outer `width` attribute and the editor.
+                            if col_w > 0 { style.push_str(&format!("width:{}px;", col_w.saturating_sub(20).max(1))); }
+                            if let Some([r, g, b]) = look.and_then(|l| l.bg) {
+                                style.push_str(&format!("background-color:#{r:02x}{g:02x}{b:02x};"));
+                            } else if header {
+                                style.push_str("background-color:#f4f4f5;");
+                            }
+                            if header { style.push_str("font-weight:700;"); }
+                            if let Some(l) = look {
+                                let empty = c.runs.is_empty();
+                                if let Some([r, g, b]) = l.color {
+                                    let hex = format!("#{r:02x}{g:02x}{b:02x}");
+                                    if empty || c.runs.iter().all(|run| run.marks.color.as_deref() == Some(hex.as_str())) {
+                                        style.push_str(&format!("color:{hex};"));
+                                    }
+                                }
+                                if l.bold && !header && (empty || c.runs.iter().all(|run| run.marks.bold)) {
+                                    style.push_str("font-weight:700;");
+                                }
+                                if l.italic && (empty || c.runs.iter().all(|run| run.marks.italic)) {
+                                    style.push_str("font-style:italic;");
+                                }
+                                if let Some(sz) = l.size {
+                                    if empty || c.runs.iter().all(|run| run.marks.size == Some(sz)) {
+                                        style.push_str(&format!("font-size:{sz}px;"));
+                                    }
+                                }
+                            }
+                            let w_attr = if col_w > 0 { format!(" width=\"{col_w}\"") } else { String::new() };
+                            if rich {
+                                style.push_str(&format!("text-align:{}", c.align.css()));
+                                let inner = block_html(c, true, exact_whitespace);
+                                h.push_str(&format!("<{tag}{w_attr} style=\"{style}\">{inner}</{tag}>"));
+                            } else {
+                                style.push_str("text-align:left;");
+                                style.push_str(&align_style(c.align));
+                                let inner = runs_html(&c.runs, false);
+                                h.push_str(&format!("<{tag}{w_attr} style=\"{style}\">{}</{tag}>", if inner.is_empty() { "<br>".into() } else { inner }));
+                            }
                         }
                     }
                     h.push_str("</tr>");
@@ -1298,7 +1460,7 @@ mod tests {
         let b = import(&fragment);
         assert!(b.iter().all(|block| block.kind.is_cell()), "{b:?}");
         assert_eq!(texts(&b), ["Item", "Qty", "Note", "Apples", "3", ""]);
-        assert!(matches!(b[5].kind, Kind::Cell { table: 0, row: 1, col: 2, header: false }));
+        assert!(matches!(b[5].kind, Kind::Cell { table: 0, row: 1, col: 2, header: false, .. }));
         assert!(b[3].runs[0].marks.bold && !b[0].runs[0].marks.bold, "the stylesheet is not read");
         assert_eq!(b[4].align, Align::Right);
         // Windows hands over only the fragment; one that starts at any part of a table works too
@@ -1336,7 +1498,7 @@ mod tests {
     #[test]
     fn a_table_exports_and_imports_back_the_same() {
         let _rich = crate::compose::RichEditorScope::enabled();
-        let cell = |row, col, header, text: &str| Block::with_text(Kind::Cell { table: 0, row, col, header }, text, Marks::default());
+        let cell = |row, col, header, text: &str| Block::with_text(Kind::cell(0, row, col, header), text, Marks::default());
         let mut right = cell(1, 1, false, "3");
         right.align = Align::Right;
         let mut bold = cell(1, 0, false, "");
@@ -1505,6 +1667,113 @@ mod tests {
         let d = Doc { blocks: vec![Block::para("a<b>&  c")] };
         let h = export(&d);
         assert!(h.contains("a&lt;b&gt;&amp; &nbsp;c"));
+    }
+
+    #[test]
+    fn styled_table_round_trips_through_export_sanitize_and_import() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        assert_eq!(norm_color("cornflowerblue").as_deref(), Some("#6495ed"));
+        assert_eq!(norm_color("rgb(0 0 0)").as_deref(), Some("#000000"));
+        assert_eq!(norm_color("rgb(255 128 0 / 1)").as_deref(), Some("#ff8000"));
+        let hdr_look = Arc::new(CellLook {
+            bg: Some([0x44, 0x72, 0xc4]),
+            borders: Some([None, None, Some(Border { width: 2, color: [0, 0, 0] }), None]),
+            color: Some([255, 255, 255]),
+            bold: true,
+            italic: false,
+            size: Some(18),
+        });
+        let empty_look = Arc::new(CellLook {
+            bg: Some([0xff, 0xf2, 0xcc]),
+            borders: Some([None; 4]),
+            color: Some([0xc0, 0x00, 0x00]),
+            bold: false,
+            italic: true,
+            size: Some(11),
+        });
+        let mut c0 = Block::with_text(
+            Kind::Cell { table: 0, row: 0, col: 0, header: false, width: 140, look: Some(hdr_look) },
+            "Item",
+            Marks { bold: true, color: Some("#ffffff".into()), size: Some(18), ..Default::default() },
+        );
+        c0.align = Align::Center;
+        let c1 = Block::with_text(
+            Kind::Cell { table: 0, row: 0, col: 1, header: false, width: 64, look: Some(Arc::new(CellLook { borders: Some([None; 4]), ..Default::default() })) },
+            "Qty",
+            Marks::default(),
+        );
+        let c2 = Block::with_text(
+            Kind::Cell { table: 0, row: 1, col: 0, header: false, width: 140, look: Some(empty_look) },
+            "",
+            Marks::default(),
+        );
+        let mut c3 = Block::with_text(
+            Kind::Cell { table: 0, row: 1, col: 1, header: false, width: 64, look: Some(Arc::new(CellLook {
+                borders: Some([Some(Border { width: 1, color: [0x64, 0x95, 0xed] }); 4]),
+                ..Default::default()
+            })) },
+            "42",
+            Marks::default(),
+        );
+        c3.align = Align::Right;
+        let doc = Doc { blocks: vec![Block::para("Order:"), c0, c1, c2, c3, Block::para("")] };
+        let html = export(&doc);
+        assert!(html.contains("border-collapse:collapse"), "{html}");
+        assert!(html.contains("<table width=\"204\" style=\"border-collapse:collapse;margin:6px 0;width:204px\""), "{html}");
+        assert!(html.contains("<colgroup><col width=\"140\" style=\"width:140px\"><col width=\"64\" style=\"width:64px\"></colgroup>"), "{html}");
+        assert!(html.contains("<td width=\"140\""), "{html}");
+        assert!(html.contains("width:120px;"), "{html}");
+        assert!(html.contains("border-bottom:2px solid #000000;"), "{html}");
+        assert!(html.contains("border:none;"), "{html}");
+        let cleaned = clean_draft_html(&html);
+        let back = Doc { blocks: import_with_quotes(&cleaned) };
+        assert_eq!(back.blocks[1..5], doc.blocks[1..5], "{cleaned}");
+        assert_eq!(export(&back), html);
+    }
+
+    #[test]
+    fn old_draft_table_without_looks_imports_unchanged() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let old_html = format!(
+            "{BODY_WRAPPER}<p style=\"margin:4px 0;\">Before</p>\
+            <table style=\"border-collapse:collapse;margin:6px 0\" cellpadding=\"0\" cellspacing=\"0\">\
+            <tr><th style=\"border:1px solid #d4d4d8;padding:6px 10px;vertical-align:top;background-color:#f4f4f5;font-weight:700;text-align:left\">Item</th>\
+            <th style=\"border:1px solid #d4d4d8;padding:6px 10px;vertical-align:top;background-color:#f4f4f5;font-weight:700;text-align:right\">Qty</th></tr>\
+            <tr><td style=\"border:1px solid #d4d4d8;padding:6px 10px;vertical-align:top;text-align:left\">Apples</td>\
+            <td style=\"border:1px solid #d4d4d8;padding:6px 10px;vertical-align:top;text-align:right\">3</td></tr>\
+            </table><p style=\"margin:4px 0;\"><br></p></div>"
+        );
+        let doc = Doc { blocks: import_with_quotes(&clean_draft_html(&old_html)) };
+        let cells: Vec<_> = doc.blocks.iter().filter(|b| b.kind.is_cell()).collect();
+        assert_eq!(cells.len(), 4);
+        for c in &cells {
+            assert_eq!(c.kind.cell_width(), 0, "{c:?}");
+            assert_eq!(c.kind.cell_look(), None, "{c:?}");
+        }
+        assert_eq!(export(&doc), old_html);
+    }
+
+    #[test]
+    fn css_size_px_keeps_large_sizes_and_rejects_non_finite() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        assert_eq!(css_size_px("60px"), Some(60));
+        assert_eq!(css_size_px("72px"), Some(72));
+        assert_eq!(css_size_px("NaNpx"), None);
+        assert_eq!(css_size_px("infpx"), None);
+        assert_eq!(css_size_px("-10px"), None);
+        assert_eq!(css_size_px("0px"), None);
+        // Existing draft with 60px text round-trips without shrinking to 48px
+        let blocks = import("<p><span style=\"font-size:60px\">Big</span></p>");
+        assert_eq!(blocks[0].runs[0].marks.size, Some(60));
+        // Narrow column (< 20px) clamps CSS content-box width to 1px while keeping outer width attr
+        let narrow = Doc { blocks: vec![
+            Block::with_text(Kind::Cell { table: 0, row: 0, col: 0, header: false, width: 15, look: None }, "A", Marks::default()),
+            Block::with_text(Kind::Cell { table: 0, row: 0, col: 1, header: false, width: 40, look: None }, "B", Marks::default()),
+        ] };
+        let html = export(&narrow);
+        assert!(html.contains("<td width=\"15\" style=\"border:1px solid #d4d4d8;padding:6px 10px;vertical-align:top;width:1px;"), "{html}");
+        assert!(html.contains("<td width=\"40\" style=\"border:1px solid #d4d4d8;padding:6px 10px;vertical-align:top;width:20px;"), "{html}");
+        assert_eq!(import(&html)[0].kind.cell_width(), 15);
     }
 }
 

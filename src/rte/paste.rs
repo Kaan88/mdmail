@@ -2,7 +2,7 @@
 //! Edge, Firefox): parses with `html5ever`, resolves simple `<style>` rules with `cssparser`,
 //! and emits clean HTML that `html::import` reads well. Used ONLY for clipboard paste.
 use crate::rte::html::safe_html_link;
-use crate::rte::model::Align;
+use crate::rte::model::{Align, Border};
 use cssparser::{
     AtRuleParser, CowRcStr, DeclarationParser, ParseError, Parser, ParserState,
     QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser, StyleSheetParser, Token,
@@ -451,9 +451,67 @@ fn parse_html(html: &str) -> (Vec<Node>, QuirksMode) {
 // ---------------------------------------------------------------- CSS engine (cssparser)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CssColor {
+pub(crate) enum CssColor {
+    /// `inherit`, `initial`, `unset`, `revert`, `auto`
     Inherit,
+    /// `windowtext`, `canvastext`, `buttontext`, `fieldtext`, `currentcolor`
+    Text,
+    /// `transparent`, `none`, `window`
+    Transparent,
     Rgba(u8, u8, u8, u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CssWidth {
+    Px(f32),
+    Percent(f32),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BorderSideDecl {
+    /// `Some(0)` = explicitly 0 width (no border); `Some(1..=3)` = px thickness.
+    width: Option<u8>,
+    /// `Some(false)` = `none`/`hidden`; `Some(true)` = visible style (`solid`, `double`, ...).
+    visible: Option<bool>,
+    color: Option<CssColor>,
+}
+
+impl BorderSideDecl {
+    fn merge(&mut self, other: BorderSideDecl) {
+        if other.width.is_some() { self.width = other.width; }
+        if other.visible.is_some() { self.visible = other.visible; }
+        if other.color.is_some() { self.color = other.color; }
+    }
+
+    fn is_set(self) -> bool {
+        self.width.is_some() || self.visible.is_some() || self.color.is_some()
+    }
+
+    fn resolve(self) -> Option<Border> {
+        if self.visible != Some(true) || self.width == Some(0) { return None; }
+        let color = match self.color {
+            Some(CssColor::Transparent) => return None,
+            Some(CssColor::Rgba(r, g, b, a)) if a >= 38 => [r, g, b],
+            Some(CssColor::Rgba(..)) => return None,
+            _ => [0, 0, 0],
+        };
+        Some(Border { width: self.width.unwrap_or(1).clamp(1, 3), color })
+    }
+}
+
+fn resolve_borders(sides: &[BorderSideDecl; 4], default_none: bool) -> Option<[Option<Border>; 4]> {
+    if !sides.iter().any(|s| s.is_set()) {
+        return default_none.then_some([None; 4]);
+    }
+    Some([sides[0].resolve(), sides[1].resolve(), sides[2].resolve(), sides[3].resolve()])
+}
+
+/// Parse all border CSS declarations from an inline `style` attribute into per-side borders.
+pub(crate) fn parse_inline_borders(style: &str) -> Option<[Option<Border>; 4]> {
+    let (normal, important) = parse_inline_decls(style);
+    let mut sides = normal.borders;
+    for (s, imp) in sides.iter_mut().zip(important.borders) { s.merge(imp); }
+    resolve_borders(&sides, false)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -487,6 +545,8 @@ struct StyleDecls {
     color: Option<CssColor>,
     bg_color: Option<CssColor>,
     font_size: Option<CssSize>,
+    width: Option<CssWidth>,
+    borders: [BorderSideDecl; 4],
     text_align: Option<Align>,
     display_none: Option<bool>,
     visibility_hidden: Option<bool>,
@@ -507,6 +567,8 @@ impl StyleDecls {
         if other.color.is_some() { self.color = other.color; }
         if other.bg_color.is_some() { self.bg_color = other.bg_color; }
         if other.font_size.is_some() { self.font_size = other.font_size; }
+        if other.width.is_some() { self.width = other.width; }
+        for (s, o) in self.borders.iter_mut().zip(other.borders) { s.merge(o); }
         if other.text_align.is_some() { self.text_align = other.text_align; }
         if other.display_none.is_some() { self.display_none = other.display_none; }
         if other.visibility_hidden.is_some() { self.visibility_hidden = other.visibility_hidden; }
@@ -861,6 +923,40 @@ fn parse_property(name: &str, val: &str, d: &mut StyleDecls) {
         "font-size" => {
             if let Some(s) = parse_css_size(val) { d.font_size = Some(s); }
         }
+        "width" => {
+            if let Some(w) = parse_css_width(val) { d.width = Some(w); }
+        }
+        "border" => {
+            if let Some(b) = parse_border_shorthand(val) { d.borders = [b; 4]; }
+        }
+        "border-top" => { if let Some(b) = parse_border_shorthand(val) { d.borders[0] = b; } }
+        "border-right" => { if let Some(b) = parse_border_shorthand(val) { d.borders[1] = b; } }
+        "border-bottom" => { if let Some(b) = parse_border_shorthand(val) { d.borders[2] = b; } }
+        "border-left" => { if let Some(b) = parse_border_shorthand(val) { d.borders[3] = b; } }
+        "border-width" => {
+            let vals: Vec<u8> = css_value_tokens(val).iter().filter_map(|t| parse_border_width(t)).collect();
+            for (i, w) in expand_four(&vals).into_iter().enumerate() { d.borders[i].width = Some(w); }
+        }
+        "border-style" => {
+            let vals: Vec<bool> = css_value_tokens(val).iter().filter_map(|t| parse_border_style(t)).collect();
+            for (i, v) in expand_four(&vals).into_iter().enumerate() { d.borders[i].visible = Some(v); }
+        }
+        "border-color" => {
+            let vals: Vec<CssColor> = css_value_tokens(val).iter().filter_map(|t| parse_css_color(t)).collect();
+            for (i, c) in expand_four(&vals).into_iter().enumerate() { d.borders[i].color = Some(c); }
+        }
+        "border-top-width" => { if let Some(w) = parse_border_width(val) { d.borders[0].width = Some(w); } }
+        "border-right-width" => { if let Some(w) = parse_border_width(val) { d.borders[1].width = Some(w); } }
+        "border-bottom-width" => { if let Some(w) = parse_border_width(val) { d.borders[2].width = Some(w); } }
+        "border-left-width" => { if let Some(w) = parse_border_width(val) { d.borders[3].width = Some(w); } }
+        "border-top-style" => { if let Some(v) = parse_border_style(val) { d.borders[0].visible = Some(v); } }
+        "border-right-style" => { if let Some(v) = parse_border_style(val) { d.borders[1].visible = Some(v); } }
+        "border-bottom-style" => { if let Some(v) = parse_border_style(val) { d.borders[2].visible = Some(v); } }
+        "border-left-style" => { if let Some(v) = parse_border_style(val) { d.borders[3].visible = Some(v); } }
+        "border-top-color" => { if let Some(c) = parse_css_color(val) { d.borders[0].color = Some(c); } }
+        "border-right-color" => { if let Some(c) = parse_css_color(val) { d.borders[1].color = Some(c); } }
+        "border-bottom-color" => { if let Some(c) = parse_css_color(val) { d.borders[2].color = Some(c); } }
+        "border-left-color" => { if let Some(c) = parse_css_color(val) { d.borders[3].color = Some(c); } }
         "font-family" => {
             let lower = val.to_ascii_lowercase();
             let is_sym = lower.split(',').next().is_some_and(|first| {
@@ -973,7 +1069,132 @@ fn parse_css_size(val: &str) -> Option<CssSize> {
     None
 }
 
-fn parse_background_color(val: &str) -> Option<CssColor> {
+fn parse_css_width(val: &str) -> Option<CssWidth> {
+    let v = val.trim().to_ascii_lowercase();
+    if let Some(n) = v.strip_suffix('%') {
+        let p = n.trim().parse::<f32>().ok()?;
+        return (p.is_finite() && p > 0.0).then_some(CssWidth::Percent(p));
+    }
+    let px = parse_length_px(&v)?;
+    (px.is_finite() && px > 0.0).then_some(CssWidth::Px(px))
+}
+
+fn parse_length_px(v: &str) -> Option<f32> {
+    let v = v.trim();
+    if v == "0" { return Some(0.0); }
+    let (num, mul) = if let Some(n) = v.strip_suffix("px") { (n, 1.0) }
+        else if let Some(n) = v.strip_suffix("pt") { (n, 4.0 / 3.0) }
+        else if let Some(n) = v.strip_suffix("pc") { (n, 16.0) }
+        else if let Some(n) = v.strip_suffix("in") { (n, 96.0) }
+        else if let Some(n) = v.strip_suffix("cm") { (n, 96.0 / 2.54) }
+        else if let Some(n) = v.strip_suffix("mm") { (n, 96.0 / 25.4) }
+        else if let Some(n) = v.strip_suffix("rem") { (n, 14.0) }
+        else if let Some(n) = v.strip_suffix("em") { (n, 14.0) }
+        else { return None; };
+    let n = num.trim().parse::<f32>().ok()?;
+    (n.is_finite() && n >= 0.0).then_some(n * mul)
+}
+
+fn resolve_width_px(w: CssWidth, ref_px: f32) -> Option<u16> {
+    let px = match w {
+        CssWidth::Px(p) => p,
+        CssWidth::Percent(pct) => ref_px * (pct / 100.0),
+    };
+    if !px.is_finite() || px <= 0.0 { return None; }
+    Some(px.round().clamp(1.0, 4000.0) as u16)
+}
+
+pub(crate) fn parse_css_width_px(val: &str, ref_px: f32) -> Option<u16> {
+    parse_css_width(val).and_then(|w| resolve_width_px(w, ref_px))
+}
+
+pub(crate) fn parse_html_width_px(val: &str, ref_px: f32) -> Option<u16> {
+    let v = val.trim();
+    if let Some(w) = parse_css_width_px(v, ref_px) { return Some(w); }
+    let n = v.parse::<f32>().ok()?;
+    if !n.is_finite() || n <= 0.0 { return None; }
+    Some(n.round().clamp(1.0, 4000.0) as u16)
+}
+
+/// Split a CSS property value into top-level tokens using `cssparser`, keeping functions like
+/// `rgb(0 0 0)` intact as one item.
+fn css_value_tokens(val: &str) -> Vec<String> {
+    let mut parser = Parser::new(val);
+    let mut out = Vec::new();
+    while !parser.is_exhausted() {
+        let start = parser.position();
+        let Ok(tok) = parser.next().cloned() else { break; };
+        if matches!(tok, Token::Function(_)) {
+            let _ = parser.parse_nested_block(|p| -> Result<(), ParseError<()>> {
+                while p.next().is_ok() {}
+                Ok(())
+            });
+        }
+        let slice = parser.slice(start..parser.position()).trim();
+        if !slice.is_empty() { out.push(slice.to_string()); }
+    }
+    out
+}
+
+fn expand_four<T: Copy>(vals: &[T]) -> Vec<T> {
+    match vals {
+        [a] => vec![*a, *a, *a, *a],
+        [a, b] => vec![*a, *b, *a, *b],
+        [a, b, c] => vec![*a, *b, *c, *b],
+        [a, b, c, d, ..] => vec![*a, *b, *c, *d],
+        [] => Vec::new(),
+    }
+}
+
+fn parse_border_width(val: &str) -> Option<u8> {
+    let v = val.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "thin" => return Some(1),
+        "medium" => return Some(2),
+        "thick" => return Some(3),
+        _ => {}
+    }
+    let px = parse_length_px(&v)?;
+    if px == 0.0 { Some(0) } else { Some(px.round().clamp(1.0, 3.0) as u8) }
+}
+
+fn parse_border_style(val: &str) -> Option<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "none" | "hidden" => Some(false),
+        "solid" | "double" | "dashed" | "dotted" | "groove" | "ridge" | "inset" | "outset" | "hairline" => Some(true),
+        _ => None,
+    }
+}
+
+fn parse_border_shorthand(val: &str) -> Option<BorderSideDecl> {
+    let toks = css_value_tokens(val);
+    if toks.is_empty() { return None; }
+    let mut width: Option<u8> = None;
+    let mut visible: Option<bool> = None;
+    let mut color: Option<CssColor> = None;
+    let mut any = false;
+    for tok in &toks {
+        if visible.is_none() {
+            if let Some(v) = parse_border_style(tok) { visible = Some(v); any = true; continue; }
+        }
+        if width.is_none() {
+            if let Some(w) = parse_border_width(tok) { width = Some(w); any = true; continue; }
+        }
+        if color.is_none() {
+            if let Some(c) = parse_css_color(tok) { color = Some(c); any = true; continue; }
+        }
+    }
+    if !any { return None; }
+    let vis = visible.unwrap_or(false);
+    let w = if !vis { Some(0) } else { Some(width.unwrap_or(1)) };
+    Some(BorderSideDecl {
+        width: w,
+        visible: Some(vis),
+        color: Some(color.unwrap_or(CssColor::Text)),
+    })
+}
+
+pub(crate) fn parse_background_color(val: &str) -> Option<CssColor> {
     if let Some(c) = parse_css_color(val) { return Some(c); }
     let mut parser = Parser::new(val);
     while !parser.is_exhausted() {
@@ -996,14 +1217,13 @@ fn parse_background_color(val: &str) -> Option<CssColor> {
     None
 }
 
-fn parse_css_color(val: &str) -> Option<CssColor> {
+pub(crate) fn parse_css_color(val: &str) -> Option<CssColor> {
     let v = val.trim().to_ascii_lowercase();
-    if matches!(
-        v.as_str(),
-        "windowtext" | "canvastext" | "buttontext" | "fieldtext" | "window"
-        | "inherit" | "initial" | "unset" | "revert" | "currentcolor" | "transparent" | "none" | "auto"
-    ) {
-        return Some(CssColor::Inherit);
+    match v.as_str() {
+        "inherit" | "initial" | "unset" | "revert" | "auto" => return Some(CssColor::Inherit),
+        "windowtext" | "canvastext" | "buttontext" | "fieldtext" | "currentcolor" => return Some(CssColor::Text),
+        "transparent" | "none" | "window" => return Some(CssColor::Transparent),
+        _ => {}
     }
     if let Some(hex) = v.strip_prefix('#') {
         let b = hex.as_bytes();
@@ -1176,30 +1396,35 @@ fn is_dark_neutral((r, g, b): (u8, u8, u8)) -> bool {
     max <= 70 && max - min <= 25
 }
 
-/// Drop light neutral text when it has no highlight (invisible on light background), drop both
-/// when paired with a dark neutral highlight (dark-mode / VS Code spans), and when standing on a
-/// dropped dark block/cell background drop any text colour whose contrast on white is below 3.
-fn finalize_marks(mut marks: RunMarks, on_dark_bg: bool) -> RunMarks {
+/// Drop light neutral text when it has no highlight or cell background (invisible on light
+/// paper), drop both when paired with a dark neutral highlight (dark-mode / VS Code spans), and
+/// when standing on a dropped dark block background drop any text colour whose contrast on white
+/// is below 3. When a table cell keeps its dark background (`cell_bg`), light text that reads on
+/// that cell background stays.
+fn finalize_marks(mut marks: RunMarks, on_dark_bg: bool, cell_bg: Option<(u8, u8, u8)>) -> RunMarks {
     use crate::ui::calendar_page::contrast;
+    let rgb = |(r, g, b)| [r, g, b];
     if let Some(fg) = marks.color {
         if is_light_neutral(fg) {
-            match marks.highlight {
-                None => marks.color = None,
-                Some(bg) if is_dark_neutral(bg) => {
+            match (marks.highlight, cell_bg) {
+                (Some(bg), _) if is_dark_neutral(bg) => {
                     marks.color = None;
                     marks.highlight = None;
                 }
-                Some(_) => {}
+                (Some(_), _) => {}
+                (None, Some(cbg)) if contrast(rgb(fg), rgb(cbg)) >= 3.0 => {}
+                (None, _) => marks.color = None,
             }
         }
     }
-    let rgb = |(r, g, b)| [r, g, b];
     // text on a dropped dark block/cell background (e.g. VS Code dark theme) is pale on white
     if on_dark_bg && marks.highlight.is_none() && marks.color.is_some_and(|c| contrast(rgb(c), [255; 3]) < 3.0) {
         marks.color = None;
     }
     // a link copied from a dark page is too pale for a white one: it takes the plain link colour
-    if marks.link.is_some() && marks.highlight.is_none() && marks.color.is_some_and(|c| contrast(rgb(c), [255; 3]) < 3.0) {
+    if marks.link.is_some() && marks.highlight.is_none() && cell_bg.is_none()
+        && marks.color.is_some_and(|c| contrast(rgb(c), [255; 3]) < 3.0)
+    {
         marks.color = None;
     }
     // ordinary text is dark where the message is read: it cannot stand on a dark marking
@@ -1218,7 +1443,7 @@ fn is_dark_bg_color(c: CssColor) -> Option<bool> {
 
 /// Drop ordinary body text sizes (10pt–12pt / 13px–16px); smaller and larger sizes stay.
 fn filter_font_size(px: f32) -> Option<u8> {
-    let rounded = px.round().clamp(6.0, 72.0) as u8;
+    let rounded = px.round().clamp(6.0, 48.0) as u8;
     (!(13..=16).contains(&rounded)).then_some(rounded)
 }
 
@@ -1244,7 +1469,7 @@ fn is_skipped_tag(tag: &str) -> bool {
         | "audio" | "video" | "source" | "track" | "map" | "area"
         | "input" | "select" | "option" | "optgroup" | "textarea" | "datalist"
         | "meter" | "progress"
-        | "colgroup" | "col" | "xml"
+        | "xml"
     ) || tag.starts_with("w:") || tag.starts_with("v:") || tag.starts_with("m:")
         || (tag.starts_with("o:") && tag != "o:p")
 }
@@ -1570,8 +1795,10 @@ struct Inherited {
     visible: bool,
     white_space: WhiteSpace,
     align: Align,
-    /// True when standing on a dropped dark block/cell background (ended by a light block bg).
+    /// True when standing on a dropped dark block background (ended by a light block bg or a kept cell bg).
     on_dark_bg: bool,
+    /// Kept table cell/row background colour (only inside a top-level table row/cell).
+    cell_bg: Option<(u8, u8, u8)>,
 }
 
 impl Default for Inherited {
@@ -1583,6 +1810,7 @@ impl Default for Inherited {
             white_space: WhiteSpace::Normal,
             align: Align::Left,
             on_dark_bg: false,
+            cell_bg: None,
         }
     }
 }
@@ -1725,6 +1953,13 @@ struct CellBuf {
     colspan: u32,
     rowspan: u32,
     align: Align,
+    width: u16,
+    bg: Option<(u8, u8, u8)>,
+    borders: Option<[Option<Border>; 4]>,
+    color: Option<(u8, u8, u8)>,
+    bold: bool,
+    italic: bool,
+    size: Option<u8>,
     parts: Vec<BlockPart>,
     /// Typed marker (`"1."`, `"•"`) waiting for text in an `mso-list` paragraph or `<li>` in a cell.
     pending_prefix: Option<(RunMarks, String, bool)>,
@@ -1810,6 +2045,10 @@ struct Emitter<'a> {
     in_pre: usize,
     pre_has_text: bool,
     table_depth: usize,
+    /// Reference width in px of the active top-level table (for `%` column/cell widths).
+    table_width_px: f32,
+    /// Columns emitted for the active top-level table (capped at 512 to match `html.rs`).
+    table_cols_emitted: usize,
     /// When `in_li` is true, nested `<p>`/`<div>` separate lines with `<br>` instead of closing `<li>`.
     in_li: usize,
     li_need_br: bool,
@@ -1833,6 +2072,8 @@ impl<'a> Emitter<'a> {
             in_pre: 0,
             pre_has_text: false,
             table_depth: 0,
+            table_width_px: 680.0,
+            table_cols_emitted: 0,
             in_li: 0,
             li_need_br: false,
             in_heading_or_summary: 0,
@@ -1850,7 +2091,7 @@ impl<'a> Emitter<'a> {
             if let Some((pm, p, dark)) = cell.pending_prefix.take() {
                 if self.cell_need_br && !cell.parts.is_empty() { cell.parts.push(BlockPart::Br); }
                 self.cell_need_br = false;
-                push_part_text(&mut cell.parts, &pm, &p, dark);
+                push_part_text(&mut cell.parts, &pm, &p, dark, cell.bg);
             }
         }
     }
@@ -1912,7 +2153,7 @@ impl<'a> Emitter<'a> {
         let visible = blk.has_visible_text();
         let has_parts = blk.has_any_parts();
         if let Some((marks, prefix, dark)) = blk.prefix.take().filter(|_| visible || has_parts) {
-            blk.runs.insert(0, BlockPart::Text(finalize_marks(marks, dark), prefix));
+            blk.runs.insert(0, BlockPart::Text(finalize_marks(marks, dark, None), prefix));
         }
         match blk.kind {
             BlockKind::ImplicitPara => {
@@ -1994,7 +2235,7 @@ impl<'a> Emitter<'a> {
             }
             if let Some(cell) = &mut self.cell_buf {
                 if let Some((pm, p, dark)) = cell.pending_prefix.take() {
-                    push_part_text(&mut cell.parts, &pm, &format!("{p} "), dark);
+                    push_part_text(&mut cell.parts, &pm, &format!("{p} "), dark, cell.bg);
                 }
             }
             self.push_text_into_cell(&st, raw);
@@ -2015,12 +2256,12 @@ impl<'a> Emitter<'a> {
             self.li_need_br = false;
         }
         let blk = self.cur_block.as_mut().unwrap();
-        push_ws_text(st.white_space, &st.marks, st.on_dark_bg, raw, &mut blk.runs);
+        push_ws_text(st.white_space, &st.marks, st.on_dark_bg, None, raw, &mut blk.runs);
     }
 
     fn push_text_into_cell(&mut self, st: &Inherited, raw: &str) {
         let cell = self.cell_buf.as_mut().unwrap();
-        push_ws_text(st.white_space, &st.marks, st.on_dark_bg, raw, &mut cell.parts);
+        push_ws_text(st.white_space, &st.marks, st.on_dark_bg, st.cell_bg, raw, &mut cell.parts);
     }
 
     fn push_br(&mut self) {
@@ -2112,20 +2353,35 @@ impl<'a> Emitter<'a> {
                 if let Some(s) = decls.strike { st.marks.strike = s; }
             }
         }
-        if !is_blockquote && !is_mdmail_link && !(self.excel && (is_td || is_th)) {
+        if !is_blockquote && !is_mdmail_link {
             if let Some(c) = decls.color { st.marks.color = filter_text_color(c); }
         }
-        // Only inline elements' backgrounds become highlights; block/cell/code-pill backgrounds
-        // belong to the page or editor layout. Track whether a dropped block/cell background is
-        // dark so pale text colours meant for dark themes are also dropped.
-        if is_block_tag(tag) {
+        // Table rows and cells keep their non-white/non-transparent background colour as part of
+        // the cell look, except a dark-neutral `tr` background on a non-Excel paste (dark-mode web
+        // tables like GitHub READMEs put the page's dark theme on each `tr`). Other block
+        // backgrounds (including `table`) belong to the page layout and set `on_dark_bg`.
+        if self.table_depth == 1 && (tag == "tr" || is_td || is_th) {
+            let bg = decls.bg_color.or_else(|| attr_val(attrs, "bgcolor").and_then(parse_css_color));
+            if let Some(bg) = bg {
+                let kept = filter_bg_color(bg);
+                if tag == "tr" && !self.excel && kept.is_some_and(is_dark_neutral) {
+                    st.cell_bg = None;
+                    st.on_dark_bg = true;
+                } else {
+                    st.cell_bg = kept;
+                    if st.cell_bg.is_some() || is_dark_bg_color(bg) == Some(false) {
+                        st.on_dark_bg = false;
+                    }
+                }
+            }
+        } else if is_block_tag(tag) {
             if let Some(dark) = decls.bg_color.and_then(is_dark_bg_color) {
                 st.on_dark_bg = dark;
             }
         } else if !is_code_tag {
             if let Some(bg) = decls.bg_color { st.marks.highlight = filter_bg_color(bg); }
         }
-        if !is_heading && !is_code_tag && !is_blockquote && tag != "pre" && !(self.excel && (is_td || is_th)) {
+        if !is_heading && !is_code_tag && !is_blockquote && tag != "pre" {
             if let Some(sz) = decls.font_size {
                 let px = match sz {
                     CssSize::Px(p) => p,
@@ -2133,7 +2389,7 @@ impl<'a> Emitter<'a> {
                     CssSize::Rem(r) => 14.0 * r,
                     CssSize::Percent(p) => st.font_px * (p / 100.0),
                 };
-                st.font_px = px.clamp(6.0, 72.0);
+                st.font_px = px.clamp(6.0, 48.0);
                 st.marks.size = filter_font_size(st.font_px);
             }
         }
@@ -2260,7 +2516,10 @@ impl<'a> Emitter<'a> {
                     self.out.push_str(if cell.header { "<th" } else { "<td" });
                     if cell.colspan > 1 { self.out.push_str(&format!(" colspan=\"{}\"", cell.colspan)); }
                     if cell.rowspan > 1 { self.out.push_str(&format!(" rowspan=\"{}\"", cell.rowspan)); }
-                    write_align_attr(cell.align, &mut self.out);
+                    if cell.width > 0 && cell.colspan == 1 {
+                        self.out.push_str(&format!(" width=\"{}\"", cell.width));
+                    }
+                    write_cell_style(&cell, &mut self.out);
                     self.out.push('>');
                     write_parts(&cell.parts, &mut self.out);
                     self.out.push_str(if cell.header { "</th>" } else { "</td>" });
@@ -2395,7 +2654,7 @@ impl<'a> Emitter<'a> {
                         if self.cur_block.as_ref().is_some_and(OpenBlock::has_content) { self.li_need_br = true; }
                         if let Some(p) = prefix {
                             if let Some(blk) = &mut self.cur_block {
-                                push_part_text(&mut blk.runs, &st.marks, &p, st.on_dark_bg);
+                                push_part_text(&mut blk.runs, &st.marks, &p, st.on_dark_bg, None);
                             }
                         }
                     } else {
@@ -2608,6 +2867,10 @@ impl<'a> Emitter<'a> {
                             self.discard_empty_li();
                             self.flush_block();
                             self.close_lists();
+                            self.table_cols_emitted = 0;
+                            self.table_width_px = decls.width.and_then(|w| resolve_width_px(w, 680.0))
+                                .or_else(|| attr_val(attrs, "width").and_then(|v| parse_html_width_px(v, 680.0)))
+                                .map(f32::from).unwrap_or(680.0);
                             let (captions, rest): (Vec<_>, Vec<_>) = children.into_iter().partition(|&c| {
                                 matches!(&self.nodes[c].data, NodeData::Element { name, .. } if &*name.local == "caption")
                             });
@@ -2629,6 +2892,29 @@ impl<'a> Emitter<'a> {
                             self.styles.push(st);
                             work.push(Step::Leave(LeaveAction::EndTable));
                             for child in children.into_iter().rev() { work.push(Step::Enter(child)); }
+                        }
+                    }
+                    "colgroup" => {
+                        if self.table_depth == 1 {
+                            self.styles.push(st);
+                            work.push(Step::Leave(LeaveAction::PopStyle));
+                            for child in visible_children(self.nodes, id).into_iter().rev() {
+                                work.push(Step::Enter(child));
+                            }
+                        }
+                    }
+                    "col" => {
+                        if self.table_depth == 1 && self.table_cols_emitted < 512 {
+                            let span = attr_val(attrs, "span").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1)
+                                .clamp(1, 512 - self.table_cols_emitted);
+                            let w = decls.width.and_then(|w| resolve_width_px(w, self.table_width_px))
+                                .or_else(|| attr_val(attrs, "width").and_then(|v| parse_html_width_px(v, self.table_width_px)))
+                                .unwrap_or(0);
+                            for _ in 0..span {
+                                if w > 0 { self.out.push_str(&format!("<col width=\"{w}\">")); }
+                                else { self.out.push_str("<col>"); }
+                            }
+                            self.table_cols_emitted += span;
                         }
                     }
                     "thead" | "tbody" | "tfoot" => {
@@ -2656,7 +2942,18 @@ impl<'a> Emitter<'a> {
                             let header = tag == "th";
                             let colspan = attr_val(attrs, "colspan").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(1).clamp(1, 64);
                             let rowspan = attr_val(attrs, "rowspan").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(1).clamp(1, 64);
-                            self.cell_buf = Some(CellBuf { header, colspan, rowspan, align: st.align, parts: Vec::new(), pending_prefix: None });
+                            let width = if colspan == 1 {
+                                decls.width.and_then(|w| resolve_width_px(w, self.table_width_px))
+                                    .or_else(|| attr_val(attrs, "width").and_then(|v| parse_html_width_px(v, self.table_width_px)))
+                                    .unwrap_or(0)
+                            } else { 0 };
+                            let borders = resolve_borders(&decls.borders, self.excel);
+                            let color = finalize_marks(RunMarks { color: st.marks.color, ..Default::default() }, st.on_dark_bg, st.cell_bg).color;
+                            self.cell_buf = Some(CellBuf {
+                                header, colspan, rowspan, align: st.align, width, bg: st.cell_bg, borders,
+                                color, bold: !header && st.marks.bold, italic: st.marks.italic, size: st.marks.size,
+                                parts: Vec::new(), pending_prefix: None,
+                            });
                             self.cell_need_br = false;
                             self.styles.push(st);
                             work.push(Step::Leave(LeaveAction::EndCell));
@@ -2796,23 +3093,85 @@ impl<'a> Emitter<'a> {
     }
 }
 
-fn push_part_text(runs: &mut Vec<BlockPart>, marks: &RunMarks, text: &str, on_dark_bg: bool) {
+fn write_cell_style(cell: &CellBuf, out: &mut String) {
+    let mut style = String::new();
+    if cell.align != Align::Left {
+        style.push_str("text-align:");
+        style.push_str(cell.align.css());
+        style.push(';');
+    }
+    if let Some((r, g, b)) = cell.bg {
+        style.push_str(&format!("background-color:#{r:02x}{g:02x}{b:02x};"));
+    }
+    if let Some(borders) = cell.borders {
+        write_borders_css(&borders, &mut style);
+    }
+    let text_parts = || cell.parts.iter().filter_map(|p| match p {
+        BlockPart::Text(m, s) if !s.is_empty() => Some(m),
+        _ => None,
+    });
+    let empty = text_parts().next().is_none();
+    if let Some(c) = cell.color {
+        if empty || text_parts().all(|m| m.color == Some(c)) {
+            style.push_str(&format!("color:#{:02x}{:02x}{:02x};", c.0, c.1, c.2));
+        }
+    }
+    if cell.bold && (empty || text_parts().all(|m| m.bold)) {
+        style.push_str("font-weight:700;");
+    }
+    if cell.italic && (empty || text_parts().all(|m| m.italic)) {
+        style.push_str("font-style:italic;");
+    }
+    if let Some(sz) = cell.size {
+        if empty || text_parts().all(|m| m.size == Some(sz)) {
+            style.push_str(&format!("font-size:{sz}px;"));
+        }
+    }
+    if !style.is_empty() {
+        out.push_str(" style=\"");
+        out.push_str(&style);
+        out.push('"');
+    }
+}
+
+pub(crate) fn write_borders_css(borders: &[Option<Border>; 4], out: &mut String) {
+    if borders[0] == borders[1] && borders[1] == borders[2] && borders[2] == borders[3] {
+        match borders[0] {
+            None => out.push_str("border:none;"),
+            Some(Border { width, color: [r, g, b] }) => {
+                out.push_str(&format!("border:{width}px solid #{r:02x}{g:02x}{b:02x};"));
+            }
+        }
+        return;
+    }
+    const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+    for (side, border) in SIDES.into_iter().zip(borders) {
+        match border {
+            None => out.push_str(&format!("border-{side}:none;")),
+            Some(Border { width, color: [r, g, b] }) => {
+                out.push_str(&format!("border-{side}:{width}px solid #{r:02x}{g:02x}{b:02x};"));
+            }
+        }
+    }
+}
+
+fn push_part_text(runs: &mut Vec<BlockPart>, marks: &RunMarks, text: &str, on_dark_bg: bool, cell_bg: Option<(u8, u8, u8)>) {
     if text.is_empty() { return; }
-    let marks = finalize_marks(marks.clone(), on_dark_bg);
+    let marks = finalize_marks(marks.clone(), on_dark_bg, cell_bg);
     if let Some(BlockPart::Text(prev, s)) = runs.last_mut() {
         if *prev == marks { s.push_str(text); return; }
     }
     runs.push(BlockPart::Text(marks, text.to_string()));
 }
 
-fn push_ws_text(ws: WhiteSpace, marks: &RunMarks, on_dark_bg: bool, raw: &str, runs: &mut Vec<BlockPart>) {
+fn push_ws_text(ws: WhiteSpace, marks: &RunMarks, on_dark_bg: bool, cell_bg: Option<(u8, u8, u8)>, raw: &str, runs: &mut Vec<BlockPart>) {
     match ws {
         WhiteSpace::Normal => {
             if raw.contains('\r') || raw.contains('\n') {
                 let s = raw.replace("\r\n", " ").replace(['\r', '\n'], " ");
-                push_part_text(runs, marks, &s, on_dark_bg);
+                push_part_text(runs, marks, &s, on_dark_bg, cell_bg);
             } else {
-                push_part_text(runs, marks, raw, on_dark_bg);
+                push_part_text(runs, marks, raw, on_dark_bg, cell_bg);
             }
         }
         WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine => {
@@ -2821,7 +3180,7 @@ fn push_ws_text(ws: WhiteSpace, marks: &RunMarks, on_dark_bg: bool, raw: &str, r
             for line in norm.split('\n') {
                 if !first { runs.push(BlockPart::Br); }
                 first = false;
-                if !line.is_empty() { push_part_text(runs, marks, line, on_dark_bg); }
+                if !line.is_empty() { push_part_text(runs, marks, line, on_dark_bg, cell_bg); }
             }
         }
     }
@@ -3294,7 +3653,8 @@ second</code></p>
              <span style="background-color:#fef08a">Yellow</span></p>"#;
         let blocks = import_cleaned(html);
         let hdr = blocks.iter().find(|b| b.text() == "Header").unwrap();
-        assert_eq!(hdr.runs[0].marks.color, None, "white on dropped dark th must be dropped");
+        assert_eq!(hdr.kind.cell_look().and_then(|l| l.bg), Some([0x1f, 0x29, 0x37]), "dark th keeps its background");
+        assert_eq!(hdr.runs[0].marks.color.as_deref(), Some("#ffffff"), "white on kept dark th stays readable");
         assert_eq!(hdr.runs[0].marks.highlight, None);
         let dark = blocks.iter().find(|b| b.text() == "Dark page").unwrap();
         assert_eq!(dark.runs[0].marks.color, None, "light neutral on dropped dark div must be dropped");
@@ -3726,7 +4086,8 @@ second</code></p>
         let nb = import_cleaned(nested);
         assert_eq!(nb[0].runs[0].marks.color.as_deref(), Some("#ffc000"), "light inner block restores gold");
         let pale_cell = nb.iter().find(|b| b.text() == "Pale").unwrap();
-        assert_eq!(pale_cell.runs[0].marks.color, None, "pale text on dark #1F3864 cell dropped");
+        assert_eq!(pale_cell.kind.cell_look().and_then(|l| l.bg), Some([0x1f, 0x38, 0x64]), "dark cell keeps its bg");
+        assert_eq!(pale_cell.runs[0].marks.color.as_deref(), Some("#9cdcfe"), "pale text on kept dark #1F3864 cell stays");
         let gold_cell = nb.iter().find(|b| b.text() == "GoldCell").unwrap();
         assert_eq!(gold_cell.runs[0].marks.color.as_deref(), Some("#ffc000"), "gold on light #D9E2F3 cell stays");
     }
@@ -3848,5 +4209,169 @@ second</code></p>
             assert_eq!(b[0].kind, Kind::Heading(2), "{sample}");
             assert_eq!(b[0].text(), "Title", "{sample}");
         }
+    }
+
+    #[test]
+    fn excel_class_styles_widths_borders_named_colors_and_gridlines() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let head = r#"<head><style><!--table {mso-displayed-decimal-separator:"\.";}
+        td { color: black; font-size: 11.0pt; font-weight: 400; border: none; }
+        .xl65 { background: #4472C4; color: white; font-weight: 700; font-style: italic; font-size: 16pt; border-bottom: 1.5pt solid rgb(0 0 0); text-align: center; }
+        .xl66 { background-color: yellow; color: crimson; border: .5pt solid cornflowerblue; border-left: none; }
+        .xl67 { border-top: 2pt solid rgb(0 128 0); border-bottom: 6px solid navy; position: fixed; }
+        --></style></head>"#;
+        let frag = r#"<col width=120 style='width:90pt'>
+        <col width=64 span=2 style='width:48pt'>
+        <tr><td class=xl65>Item</td><td class=xl65>Qty</td><td class=xl65>Total</td></tr>
+        <tr><td class=xl66>Apples</td><td class=xl67 align=right>3</td><td>Plain</td></tr>"#;
+        let cf = make_cf_html(head, frag);
+        let (cleaned, excel) = clean_for_import(&cf);
+        assert!(excel);
+        assert!(!cleaned.contains("position:fixed") && !cleaned.contains("xl65"), "{cleaned}");
+        let b = html::import(&cleaned);
+        assert_eq!(b.len(), 6);
+        // <col> widths with span=2 apply to every row
+        assert_eq!(b.iter().map(|x| x.kind.cell_width()).collect::<Vec<_>>(), [120, 64, 64, 120, 64, 64]);
+        // .xl65 header cell
+        let l0 = b[0].kind.cell_look().expect("xl65 look");
+        assert_eq!(l0.bg, Some([0x44, 0x72, 0xc4]));
+        assert_eq!(l0.color, Some([255, 255, 255]));
+        assert!(l0.bold && l0.italic && l0.size == Some(21));
+        assert_eq!(b[0].align, Align::Center);
+        assert_eq!(l0.borders, Some([None, None, Some(Border { width: 2, color: [0, 0, 0] }), None]));
+        assert!(b[0].runs[0].marks.bold && b[0].runs[0].marks.italic);
+        assert_eq!(b[0].runs[0].marks.color.as_deref(), Some("#ffffff"));
+        assert_eq!(b[0].runs[0].marks.size, Some(21));
+        // .xl66 named colours + .5pt->1px + border-left:none
+        let l3 = b[3].kind.cell_look().expect("xl66 look");
+        assert_eq!(l3.bg, Some([255, 255, 0]));
+        assert_eq!(l3.color, Some([0xdc, 0x14, 0x3c]));
+        let cb = Some(Border { width: 1, color: [0x64, 0x95, 0xed] });
+        assert_eq!(l3.borders, Some([cb, cb, cb, None]));
+        // .xl67 clamped 6px->3px + rgb(0 128 0)
+        let l4 = b[4].kind.cell_look().expect("xl67 look");
+        assert_eq!(l4.borders, Some([
+            Some(Border { width: 3, color: [0, 128, 0] }),
+            None,
+            Some(Border { width: 3, color: [0, 0, 128] }),
+            None,
+        ]));
+        assert_eq!(b[4].align, Align::Right);
+        // Plain Excel cell: gridlines are NOT borders, body black & 11pt are not a look
+        let l5 = b[5].kind.cell_look().expect("borderless Excel cell");
+        assert_eq!(l5.borders, Some([None; 4]));
+        assert_eq!(l5.bg, None);
+        assert_eq!(l5.color, None);
+        assert_eq!(l5.size, None);
+        assert!(b[5].runs[0].marks.is_plain());
+    }
+
+    #[test]
+    fn word_and_web_tables_keep_cell_looks_and_drop_plain_defaults() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        // Word-shaped table with cell widths, colspan=2 row, dark navy header and light blue zebra row
+        let word = r#"<table class=MsoTableGrid style="border-collapse:collapse;border:none">
+        <tr>
+          <td width=160 style="width:120pt;border:solid windowtext 1.0pt;background:#1F3864"><p><b><span style="color:white">Item</span></b></p></td>
+          <td width=90 style="width:67.5pt;border:solid windowtext 1.0pt;border-left:none;background:#1F3864"><p><b><span style="color:white">Qty</span></b></p></td>
+        </tr>
+        <tr>
+          <td width=160 style="width:120pt;border:solid windowtext 1.0pt;border-top:none;background:#D9E2F3"><p><span style="color:black">Pears</span></p></td>
+          <td width=90 style="width:67.5pt;border-top:none;border-left:none;border-bottom:solid windowtext 1.0pt;border-right:solid windowtext 1.0pt;background:#D9E2F3"><p>5</p></td>
+        </tr>
+        <tr><td width=250 colspan=2 style="width:187.5pt;border:solid windowtext 1.0pt;border-top:none"><p>Total</p></td></tr>
+        </table>"#;
+        let wb = import_cleaned(word);
+        assert_eq!(wb[0].kind.cell_width(), 160);
+        assert_eq!(wb[1].kind.cell_width(), 90);
+        assert_eq!(wb[0].kind.cell_look().and_then(|l| l.bg), Some([0x1f, 0x38, 0x64]));
+        assert_eq!(wb[0].runs[0].marks.color.as_deref(), Some("#ffffff"));
+        let blk = Some(Border { width: 1, color: [0, 0, 0] });
+        assert_eq!(wb[1].kind.cell_look().and_then(|l| l.borders), Some([blk, blk, blk, None]));
+        assert_eq!(wb[2].kind.cell_look().and_then(|l| l.bg), Some([0xd9, 0xe2, 0xf3]));
+        assert_eq!(wb[2].runs[0].marks.color, None, "ordinary black text is not a look");
+
+        // Web page table: white / transparent backgrounds and ordinary dark text are NOT a look
+        let web = r#"<table>
+        <tr style="background-color:#ffffff;color:#111111"><td style="background:transparent">Plain</td><td>Normal</td></tr>
+        <tr style="background-color:#eef2ff"><td>Striped</td><td>Row</td></tr>
+        </table>"#;
+        let pb = import_cleaned(web);
+        assert_eq!(pb[0].kind.cell_look(), None);
+        assert_eq!(pb[1].kind.cell_look(), None);
+        assert_eq!(pb[2].kind.cell_look().and_then(|l| l.bg), Some([0xee, 0xf2, 0xff]));
+        assert_eq!(pb[3].kind.cell_look().and_then(|l| l.bg), Some([0xee, 0xf2, 0xff]));
+    }
+
+    #[test]
+    fn two_thousand_row_excel_paste_stays_fast() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let rows = 2000usize;
+        let cols = 50usize;
+        let head = "<head><style><!--td{border:none;}.xl65{background:#4472C4;color:white;font-weight:700;}.xl66{border-bottom:.5pt solid #d9d9d9;}--></style></head>";
+        let mut frag = String::with_capacity(rows * cols * 24 + 2048);
+        frag.push_str("<col width=80 span=50>");
+        for r in 0..rows {
+            frag.push_str("<tr>");
+            let cls = if r == 0 { " class=xl65" } else { " class=xl66" };
+            for c in 0..cols {
+                frag.push_str("<td");
+                frag.push_str(cls);
+                frag.push('>');
+                frag.push_str(if c == 0 { "A" } else { "1" });
+                frag.push_str("</td>");
+            }
+            frag.push_str("</tr>");
+        }
+        let cf = make_cf_html(head, &frag);
+        let t0 = std::time::Instant::now();
+        let (cleaned, excel) = clean_for_import(&cf);
+        let blocks = html::import(&cleaned);
+        assert!(excel);
+        assert_eq!(blocks.len(), rows * cols);
+        assert_eq!(blocks[0].kind.cell_width(), 80);
+        assert_eq!(blocks[0].kind.cell_look().and_then(|l| l.bg), Some([0x44, 0x72, 0xc4]));
+        assert_eq!(blocks[cols].kind.cell_look().and_then(|l| l.borders), Some([None, None, Some(Border { width: 1, color: [0xd9, 0xd9, 0xd9] }), None]));
+        assert!(t0.elapsed().as_secs() < 5, "2000x50 Excel paste took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn github_dark_mode_table_drops_row_bg_and_pale_text() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let gh = r#"<table style="background-color:#0d1117;color:#f0f6fc">
+            <thead><tr style="background-color:#0d1117;color:#e6edf3"><th>Name</th><th>Status</th></tr></thead>
+            <tbody>
+                <tr style="background-color:#151b23;color:#f0f6fc"><td>Alpha</td><td><span style="color:#f0f6fc">OK</span></td></tr>
+                <tr style="background-color:rgb(13, 17, 23);color:#f0f6fc"><td>Beta</td><td><span style="color:#9cdcfe">Info</span></td></tr>
+                <tr style="background-color:#1F3864;color:#ffffff"><td>Navy</td><td>Kept</td></tr>
+            </tbody>
+        </table>"#;
+        let blocks = import_cleaned(gh);
+        for text in ["Name", "Status", "Alpha", "OK", "Beta", "Info"] {
+            let cell = blocks.iter().find(|b| b.text() == text).unwrap();
+            assert_eq!(cell.kind.cell_look().and_then(|l| l.bg), None, "{text} should drop dark-neutral tr/table bg");
+            assert_eq!(cell.runs[0].marks.color, None, "{text} should drop pale text on dropped dark-neutral tr bg");
+        }
+        // Non-neutral navy row (e.g. Word-style accent) still keeps its background and white text
+        let navy = blocks.iter().find(|b| b.text() == "Navy").unwrap();
+        assert_eq!(navy.kind.cell_look().and_then(|l| l.bg), Some([0x1f, 0x38, 0x64]));
+        assert_eq!(navy.runs[0].marks.color.as_deref(), Some("#ffffff"));
+    }
+
+    #[test]
+    fn col_span_cap_limits_emitted_cols_to_512_per_table() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let many_cols = "<col width=80 span=256>".repeat(20);
+        let html = format!(
+            "<table>{many_cols}<tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table>\
+             <table><col width=120><col width=90><tr><td>E</td><td>F</td></tr><tr><td>G</td><td>H</td></tr></table>"
+        );
+        let (cleaned, _) = clean_for_import(&html);
+        // First table caps at 512 <col> tags; second table resets its counter and keeps both columns
+        assert_eq!(cleaned.matches("<col ").count(), 514, "{}", cleaned.matches("<col ").count());
+        let blocks = html::import(&cleaned);
+        let e = blocks.iter().find(|b| b.text() == "E").unwrap();
+        let f = blocks.iter().find(|b| b.text() == "F").unwrap();
+        assert_eq!((e.kind.cell_width(), f.kind.cell_width()), (120, 90));
     }
 }

@@ -852,7 +852,7 @@ impl Editor {
         }
         let t = self.doc.new_table_id();
         let mut cells = vec![];
-        for r in 0..rows { for c in 0..cols { cells.push(Block::new(Kind::Cell { table: t, row: r, col: c, header: r == 0 })); } }
+        for r in 0..rows { for c in 0..cols { cells.push(Block::new(Kind::cell(t, r, c, r == 0))); } }
         let n = cells.len();
         for (k, c) in cells.into_iter().enumerate() { self.doc.blocks.insert(at + k, c); }
         if at + n >= self.doc.blocks.len() || self.doc.blocks[at + n].kind.is_atomic() { self.doc.blocks.insert(at + n, Block::new(Kind::Para)); }
@@ -879,18 +879,63 @@ impl Editor {
         self.checkpoint(EditKind::Other);
         let mut grid = self.doc.table_grid(&r);
         let cols = grid.first().map(|x| x.len()).unwrap_or(0);
-        let blank = || Block::new(Kind::Cell { table: 0, row: 0, col: 0, header: false });
+        let col_widths: Vec<u16> = (0..cols).map(|c| {
+            grid.iter().find_map(|rw| rw.get(c).map(|b| b.kind.cell_width()).filter(|&w| w > 0)).unwrap_or(0)
+        }).collect();
+        let has_widths = col_widths.iter().any(|&w| w > 0);
+        let border_only = |src: &Block| {
+            let borders = src.kind.cell_look().and_then(|l| l.borders)?;
+            Some(std::sync::Arc::new(CellLook { borders: Some(borders), ..CellLook::default() }))
+        };
+        let blank_from = |w: u16, header: bool, src: Option<&Block>| Block::new(Kind::Cell {
+            table: 0, row: 0, col: 0, header, width: w, look: src.and_then(border_only),
+        });
+        let row_is_header = |rw: &[Block]| rw.first().is_some_and(|b| matches!(b.kind, Kind::Cell { header: true, .. }));
+        // Take a new row's borders from a body row when inserting relative to row 0 or a header
+        // row, so a header's thick bottom border does not repeat on inserted body rows.
+        let border_row = if row == 0 || grid.get(row as usize).is_some_and(|rw| row_is_header(rw)) {
+            grid.iter().enumerate()
+                .find(|&(ri, rw)| ri != row as usize && !row_is_header(rw))
+                .map(|(ri, _)| ri)
+                .unwrap_or(row as usize)
+        } else {
+            row as usize
+        };
         let (mut nr, mut nc) = (row, col);
         match op {
-            "row-above" => { grid.insert(row as usize, vec![blank(); cols]); }
-            "row-below" => { grid.insert(row as usize + 1, vec![blank(); cols]); nr += 1; }
-            "col-left" => { for (ri, rw) in grid.iter_mut().enumerate() { let mut c = blank(); if ri == 0 && matches!(rw[0].kind, Kind::Cell { header: true, .. }) { c.kind = Kind::Cell { table: 0, row: 0, col: 0, header: true }; } rw.insert(col as usize, c); } }
-            "col-right" => { for (ri, rw) in grid.iter_mut().enumerate() { let mut c = blank(); if ri == 0 && matches!(rw[0].kind, Kind::Cell { header: true, .. }) { c.kind = Kind::Cell { table: 0, row: 0, col: 0, header: true }; } rw.insert(col as usize + 1, c); } nc += 1; }
+            "row-above" => {
+                let new_row = (0..cols).map(|c| blank_from(col_widths[c], false, grid.get(border_row).and_then(|rw| rw.get(c)))).collect();
+                grid.insert(row as usize, new_row);
+            }
+            "row-below" => {
+                let new_row = (0..cols).map(|c| blank_from(col_widths[c], false, grid.get(border_row).and_then(|rw| rw.get(c)))).collect();
+                grid.insert(row as usize + 1, new_row);
+                nr += 1;
+            }
+            "col-left" => {
+                let w = if has_widths { col_widths.get(col as usize).copied().filter(|&w| w > 0).unwrap_or(80) } else { 0 };
+                for (ri, rw) in grid.iter_mut().enumerate() {
+                    let hdr = ri == 0 && matches!(rw[0].kind, Kind::Cell { header: true, .. });
+                    let c = blank_from(w, hdr, rw.get(col as usize));
+                    rw.insert(col as usize, c);
+                }
+            }
+            "col-right" => {
+                let w = if has_widths { col_widths.get(col as usize).copied().filter(|&w| w > 0).unwrap_or(80) } else { 0 };
+                for (ri, rw) in grid.iter_mut().enumerate() {
+                    let hdr = ri == 0 && matches!(rw[0].kind, Kind::Cell { header: true, .. });
+                    let c = blank_from(w, hdr, rw.get(col as usize));
+                    rw.insert(col as usize + 1, c);
+                }
+                nc += 1;
+            }
             "del-row" => { grid.remove(row as usize); nr = nr.min(grid.len().saturating_sub(1) as u32); }
             "del-col" => { for rw in grid.iter_mut() { rw.remove(col as usize); } nc = nc.min(cols.saturating_sub(2) as u32); }
             "header" => {
                 let on = !matches!(grid[0][0].kind, Kind::Cell { header: true, .. });
-                for c in grid[0].iter_mut() { c.kind = Kind::Cell { table: 0, row: 0, col: 0, header: on }; }
+                for c in grid[0].iter_mut() {
+                    if let Kind::Cell { header, .. } = &mut c.kind { *header = on; }
+                }
             }
             "del-table" => { grid.clear(); }
             _ => return false,
@@ -1035,7 +1080,7 @@ mod tests {
 
     #[test]
     fn a_tables_lines_are_kept_and_a_one_cell_tables_text_is_only_text() {
-        let cell = |table, text: &str| Block::with_text(Kind::Cell { table, row: 0, col: 0, header: false }, text, Marks::default());
+        let cell = |table, text: &str| Block::with_text(Kind::cell(table, 0, 0, false), text, Marks::default());
         // two tables in a row, and one first: each gets a line above it
         let mut doc = Doc { blocks: vec![cell(0, "a"), cell(1, "b")] };
         doc.fix();
@@ -1053,6 +1098,58 @@ mod tests {
         e.edit_text(sel, "1\n2", EditKind::Other);
         assert_eq!(e.doc.blocks[1].text(), "x1\n2");
         assert_eq!(e.doc.blocks.iter().filter(|b| b.kind.is_cell()).count(), 2);
+    }
+
+    #[test]
+    fn styled_table_keeps_widths_and_looks_through_typing_undo_and_row_col_edits() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let (cleaned, _) = crate::rte::paste::clean_for_import(
+            "<html><head><style><!--\
+            td { border:none; }\
+            .h { background:#4472C4; color:white; font-weight:700; border-bottom:1.5pt solid black; }\
+            .e { background:#FFF2CC; color:#C00000; font-style:italic; }\
+            --></style></head><body><table><!--StartFragment-->\
+            <col width=140><col width=70>\
+            <tr><td class=h>Item</td><td class=h>Qty</td></tr>\
+            <tr><td class=e></td><td>3</td></tr>\
+            <!--EndFragment--></table></body></html>"
+        );
+        let mut e = Editor::new(Doc { blocks: crate::rte::html::import(&cleaned) });
+        let first = e.doc.blocks.iter().position(|b| b.kind.is_cell()).unwrap();
+        let orig = e.doc.clone();
+        // typing into an empty styled cell keeps its look and inherits italic + red
+        e.set_caret(Pos::new(first + 2, 0));
+        e.insert_text("Apples");
+        assert_eq!(e.doc.blocks[first + 2].text(), "Apples");
+        assert!(e.doc.blocks[first + 2].runs[0].marks.italic);
+        assert_eq!(e.doc.blocks[first + 2].runs[0].marks.color.as_deref(), Some("#c00000"));
+        assert_eq!(e.doc.blocks[first + 2].kind.cell_look().and_then(|l| l.bg), Some([0xff, 0xf2, 0xcc]));
+        assert_eq!(e.doc.blocks[first + 2].kind.cell_width(), 140);
+        assert!(e.undo());
+        assert_eq!(e.doc, orig);
+
+        // row/column edits and header toggle preserve widths and looks, and undo restores them
+        e.set_caret(Pos::new(first, 0));
+        assert!(e.table_op("header"));
+        assert_eq!(e.doc.blocks[first].kind.cell_look().and_then(|l| l.bg), Some([0x44, 0x72, 0xc4]));
+        assert_eq!(e.doc.blocks[first].kind.cell_width(), 140);
+        assert!(e.table_op("row-below"));
+        // new row inherits column widths and the body row's borders (not the header's thick bottom border)
+        let r = e.doc.table_range(first).unwrap();
+        assert_eq!(e.doc.table_dims(&r), (3, 2));
+        assert_eq!(e.doc.blocks[first + 2].kind.cell_width(), 140);
+        assert_eq!(e.doc.blocks[first + 3].kind.cell_width(), 70);
+        assert_eq!(e.doc.blocks[first + 2].kind.cell_look().and_then(|l| l.borders), Some([None; 4]));
+        assert_eq!(e.doc.blocks[first + 4].kind.cell_look().and_then(|l| l.bg), Some([0xff, 0xf2, 0xcc]));
+        assert!(e.table_op("col-right"));
+        let r = e.doc.table_range(first).unwrap();
+        assert_eq!(e.doc.table_dims(&r), (3, 3));
+        assert_eq!(e.doc.blocks[first + 1].kind.cell_width(), 140);
+        assert_eq!(e.doc.blocks[first + 2].kind.cell_width(), 70);
+        assert!(e.table_op("del-col"));
+        assert!(e.table_op("del-row"));
+        assert!(e.undo() && e.undo() && e.undo() && e.undo() && e.undo());
+        assert_eq!(e.doc, orig);
     }
 
     #[test]
