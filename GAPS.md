@@ -122,17 +122,10 @@ planned, or delete it:
     the dark editor but is sent black on dark.
   - Not yet tried with real copies: a hidden Excel column (widths may move one column over), and whether
     Outlook takes a cell's style width (20 px narrower) over its `width` attribute.
-- **Cache avatars better.** mdmail already keeps sender pictures on disk for each account
-  (`src/avatars.rs`, `src/avatars/disk.rs`): photos and favicons for 14 days, brand logos (BIMI) and "no
-  picture" answers for 1 day, up to 32 MB. What still makes a known sender show initials first, from
-  reading the code (the owner sees the initials for a moment, 2026-12-20; how long is not measured):
-  - An expired picture is dropped and fetched again, and the start-up sweep deletes it, so initials show
-    until the new one arrives, or for as long as the PC is offline. Keep showing the old picture and
-    replace it in the background (a brand logo not past its certificate's end).
-  - After a restart each sender's sources are tried one after another (brand logo, Gravatar, favicon),
-    each on a worker thread, and the web sources wait until contacts have loaded. Remember which source
-    answered last, and read the disk cache before the first list is drawn.
-  - Junk, failed-DMARC and the remote content settings must still decide first, before any kept picture.
+- **Avatars: what is left** (kept pictures and remembered sources since 0.21.0, #166). Not tried in the
+  running app with a live account. Records changed in the last 3 s before quitting are not saved (a final save
+  on close would do). A brand logo's certificate end is an `Instant`, which does not advance while Linux is
+  suspended (store a `SystemTime`).
 
 ## Owner todos (2026-12-18)
 

@@ -5,12 +5,14 @@ GitHub release, its first line is the note Hub shows, and a release is refused w
 has no section here. Before tagging, rename "Unreleased" to the version and the date, for
 example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
-## Unreleased
+## 0.21.0 — 2026-12-21
 
-Tables pasted from Excel keep their column widths and cell looks, the filter under the pointer is readable again, and Save on the AI Assistant page stands right under its settings.
+Tables pasted from Excel keep their column widths and cell looks, known senders keep their picture, every AI connection can fetch its list of models, the filter under the pointer is readable again, and Save on the AI Assistant page stands right under its settings.
 
+- Mail: a known sender's picture keeps showing while mdmail checks for a newer one, also while the PC is offline, and after a restart it shows right away instead of the initials first. A picture nobody looked at for 60 days is removed, and a brand logo is never shown past its certificate's end.
 - Settings › Filters: pointing at a filter tints its box a little. It turned almost black in the light theme and almost white in the dark one, with its name unreadable.
 - Settings › AI Assistant: Save stands right under the last box, or under the list of connections when that is longer, instead of at the bottom of the window. It stays at the bottom only while the page is too long to show whole.
+- Settings › AI Assistant: every connection has Get models. OpenAI-compatible services, Anthropic and Claude on this computer list their models, and you pick one from the list. For an OpenAI-compatible service you choose which models appear in the assistant's menu. Until all your devices run 0.21.0, saving an assistant setting on a device still on 0.20.0 can drop the fetched lists and the models you added there.
 - Composer: tables pasted from Excel keep their column widths, cell colours, bold and italic text, text sizes, alignment and borders, through editing, undo, drafts and sending. Cells without borders show faint guide lines while you write; they are not sent. In dark mode the cells are shown so that you can read them, and the mail keeps Excel's colours.
 - Security: a specially made web address can no longer close mdmail (RUSTSEC-2026-0592, in a library mdmail uses).
 
