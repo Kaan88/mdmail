@@ -133,7 +133,7 @@ impl Shell {
         let clip = p.clip(row);
         let fill = if pal.dark { [0x33, 0x2a, 0x1c] } else { [0xff, 0xf7, 0xe6] };
         p.fill(row, fill);
-        p.fill(Rect::new(row.x, row.bottom() - 1.0, row.w, 1.0), states::mix(pal.warn, fill, 0.45));
+        p.fill(Rect::new(row.x, row.bottom() - 1.0, row.w, 1.0), mdshared_ui::gfx::mix(fill, pal.warn, 0.45));
         p.icon(states::WIFI_OFF, 14.0, row.x + 22.0, row.cy(), pal.warn);
         let x = row.x + 36.0;
         if self.conn.trying() {
