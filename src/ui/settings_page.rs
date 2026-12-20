@@ -4723,10 +4723,13 @@ impl Page {
             && !(self.tab_id() == settings::page::VACATION && vacation::draws_own_help(row))
     }
 
-    /// Where AI Assistant's form ends, when all of it shows; none while it has to scroll.
+    /// Where AI Assistant's form ends, when all of it shows; none while it has to scroll. Beside
+    /// the connections' list, the lower of the two (an empty form, or a list longer than it).
     fn ai_form_end(&mut self, p: &mut Painter, body: Rect) -> Option<f32> {
         self.form.layout(p, body);
         let end = (0..self.form.rows().len()).map(|i| self.form.rect_of_row(i).bottom()).fold(body.y, f32::max) + 1.0;
+        let list = if self.ai_split.wide && self.ai_view.tab == ai::Tab::Connections { self.ai_split.card.bottom() } else { 0.0 };
+        let end = end.max(list);
         (self.form.scroll() <= 0.0 && end <= body.bottom()).then_some(end)
     }
 

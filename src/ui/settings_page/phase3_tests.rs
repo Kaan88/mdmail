@@ -1259,7 +1259,8 @@ fn ai_assistants_save_is_right_under_a_form_that_fits() {
             assert!(!p.form.rows().is_empty(), "{tab:?}");
             super::window_tests::draw_in_window(&mut p, &mut gfx, 1280, h, false, &m);
             let (save, body) = (p.ai_save, p.form.body_rect());
-            let end = (0..p.form.rows().len()).map(|i| p.form.rect_of_row(i).bottom()).fold(0.0, f32::max);
+            let list = if p.ai_split.wide && tab == ai::Tab::Connections { p.ai_split.card.bottom() - 1.0 } else { 0.0 };
+            let end = (0..p.form.rows().len()).map(|i| p.form.rect_of_row(i).bottom()).fold(list, f32::max);
             assert!(save.w > 0.0 && p.window_rect(save).bottom() <= h as f32, "{tab:?} {h}: {save:?}");
             if end < body.bottom() {
                 under += 1;
@@ -1271,6 +1272,13 @@ fn ai_assistants_save_is_right_under_a_form_that_fits() {
         }
     }
     assert!(under > 0 && pinned > 0, "{under} {pinned}");
+    // no connection yet: the form is empty, Save stands under the list with its Add button
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::AI);
+    p.ai_saved = Some(crate::assistant::config::Settings::default());
+    p.ai_form = p.ai_saved.clone();
+    p.load();
+    super::window_tests::draw_in_window(&mut p, &mut gfx, 1280, 1000, false, &m);
+    assert!(p.ai_split.wide && p.ai_save.y >= p.ai_split.card.bottom(), "{:?} {:?}", p.ai_save, p.ai_split.card);
 }
 
 /// A filter under the pointer is only tinted: its box turned almost black on the light page.
