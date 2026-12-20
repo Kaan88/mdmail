@@ -2864,13 +2864,14 @@ mod tests {
         blocks.append(&mut table_blocks);
 
         let exported = crate::rte::html::export(&Doc { blocks });
-        // Also check Windows CF_HTML-wrapped mdmail copy and an exported table with explicit colspan/rowspan
+        // Also check Windows CF_HTML-wrapped, macOS arboard-wrapped, and merged-cell mdmail copies
         let cf_wrapped = format!("Version:1.0\r\nStartHTML:0000000097\r\nEndHTML:0000000097\r\nStartFragment:0000000097\r\nEndFragment:0000000097\r\n<html><body><!--StartFragment-->{exported}<!--EndFragment--></body></html>");
+        let macos_wrapped = format!("<html><head><meta charset=\"utf-8\"></head><body class=\"paste\">{exported}</body></html>");
         let merged_own = format!(
             "{}<table><tr><th>H1</th><th>H2</th></tr><tr><td colspan=\"2\">Wide</td></tr></table></div>",
             crate::rte::html::BODY_WRAPPER
         );
-        for sample in [exported.as_str(), cf_wrapped.as_str(), merged_own.as_str()] {
+        for sample in [exported.as_str(), cf_wrapped.as_str(), macos_wrapped.as_str(), merged_own.as_str()] {
             let (legacy_frag, legacy_excel) = crate::rte::clipboard_source(sample);
             let expected = finalize_clipboard_blocks(crate::rte::html::import(&legacy_frag), legacy_excel);
             let actual = clipboard_blocks(sample);
