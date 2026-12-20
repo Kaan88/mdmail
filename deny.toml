@@ -1,0 +1,8 @@
+# cargo-deny: known security problems in the crates mdmail and the Servo engine are built from
+# (.github/workflows/advisories.yml). An entry in `ignore` needs its reason beside it.
+[advisories]
+version = 2
+# a crate nobody looks after any more counts when mdmail itself names it, not deep in the tree
+unmaintained = "workspace"
+yanked = "warn"
+ignore = []

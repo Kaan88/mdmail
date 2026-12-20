@@ -5,6 +5,14 @@ GitHub release, its first line is the note Hub shows, and a release is refused w
 has no section here. Before tagging, rename "Unreleased" to the version and the date, for
 example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
+## Unreleased
+
+The filter under the pointer is readable again, and Save on the AI Assistant page stands right under its settings.
+
+- Settings › Filters: pointing at a filter tints its box a little. It turned almost black in the light theme, with its name unreadable.
+- Settings › AI Assistant: Save stands right under the last box instead of at the bottom of the window. It stays at the bottom only while the page is too long to show whole.
+- Security: a specially made web address can no longer close mdmail (RUSTSEC-2026-0592, in a library mdmail uses).
+
 ## 0.20.0 — 2026-12-20
 
 Replies go to the right person in shared mailboxes and when mail comes from one of your own addresses; guests get their invitation when you add a meeting to someone else's calendar; a long folder keeps loading after you empty the list; contact search looks at company, title, phone and address; and text pasted from Word, Google Docs and web pages keeps its formatting.

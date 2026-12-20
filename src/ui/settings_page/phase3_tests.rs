@@ -1239,6 +1239,58 @@ fn m04_ai_assistants_save_is_at_the_right_of_its_forms_column() {
     }
 }
 
+/// AI Assistant's Save stands right under its form's last box while the whole form shows (it stood
+/// at the window's bottom, far below a short form), and at the page's bottom once it scrolls.
+#[test]
+fn ai_assistants_save_is_right_under_a_form_that_fits() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
+    let m = super::window_tests::window_metrics("medium");
+    let (mut under, mut pinned) = (0, 0);
+    for h in [480u32, 700, 1000, 1400, 2400] {
+        for tab in [ai::Tab::Connections, ai::Tab::Assistant, ai::Tab::Memory] {
+            let mut p = super::tests::white_boxes_fixture_page(settings::page::AI);
+            let mut config = crate::assistant::config::Settings::default();
+            config.add_connection(crate::assistant::config::Kind::OpenAi, crate::assistant::config::CUSTOM).unwrap();
+            p.ai_saved = Some(config.clone());
+            p.ai_form = Some(config);
+            p.ai_view.tab = tab;
+            p.load();
+            assert!(!p.form.rows().is_empty(), "{tab:?}");
+            super::window_tests::draw_in_window(&mut p, &mut gfx, 1280, h, false, &m);
+            let (save, body) = (p.ai_save, p.form.body_rect());
+            let end = (0..p.form.rows().len()).map(|i| p.form.rect_of_row(i).bottom()).fold(0.0, f32::max);
+            assert!(save.w > 0.0 && p.window_rect(save).bottom() <= h as f32, "{tab:?} {h}: {save:?}");
+            if end < body.bottom() {
+                under += 1;
+                assert!((save.y - end - 9.0).abs() <= 1.0, "{tab:?} {h}: {save:?} after {end}");
+            } else {
+                pinned += 1;
+                assert!(save.y >= body.bottom(), "{tab:?} {h}: {save:?} under {body:?}");
+            }
+        }
+    }
+    assert!(under > 0 && pinned > 0, "{under} {pinned}");
+}
+
+/// A filter under the pointer is only tinted: its box turned almost black on the light page.
+#[test]
+fn a_hovered_filter_keeps_its_boxes_colour_but_for_a_tint() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
+    let m = super::window_tests::window_metrics("medium");
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::FILTERS);
+    super::window_tests::draw_in_window(&mut p, &mut gfx, 1280, 800, false, &m);
+    let row = p.rows.iter().position(|r| r.kind == "rule").and_then(|i| p.row_rect_of(i)).expect("a filter");
+    let at = (row.right() - 6.0, row.y + 6.0);
+    let spot = p.window_rect(Rect::new(at.0, at.1, 1.0, 1.0));
+    let rest = pixel(&super::window_tests::draw_in_window(&mut p, &mut gfx, 1280, 800, false, &m), spot.x, spot.y);
+    p.pointer_move(spot.x, spot.y);
+    let hot = pixel(&super::window_tests::draw_in_window(&mut p, &mut gfx, 1280, 800, false, &m), spot.x, spot.y);
+    assert_ne!(rest, hot, "the pointer shows");
+    assert!((0..3).all(|i| (i32::from(rest[i]) - i32::from(hot[i])).abs() < 16), "{rest:?} {hot:?}");
+}
+
 /// Phase 3 follow-up: a filter's name is read whole on a narrow card. In the smallest window at
 /// 200% text "Code review notices to Projects" was cut ("Code re…") where its line ended at the
 /// switch: a narrow card now puts its switch on its foot line with Edit and ⋯, and a name longer
