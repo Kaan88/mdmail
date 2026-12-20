@@ -13,7 +13,8 @@ How a fault is known: **run** = reproduced with a test; **code** = read in our c
 
 ## Part 1: easy switches
 
-Not started: waits for the owner's go, after 0.19.1. One pull request each, in this order. Sizes: S = a small change, M = a
+Owner's go (2026-12-20): all ten, at the same time as Excel tables and avatar caching, after the release
+that follows 0.19.1. One pull request each; this is the order to merge in. Sizes: S = a small change, M = a
 normal feature-sized pull request.
 
 | # | Change | Crate | What gets better | Size |

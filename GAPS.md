@@ -517,9 +517,15 @@ Bulwark's issues. Most serious first.
 - **To try:** an `.ics` time ending in `Z` on Stalwart 1.3.1 (`recurrence.rs:33` drops a `Z` left in `start`); a
   mail in a `position:absolute;top:0;bottom:0` box inside a conversation may be cut off (#2197,
   `src/mailview.rs:220`).
-- **Ideas from the same releases, owner to pick:** "Did you mean gmail.com?"; "You replied on ..." above a
-  message; event categories; a mark on private events; "this event is in the past, guests are not notified"; new
-  task from a right-click on a day; drag a message out as `.eml`; a reply marks the conversation's earlier mail read.
+- **Bulwark 1.24 plugin sections (found in the review of #162, S):** a filter save in mdmail drops a `require`
+  above the metadata and the section's `# END` line, so Bulwark no longer knows the section and the server may
+  refuse the script (`parse`, `external_blocks`, `src/sieve.rs`). Traced on our side only.
+- **Ideas from the same releases, picked by the owner (2026-12-20):** "Did you mean gmail.com?" for a misspelt
+  mail domain; "You replied on ..." above an answered message; drag a message out as `.eml` (may need `winit`
+  0.31, see `docs/CRATES-PLAN.md`); a reply marks the conversation's earlier unread mail read.
+- **Calendar ideas, for later with the other Bulwark items (owner, 2026-12-20):** show and edit event categories;
+  a mark on private events; "this event is in the past, guests are not notified"; new task from a right-click on
+  a day. The 68 others are in [docs/MISSING-FEATURES-2026-12.md](docs/MISSING-FEATURES-2026-12.md).
 
 ## Later (0.19.0 reviews, 2026-12-19)
 

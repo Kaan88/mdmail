@@ -4,7 +4,7 @@ These are the places where mdmail's message web view does not behave like the to
 content. They are the checks for the composition work (Windows: WebView2 composition controller
 in a DirectComposition tree; macOS: the WKWebView as a layer; Linux: WPE off-screen rendering or a
 Wayland subsurface). Run them on each OS in the demo build (`MDMAIL_PROFILE=<test profile>`
-`MDMAIL_AUTOMATION=1` `MDMAIL_DEMO=mockups-html`; on Windows `C:\Users\kaank\Desktop\mdmail-preview\mdmail-demo.cmd`).
+`MDMAIL_AUTOMATION=1` `MDMAIL_DEMO=mockups-html`; on Windows `C:\Users\<user>\Desktop\mdmail-preview\mdmail-demo.cmd`).
 
 How it works today (`src/ui/webview.rs`): the view is a child window placed every frame. When a
 popup covers it, the view is *parked* (moved off screen) and a captured still (`capture_child`,
