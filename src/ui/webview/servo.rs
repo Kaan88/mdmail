@@ -1562,6 +1562,30 @@ pub struct View {
     handle: u64,
     client: EngineClient,
     serial: Cell<u64>,
+    /// The view's width, height (device px) and scale.
+    size: Cell<(f32, f32, f32)>,
+    /// The buttons held in the page, and where each went down ([`held_point`]).
+    down: RefCell<Vec<(u32, (f32, f32))>>,
+}
+
+/// Where a pointer event of a button held in the page goes when the pointer has left the view
+/// (a scrollbar or a selection dragged past the edge): Servo drops a point outside the page, the
+/// button-up included, so it goes to the nearest point inside. A button-up there stays further
+/// from the press than Servo's click distance, so it is no click, as outside the view; that of a
+/// press called off ([`super::layer_input::AWAY`]) too, or Servo would hold the button on.
+/// (The click distance is 10 times the scale in CSS px, so the scale counts twice here.)
+fn held_point(at: (f32, f32), down: (f32, f32), (w, h, scale): (f32, f32, f32), up: bool) -> (f32, f32) {
+    if within(at, (w, h)) { return at; }
+    let (x, y) = (at.0.min(w - 1.0).max(0.0), at.1.min(h - 1.0).max(0.0));
+    let clear = (10.0 * scale + 2.0) * scale;
+    if up && (x - down.0).hypot(y - down.1) < clear {
+        return (if down.0 + clear < w { down.0 + clear } else { (down.0 - clear).max(0.0) }, y);
+    }
+    (x, y)
+}
+
+fn within(at: (f32, f32), (w, h): (f32, f32)) -> bool {
+    at.0 >= 0.0 && at.1 >= 0.0 && at.0 < w && at.1 < h
 }
 
 impl View {
@@ -1602,6 +1626,8 @@ impl View {
             handle,
             client,
             serial: Cell::new(0),
+            size: Cell::new((width as f32, height as f32, scale)),
+            down: RefCell::default(),
         }
     }
 
@@ -1638,6 +1664,7 @@ impl View {
     }
 
     pub fn resize(&self, width: u32, height: u32, scale: f32) {
+        self.size.set((width as f32, height as f32, scale));
         self.client.worker.send(Cmd::Resize {
             handle: self.handle,
             width,
@@ -1654,7 +1681,29 @@ impl View {
     /// One of the window's mouse events ([`mouse`]) at device px from the page's corner.
     pub fn mouse(&self, m: Mouse, at: (f32, f32), mods: u32) {
         match m {
-            Mouse::Pointer { kind, button } => self.pointer(kind, at, button, mods),
+            Mouse::Pointer { kind, button } => {
+                let mut down = self.down.borrow_mut();
+                let up = kind == abi::POINTER_UP;
+                let (w, h, _) = self.size.get();
+                let inside = within(at, (w, h));
+                // another button pressed outside during a drag is not the page's, nor its release
+                if kind == abi::POINTER_DOWN {
+                    if !inside && !down.is_empty() { return; }
+                    down.retain(|(b, _)| *b != button);
+                    down.push((button, at));
+                }
+                if up && !down.iter().any(|(b, _)| *b == button) { return; }
+                // a drag goes on outside the window: the page hears of the leave after it
+                if kind == abi::POINTER_LEAVE && !down.is_empty() { return; }
+                let held = down.iter().find(|(b, _)| !up || *b == button).map(|(_, p)| *p);
+                if up { down.retain(|(b, _)| *b != button); }
+                let to = held.map_or(at, |p| held_point(at, p, self.size.get(), up));
+                self.pointer(kind, to, button, mods);
+                // let go outside the view, the pointer is over nothing in it
+                if up && down.is_empty() && !inside {
+                    self.pointer(abi::POINTER_LEAVE, at, button, mods);
+                }
+            }
             Mouse::Wheel { dx, dy } => self.wheel((dx, dy), abi::WHEEL_PIXELS, at, mods),
         }
     }
@@ -1786,6 +1835,7 @@ pub(crate) fn spin_by_hand() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::webview::layer_input::{Btn, MouseKind};
     use std::sync::mpsc;
 
     #[test]
@@ -2512,7 +2562,6 @@ mod tests {
                 .clone();
             serde_json::from_str::<(f64, f64)>(&v).unwrap_or_else(|_| panic!("a position: {v}"))
         };
-        use crate::ui::webview::layer_input::MouseKind;
         tall.mouse(mouse(MouseKind::Move, 0, 1.0), (100.0, 100.0), 0);
         // one notch down (WebView2's wheel: negative scrolls down)
         tall.mouse(
@@ -2542,6 +2591,448 @@ mod tests {
         // with no input (Servo checked the shell's own observer before the message laid out)
         let (grew, posted) = grows_after_show(&crate::mailview::servo_shell_html(&nonce, false), &nonce);
         assert!(grew, "the growth is reported with no input: {posted:?}");
+
+        let shell = crate::mailview::servo_shell_html(&nonce, false);
+        copy_code_takes_a_click(&shell, &nonce);
+        a_wide_message_has_a_horizontal_bar(&shell, &nonce);
+        a_long_message_has_a_vertical_bar(&shell, &nonce);
+        for scale in [1.25, 1.5, 2.0] { bars_and_held_links_at(&shell, &nonce, scale); }
+    }
+
+    /// The reader's shell in a Servo view, as the window drives it. Points and pixels are CSS px.
+    struct Reader {
+        view: View,
+        scale: f32,
+        heard: Rc<RefCell<Vec<String>>>,
+        results: Rc<RefCell<HashMap<u64, String>>>,
+        token: Cell<u64>,
+        wobble: Cell<f32>,
+    }
+
+    impl Reader {
+        fn new(shell: &str, token: &str, (w, h): (u32, u32), scale: f32) -> Reader {
+            let heard: Rc<RefCell<Vec<String>>> = Rc::default();
+            let results: Rc<RefCell<HashMap<u64, String>>> = Rc::default();
+            let (he, re, t) = (heard.clone(), results.clone(), token.to_owned());
+            let px = |v: u32| (v as f32 * scale).round() as u32;
+            let view = View::new(px(w), px(h), scale, move |ev| match ev {
+                Event::Message(m) => if let Some(m) = m.strip_prefix(&t) { he.borrow_mut().push(m.to_owned()) },
+                Event::Script(n, v) => { re.borrow_mut().insert(n, v.to_owned()); }
+                _ => {}
+            }).unwrap();
+            view.load(shell);
+            let r = Reader { view, scale, heard, results, token: Cell::new(0), wobble: Cell::new(0.0) };
+            r.wait("shell");
+            r
+        }
+
+        fn said(&self, what: &str) -> bool { self.heard.borrow().iter().any(|m| m == what) }
+
+        fn began(&self, what: &str) -> bool { self.heard.borrow().iter().any(|m| m.starts_with(what)) }
+
+        fn wait(&self, what: &str) {
+            assert!(spin_until(Duration::from_secs(30), || self.began(what)), "{what}: {:?}", self.heard.borrow());
+        }
+
+        /// Shows a message with `body` on white.
+        fn show(&self, n: u32, body: &str) {
+            let html = if body.starts_with("<html") { format!("<!doctype html>{body}") } else {
+                format!("<!doctype html><html><body style=\"margin:0;background:#fff\">{body}</body></html>")
+            };
+            let (shown, _) = page(&html);
+            self.run(&format!("window.__bb.show({n},{},\"#ffffff\",{},[])", serde_json::Value::from(shown.as_ref()),
+                serde_json::Value::from(crate::mailview::mail_sandbox(false))));
+            self.wait(&format!("ready:{n}:"));
+            self.run(&format!("window.__bb.reveal({n},false)"));
+            self.wait(&format!("revealed:{n}"));
+        }
+
+        fn run(&self, js: &str) { self.view.script(js, 0); }
+
+        fn read<T: serde::de::DeserializeOwned>(&self, js: &str) -> T {
+            self.token.set(self.token.get() + 1);
+            let n = self.token.get();
+            self.view.script(js, n);
+            assert!(spin_until(Duration::from_secs(10), || self.results.borrow().contains_key(&n)), "{js}");
+            let v = self.results.borrow()[&n].clone();
+            serde_json::from_str(&v).unwrap_or_else(|_| panic!("{js}: {v}"))
+        }
+
+        /// How far the message is scrolled.
+        fn at(&self) -> (f64, f64) { self.read("[window.__bb.cur().contentWindow.scrollX,window.__bb.cur().contentWindow.scrollY]") }
+
+        /// The width the message is laid out in.
+        fn inner(&self) -> f64 { self.read("window.__bb.cur().contentWindow.innerWidth") }
+
+        fn mouse(&self, kind: MouseKind, data: u32, (x, y): (f32, f32)) {
+            self.view.mouse(mouse(kind, data, self.scale), (x * self.scale, y * self.scale), 0);
+            // (Servo puts a frame's later moves in the place of its first, before the button-up:
+            // a hand takes longer)
+            if matches!(kind, MouseKind::Up(_)) { idle(60); }
+        }
+
+        fn press(&self, at: (f32, f32)) {
+            self.mouse(MouseKind::Move, 0, at);
+            self.mouse(MouseKind::Down(Btn::Left), 0, at);
+            self.mouse(MouseKind::Up(Btn::Left), 0, at);
+        }
+
+        /// The held pointer moved to `to` until `there`. (A drag is many moves: the first may come
+        /// before the page is ready for them.)
+        fn drag(&self, to: (f32, f32), there: impl Fn((f64, f64)) -> bool) -> bool {
+            spin_until(Duration::from_secs(10), || {
+                self.wobble.set(1.0 - self.wobble.get());
+                self.mouse(MouseKind::Move, 0, (to.0 + self.wobble.get(), to.1 + self.wobble.get()));
+                there(self.at())
+            })
+        }
+
+        /// The run of a thumb's pixels along row `y` (`down`: along column `y`): its start and end.
+        /// (The light palette's thumb at .55, or .85 under the pointer, over the white page.)
+        fn thumb(&self, y: f32, down: bool) -> Option<(f32, f32)> {
+            let f = self.view.frame()?;
+            let (len, across) = if down { (f.height, f.width) } else { (f.width, f.height) };
+            let line = (y * self.scale) as u32;
+            if line >= across { return None; }
+            let on = |i: &u32| {
+                let (x, y) = if down { (line, *i) } else { (*i, line) };
+                f.pixels[(y * f.stride + x * 4) as usize..][..3].iter().all(|p| (134..235).contains(p))
+            };
+            let first = (0..len).find(on)?;
+            (first..len).take_while(on).last().map(|last| (first as f32 / self.scale, last as f32 / self.scale))
+        }
+
+        /// The horizontal thumb (in a view 300 high) and the vertical one (800 wide).
+        fn across(&self) -> Option<(f32, f32)> { self.thumb(295.0, false).filter(|t| t.0 < 788.0) }
+        fn down(&self) -> Option<(f32, f32)> { self.thumb(795.0, true).filter(|t| t.0 < 288.0) }
+    }
+
+    fn soon(what: impl Fn() -> bool) -> bool { spin_until(Duration::from_secs(10), what) }
+
+    fn idle(ms: u64) { spin_until(Duration::from_millis(ms), || false); }
+
+    fn near(a: impl Into<f64>, b: f64, by: f64) -> bool { (a.into() - b).abs() <= by }
+
+    /// A click on the shell's "Copy code" button, drawn over the message's frame, posts the block's
+    /// text for the app's preview (Servo gave the click to the message under the button). A button
+    /// that would reach over a bar does not show.
+    fn copy_code_takes_a_click(shell: &str, token: &str) {
+        let r = Reader::new(shell, token, (800, 300), 1.0);
+        r.show(1, "<pre style=\"font:16px/24px monospace\"><code>one\ntwo\nthree</code></pre>");
+        r.run("window.__saw=[];['mousedown','mouseup','click'].forEach(function(n){document.addEventListener(n,function(e){window.__saw.push(n+' '+e.target.tagName+' '+e.isTrusted)},true)})");
+        // (once it is drawn, the pointer finds it)
+        let clicked = soon(|| {
+            r.press(r.read("(function(){var c=window.__bb.codes()[0];return [c.x+c.w/2,c.y+c.h/2]})()"));
+            spin_until(Duration::from_millis(300), || r.began("code:"))
+        });
+        assert!(clicked, "the button takes the click: {:?} {}", r.heard.borrow(), r.read::<serde_json::Value>("[window.__saw.slice(0,9),window.__bb.codes()]"));
+        assert!(r.said("code:[1,\"one\\ntwo\\nthree\"]"), "{:?}", r.heard.borrow());
+
+        r.show(2, "<div style=\"width:1600px\"><pre style=\"margin:200px 0 0\"><code>a</code></pre><pre style=\"position:absolute;top:275px;margin:0;width:1600px;height:60px\"><code>b</code></pre></div>");
+        let codes: Vec<(bool, f64)> = r.read("window.__bb.codes().map(function(c){return [c.shown,c.x+c.w]})");
+        assert!(codes[0].0 && codes[0].1 <= 788.0 && !codes[1].0, "{codes:?}");
+    }
+
+    /// A message wider than its view shows a horizontal scrollbar at the bottom of the view, as the
+    /// system engines draw one (Servo paints none): it follows the wheel, its thumb drags (past the
+    /// view's edge too), its track pages, it covers none of the message, and a message that fits
+    /// has none. A message larger both ways has both bars, beside each other.
+    fn a_wide_message_has_a_horizontal_bar(shell: &str, token: &str) {
+        let r = Reader::new(shell, token, (800, 300), 1.0);
+
+        // 2000 px wide and 400 high in a view of 800 by 300: the bars take 12 px below and beside it
+        r.show(1, "<div style=\"width:2000px;height:395px;background:#fff\"></div><div style=\"width:2000px;height:5px;background:#00f\"></div>");
+        assert!(r.said("height:1:413:1"), "the page's height counts the bar: {:?}", r.heard.borrow());
+        assert!(soon(|| r.across().is_some()), "a wide message shows a bar");
+        let rest = r.across().unwrap();
+        assert!(rest.0 <= 3.0 && near(rest.1, 310.0, 4.0), "the thumb says how much shows: {rest:?}");
+        assert!(r.thumb(290.0, false).is_none(), "3 px thin at rest");
+        assert!(soon(|| r.down().is_some_and(|t| t.0 <= 3.0 && near(t.1, 207.0, 4.0))), "and one beside it: {:?}", r.down());
+
+        // the wheel pans the page, and the thumb follows
+        r.mouse(MouseKind::Move, 0, (400.0, 100.0));
+        r.mouse(MouseKind::HWheel, 120, (400.0, 100.0));
+        assert!(soon(|| r.at().0 > 0.0 && r.across().is_some_and(|t| t.0 > rest.0 + 5.0)), "the thumb follows the wheel");
+        r.run("window.__bb.cur().contentWindow.scrollTo(0,0)");
+        assert!(soon(|| r.across() == Some(rest)), "and a pan by script: {:?}", r.across());
+
+        // under the pointer the thumb is 8 px; a drag pans, also once the pointer left the view
+        // and the window, until the button is let go
+        r.mouse(MouseKind::Move, 0, (100.0, 294.0));
+        assert!(soon(|| r.thumb(290.0, false).is_some()), "wider under the pointer");
+        r.mouse(MouseKind::Down(Btn::Left), 0, (100.0, 294.0));
+        assert!(r.drag((150.0, 200.0), |at| near(at.0, 127.0, 5.0)), "the thumb drags over the message: {:?}", r.at());
+        r.mouse(MouseKind::Leave, 0, (150.0, 310.0));
+        assert!(r.drag((340.0, 350.0), |at| near(at.0, 608.0, 5.0)), "and outside the window: {:?}", r.at());
+        r.mouse(MouseKind::Up(Btn::Left), 0, (340.0, 350.0));
+        r.mouse(MouseKind::Move, 0, (500.0, 200.0));
+        idle(500);
+        assert!(near(r.at().0, 608.0, 5.0), "let go there, the drag is over: {:?}", r.at());
+        assert!(soon(|| r.thumb(290.0, false).is_none()), "and the thumb is thin again");
+
+        // a press on the thumb that the window loses (a menu, another window) is over as well
+        let away = crate::ui::webview::layer_input::AWAY;
+        r.mouse(MouseKind::Move, 0, (400.0, 294.0));
+        r.mouse(MouseKind::Down(Btn::Left), 0, (400.0, 294.0));
+        r.mouse(MouseKind::Up(Btn::Left), 0, (away.0 as f32, away.1 as f32));
+        r.mouse(MouseKind::Leave, 0, (away.0 as f32, away.1 as f32));
+        for x in 0..20 { r.mouse(MouseKind::Move, 0, (410.0 + x as f32 * 10.0, 200.0)); idle(20); }
+        assert!(near(r.at().0, 608.0, 5.0), "a lost press drags nothing: {:?}", r.at());
+
+        // the wheel over the bar scrolls the message too
+        r.run("window.__bb.cur().contentWindow.scrollTo(0,0)");
+        r.mouse(MouseKind::Move, 0, (600.0, 294.0));
+        r.mouse(MouseKind::HWheel, 120, (600.0, 294.0));
+        r.mouse(MouseKind::Wheel, (-120i32) as u32, (600.0, 294.0));
+        assert!(soon(|| { let at = r.at(); at.0 > 0.0 && at.1 > 0.0 }), "the wheel over the bar: {:?}", r.at());
+
+        // a press on the track pages towards it; at the end it goes no further
+        for _ in 0..3 { r.press((780.0, 294.0)); }
+        assert!(soon(|| near(r.at().0, 1212.0, 1.0)), "the track pages to the end: {:?}", r.at());
+        assert!(soon(|| r.across().is_some_and(|t| near(t.1, 786.0, 3.0))), "the thumb is at its end: {:?}", r.across());
+
+        // in a conversation the reader scrolls the page: its last lines stand over the bar, and
+        // there is no vertical one
+        r.run("window.__bb.conv(true);window.__bb.at(113)");
+        let blue = |y: u32| r.view.frame().is_some_and(|f| { let p = &f.pixels[(y * f.stride + 400 * 4) as usize..][..3]; p[0] > 200 && p[2] < 60 });
+        assert!(soon(|| (282..287).all(blue)), "the message's end is above the bar");
+        assert!(soon(|| r.across().is_some() && near(r.at().0, 1200.0, 1.0)), "the bar stays, and the pan: {:?}", r.at());
+        assert!(soon(|| r.down().is_none()), "the reader draws the vertical one: {:?}", r.down());
+        r.run("window.__bb.conv(false)");
+
+        // a right-to-left page starts at its right end and drags to its left one; where the body is
+        // left to right, the bar starts where the page does
+        r.show(2, "<style>html{direction:rtl}</style><div style=\"width:1600px;height:100px\"></div>");
+        assert!(soon(|| r.across().is_some_and(|t| near(t.0, 400.0, 4.0) && t.1 >= 796.0)), "{:?}", r.across());
+        r.mouse(MouseKind::Move, 0, (600.0, 294.0));
+        r.mouse(MouseKind::Down(Btn::Left), 0, (600.0, 294.0));
+        assert!(r.drag((500.0, 200.0), |at| near(at.0, -200.0, 5.0)), "{:?}", r.at());
+        r.mouse(MouseKind::Up(Btn::Left), 0, (500.0, 200.0));
+        r.show(3, "<html dir=rtl><body dir=ltr style=\"margin:0;background:#fff\"><div style=\"width:1600px;height:100px\"></div></body></html>");
+        r.run("window.__bb.cur().contentWindow.scrollTo(-9999,0)");
+        let left = soon(|| r.at().0 < 0.0);
+        assert!(soon(|| r.across().is_some_and(|t| t.0 <= 3.0)), "at its left end: {:?} {left}", r.across());
+
+        // a page that fits, or one that hides what is wider, has none; one that widens later gets one
+        r.show(4, "<div id=g style=\"width:300px;height:100px\"></div>");
+        assert!(soon(|| r.across().is_none()), "no bar where the page fits");
+        assert!(r.said("height:4:101:0"), "nor room for one: {:?}", r.heard.borrow());
+        r.run("window.__bb.cur().contentDocument.getElementById('g').style.cssText='width:1600px;height:140px'");
+        assert!(soon(|| r.across().is_some()), "the page grew wider");
+        assert!(soon(|| r.said("resize:4:153:1")), "{:?}", r.heard.borrow());
+        // the view as wide as the page: the bar goes
+        r.view.resize(1700, 300, 1.0);
+        assert!(soon(|| r.view.frame().is_some_and(|f| f.width == 1700) && r.across().is_none()), "the page fits again");
+        r.view.resize(800, 300, 1.0);
+        r.show(5, "<style>html{overflow-x:hidden}</style><div style=\"width:1600px;height:100px\"></div>");
+        assert!(soon(|| r.across().is_none()), "a page that hides its overflow does not pan");
+
+        // the next message's ground has no bar on it while it lays out
+        r.show(6, "<div style=\"width:1600px;height:100px\"></div>");
+        assert!(soon(|| r.across().is_some()));
+        r.run("window.__bb.away(\"#ffffff\")");
+        assert!(soon(|| r.across().is_none()), "the bar goes with its message");
+    }
+
+    /// A message longer than its view has a vertical scrollbar at the right edge, and is laid out
+    /// beside it, as in the system engines; near the limit it neither comes and goes nor flickers.
+    fn a_long_message_has_a_vertical_bar(shell: &str, token: &str) {
+        let r = Reader::new(shell, token, (800, 300), 1.0);
+
+        r.show(1, "<div style=\"height:1000px\"></div>");
+        assert!(r.said("height:1:1001:0"), "{:?}", r.heard.borrow());
+        assert!(soon(|| r.down().is_some_and(|t| t.0 <= 3.0 && near(t.1, 90.0, 3.0))), "a long message shows a bar: {:?}", r.down());
+        assert!(near(r.inner(), 788.0, 0.1), "the message is laid out beside it");
+        assert!(r.across().is_none(), "and has no horizontal one");
+        assert!(r.thumb(790.0, true).is_none(), "3 px thin at rest");
+
+        // it follows the wheel and the keys
+        r.mouse(MouseKind::Move, 0, (400.0, 100.0));
+        r.mouse(MouseKind::Wheel, (-120i32) as u32, (400.0, 100.0));
+        assert!(soon(|| r.at().1 > 0.0 && r.down().is_some_and(|t| t.0 > 5.0)), "the thumb follows the wheel: {:?}", r.at());
+        r.press((400.0, 100.0));
+        r.view.focus(true);
+        r.view.press("End", "End", 0, false);
+        assert!(soon(|| near(r.at().1, 701.0, 1.0) && r.down().is_some_and(|t| t.1 >= 296.0)), "and the keys: {:?}", r.at());
+        r.run("window.__bb.cur().contentWindow.scrollTo(0,0)");
+        assert!(soon(|| r.down().is_some_and(|t| t.0 <= 3.0)));
+
+        // the thumb drags, also outside the window; the track pages; the wheel over it scrolls
+        r.mouse(MouseKind::Move, 0, (794.0, 20.0));
+        assert!(soon(|| r.thumb(790.0, true).is_some()), "wider under the pointer");
+        r.mouse(MouseKind::Down(Btn::Left), 0, (794.0, 20.0));
+        assert!(r.drag((600.0, 120.0), |at| near(at.1, 334.0, 6.0)), "the thumb drags over the message: {:?}", r.at());
+        r.mouse(MouseKind::Leave, 0, (810.0, 120.0));
+        assert!(r.drag((900.0, 170.0), |at| near(at.1, 501.0, 6.0)), "and beside the window: {:?}", r.at());
+        r.mouse(MouseKind::Up(Btn::Left), 0, (900.0, 170.0));
+        r.mouse(MouseKind::Move, 0, (400.0, 100.0));
+        idle(500);
+        assert!(near(r.at().1, 501.0, 6.0), "let go there, the drag is over: {:?}", r.at());
+        r.press((794.0, 5.0));
+        assert!(soon(|| near(r.at().1, 501.0 - 262.5, 8.0)), "the track pages up: {:?}", r.at());
+        r.mouse(MouseKind::Wheel, 120, (794.0, 5.0));
+        assert!(soon(|| r.at().1 < 225.0), "the wheel over the bar: {:?}", r.at());
+
+        // a drag goes on over a Copy code button (it stays at the top of a block that is on screen)
+        r.show(7, "<pre style=\"margin:0;height:1000px\"><code>code</code></pre>");
+        r.run("window.__bb.cur().contentWindow.scrollTo(0,9999)");
+        assert!(soon(|| near(r.at().1, 701.0, 1.0) && r.down().is_some_and(|t| t.1 >= 296.0)), "{:?}", r.down());
+        r.mouse(MouseKind::Move, 0, (794.0, 215.0));
+        r.mouse(MouseKind::Down(Btn::Left), 0, (794.0, 215.0));
+        assert!(r.drag((750.0, 13.0), |at| near(at.1, 27.0, 8.0)), "over the button: {:?}", r.at());
+        let on: bool = r.read("(function(){var c=window.__bb.codes()[0];return c.shown&&c.x<750&&c.x+c.w>751&&c.y<13&&c.y+c.h>14})()");
+        assert!(on, "the button is there");
+        assert!(r.drag((600.0, 115.0), |at| near(at.1, 367.0, 8.0)), "and on from it: {:?}", r.at());
+        r.mouse(MouseKind::Up(Btn::Left), 0, (600.0, 115.0));
+        assert!(!r.began("code:"), "the button was not clicked");
+
+        // a selection dragged out of the view goes to its edge, and ends where the button is let go
+        r.show(8, &format!("<style>html{{overflow:hidden}}</style><div style=\"font:16px/30px monospace\">{}</div>", (1..=12).map(|i| format!("line{i}<br>")).collect::<String>()));
+        idle(200);
+        let picked = || r.read::<String>(SELECTION_JS);
+        r.mouse(MouseKind::Move, 0, (1.0, 15.0));
+        r.mouse(MouseKind::Down(Btn::Left), 0, (1.0, 15.0));
+        idle(60);
+        let all = soon(|| {
+            r.wobble.set(1.0 - r.wobble.get());
+            r.mouse(MouseKind::Move, 0, (30.0 + r.wobble.get(), 340.0));
+            let t = picked();
+            t.contains("line1") && t.contains("line9")
+        });
+        assert!(all, "{:?}", picked());
+        r.mouse(MouseKind::Up(Btn::Left), 0, (30.0, 340.0));
+        for x in 0..10 { r.mouse(MouseKind::Move, 0, (40.0 - x as f32 * 3.0, 45.0)); idle(20); }
+        assert!(picked().contains("line9"), "let go outside, it is over: {:?}", picked());
+
+        // let go outside, the pointer is over nothing in the message: no link shows its address,
+        // whether it left the window, came back and went again, or was let go over another pane
+        r.show(9, "<a href=\"https://example.com/a\" style=\"display:block;height:299px;background:#fff\">a link</a>");
+        let tip = || r.read::<bool>("[].some.call(document.body.children,function(d){return d.style.borderRadius==='999px'&&d.style.display!=='none'})");
+        idle(200);
+        r.mouse(MouseKind::Move, 0, (400.0, 200.0));
+        assert!(soon(tip), "a link under the pointer shows its address");
+        for window_left in [true, false] {
+            r.mouse(MouseKind::Move, 0, (400.0, 296.0));
+            r.mouse(MouseKind::Down(Btn::Left), 0, (400.0, 296.0));
+            r.mouse(MouseKind::Move, 0, (400.0, 310.0));
+            if window_left { r.mouse(MouseKind::Leave, 0, (400.0, 310.0)); }
+            r.mouse(MouseKind::Move, 0, (410.0, 250.0));
+            r.mouse(MouseKind::Move, 0, (410.0, 310.0));
+            r.mouse(MouseKind::Up(Btn::Left), 0, (410.0, 310.0));
+            idle(1000);
+            assert!(!tip(), "let go outside, window left {window_left}");
+        }
+        // a second button pressed and let go outside meanwhile opens no menu
+        r.mouse(MouseKind::Move, 0, (400.0, 200.0));
+        r.mouse(MouseKind::Down(Btn::Left), 0, (400.0, 200.0));
+        r.mouse(MouseKind::Move, 0, (400.0, 310.0));
+        r.mouse(MouseKind::Down(Btn::Right), 0, (400.0, 310.0));
+        r.mouse(MouseKind::Up(Btn::Right), 0, (400.0, 310.0));
+        r.mouse(MouseKind::Up(Btn::Left), 0, (400.0, 310.0));
+        idle(300);
+        assert!(!r.began("ctx:"), "{:?}", r.heard.borrow());
+
+        // where two bars were there for each other, neither is left over
+        r.show(10, "<div style=\"width:795px;height:400px\"></div>");
+        assert!(soon(|| r.across().is_some() && r.down().is_some()), "the one beside it makes the other");
+        r.run("window.__bb.conv(true)");
+        assert!(soon(|| r.across().is_none() && r.down().is_none() && near(r.inner(), 800.0, 0.1)), "none in a conversation: {:?}", r.across());
+        r.run("window.__bb.conv(false)");
+        r.show(11, "<div style=\"width:750px;height:298px\"></div>");
+        r.view.resize(700, 300, 1.0);
+        assert!(soon(|| near(r.inner(), 688.0, 0.1)), "both: {}", r.inner());
+        r.view.resize(900, 300, 1.0);
+        assert!(soon(|| near(r.inner(), 900.0, 0.1)), "and none in a wider view: {}", r.inner());
+        r.view.resize(800, 300, 1.0);
+
+        // a page that fits, or one that hides what is longer, has none
+        r.show(2, "<div style=\"height:100px\"></div>");
+        assert!(soon(|| r.down().is_none()) && near(r.inner(), 800.0, 0.1), "none where the page fits");
+        r.show(3, "<style>html{overflow:hidden}</style><div style=\"height:1000px\"></div>");
+        assert!(soon(|| r.down().is_none()) && near(r.inner(), 800.0, 0.1), "none where it does not scroll");
+
+        // a page that just fits, and would not beside a bar, has none
+        let boxes = "<div style=\"display:inline-block;width:100px;height:140px\"></div>".repeat(16);
+        r.show(4, &format!("<div style=\"font-size:0;line-height:0\">{boxes}</div>"));
+        idle(900);
+        assert!(r.down().is_none() && near(r.inner(), 800.0, 0.1));
+        assert!(!r.began("resize:4:"), "measured once: {:?}", r.heard.borrow());
+        // a page that is longer when wider settles with its bar
+        r.show(5, "<style>#a{height:100px}@media(min-width:795px){#a{height:400px}}</style><div id=a></div>");
+        r.run("window.__turns=0;window.__bb.cur().contentWindow.addEventListener('resize',function(){window.__turns++})");
+        idle(900);
+        assert!(near(r.inner(), 788.0, 0.1) && r.read::<f64>("window.__turns") <= 1.0, "it settles: {} turns", r.read::<f64>("window.__turns"));
+
+        // a short message in a slot of its own height that grows: the slot grows with it, and the
+        // message is never laid out narrower meanwhile; without the room it gets its bar
+        r.show(6, "<div id=g style=\"height:100px\"></div>");
+        r.view.resize(800, 102, 1.0);
+        assert!(soon(|| near(r.read::<f64>("window.innerHeight"), 102.0, 0.1)));
+        r.run("window.__least=800;window.__bb.cur().contentWindow.addEventListener('resize',function(){window.__least=Math.min(window.__least,window.__bb.cur().contentWindow.innerWidth)})");
+        r.run("window.__bb.cur().contentDocument.getElementById('g').style.height='200px'");
+        assert!(soon(|| r.said("resize:6:201:0")), "{:?}", r.heard.borrow());
+        r.view.resize(800, 202, 1.0);
+        idle(600);
+        assert!(near(r.read::<f64>("window.__least"), 800.0, 0.1), "no bar on the way");
+        r.run("window.__bb.cur().contentDocument.getElementById('g').style.height='280px'");
+        assert!(soon(|| near(r.inner(), 788.0, 0.1) && r.down().is_some()), "a slot that stays short gets the bar");
+    }
+
+    /// On a scaled display both bars keep their place, size and drag in the page's own px, and a
+    /// link pressed at the edge and let go just outside the view is not followed.
+    fn bars_and_held_links_at(shell: &str, token: &str, scale: f32) {
+        let r = Reader::new(shell, token, (800, 300), scale);
+        r.show(1, "<div style=\"width:2000px;height:1000px\"></div>");
+        assert!(soon(|| r.across().is_some_and(|t| near(t.1, 310.0, 4.0))), "{scale}: {:?}", r.across());
+        assert!(soon(|| r.down().is_some_and(|t| near(t.1, 82.0, 4.0))), "{scale}: {:?}", r.down());
+        assert!(r.thumb(291.0, false).is_none() && r.thumb(791.0, true).is_none(), "{scale}: thin at rest");
+        r.mouse(MouseKind::Move, 0, (794.0, 20.0));
+        r.mouse(MouseKind::Down(Btn::Left), 0, (794.0, 20.0));
+        assert!(r.drag((700.0, 120.0), |at| near(at.1, 346.0, 7.0) && at.0 == 0.0), "{scale}: {:?}", r.at());
+        r.mouse(MouseKind::Up(Btn::Left), 0, (700.0, 120.0));
+        r.mouse(MouseKind::Move, 0, (100.0, 294.0));
+        r.mouse(MouseKind::Down(Btn::Left), 0, (100.0, 294.0));
+        assert!(r.drag((150.0, 340.0), |at| near(at.0, 127.0, 6.0) && near(at.1, 346.0, 7.0)), "{scale}: {:?}", r.at());
+        r.mouse(MouseKind::Up(Btn::Left), 0, (150.0, 340.0));
+
+        r.show(2, "<a href=\"https://example.com/edge\" style=\"display:block;height:299px;background:#fff\">a link</a>");
+        idle(200);
+        for outside in [(400.0, 305.0), (400.0, 340.0), (415.0, 302.0)] {
+            r.mouse(MouseKind::Move, 0, (400.0, 296.0));
+            r.mouse(MouseKind::Down(Btn::Left), 0, (400.0, 296.0));
+            r.mouse(MouseKind::Move, 0, outside);
+            r.mouse(MouseKind::Up(Btn::Left), 0, outside);
+            idle(200);
+            assert!(!r.began("link:"), "{scale}: let go outside is no click: {:?}", r.heard.borrow());
+        }
+        r.press((400.0, 296.0));
+        assert!(soon(|| r.said("link:2:https://example.com/edge")), "{scale}: a click inside is: {:?}", r.heard.borrow());
+    }
+
+    #[test]
+    fn a_held_press_outside_the_view_goes_to_its_edge_and_is_no_click() {
+        let size = (800.0, 300.0, 1.0);
+        assert_eq!(held_point((10.0, 20.0), (5.0, 5.0), size, true), (10.0, 20.0), "inside: as it is");
+        assert_eq!(held_point((400.0, 350.0), (100.0, 294.0), size, false), (400.0, 299.0));
+        assert_eq!(held_point((-5.0, 900.0), (100.0, 294.0), size, false), (0.0, 299.0));
+        // let go just past a link at the edge, or called off: further from the press than Servo's
+        // click distance, which is 10 times the scale in CSS px
+        let away = crate::ui::webview::layer_input::AWAY;
+        for scale in [1.0f32, 1.25, 1.5, 2.0, 3.0] {
+            let (w, h) = (800.0 * scale, 300.0 * scale);
+            // (the last two: the view shrank since the press)
+            for down in [(100.0, 294.0), (795.0, 294.0), (3.0, 2.0), (400.0, 299.0), (804.0, 290.0), (1200.0, 500.0)] {
+                let down = (down.0 * scale, down.1 * scale);
+                let mut outs = vec![(away.0 as f32, away.1 as f32), (down.0, h + 4.0), (down.0 + 15.0 * scale, h + 1.0), (w + 2.0, down.1), (down.0, -1.0)];
+                outs.retain(|p| !within(*p, (w, h)));
+                for out in outs {
+                    let to = held_point(out, down, (w, h, scale), true);
+                    assert!(within(to, (w, h)), "{scale} {down:?} {out:?}: {to:?}");
+                    let far = (to.0 - down.0).hypot(to.1 - down.1) / scale;
+                    assert!(far > 10.0 * scale, "{scale} {down:?} {out:?}: {to:?} is {far} px away");
+                }
+            }
+        }
     }
 
     /// A message that grows after it showed (a late picture, table or font), in a slot sized as

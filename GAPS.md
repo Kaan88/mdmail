@@ -121,14 +121,6 @@ planned, or delete it:
   the runner's cold start takes "most of the 15 s" overstates the measured 6.5 s (concurrent starts
   are the likely cause, not proven).
 
-- **See whether the Servo reader can show a horizontal scrollbar.** A message wider than its view
-  (a fixed-width newsletter, #131) pans sideways with the wheel and keys, but only the system webview
-  draws a horizontal scrollbar under it (`mailview::scrollbar_css`, `::-webkit-scrollbar`; `height()`
-  in `src/mailview.rs` adds its height). Servo's view shows none, so nothing says the page is wider
-  or how far it is panned. Check whether the pinned Servo paints overflow scrollbars at all; if not,
-  mdmail could draw its own bar over the Servo layer from the page's scrollWidth and scrollLeft (the
-  bridge already reads scrollLeft), matching `kit::scroll`, with drag and click-to-page.
-
 ## Owner todos (2026-12-14)
 
 - **Preview PDFs and other attachments from the reader.** Files already previews PDFs, images,
