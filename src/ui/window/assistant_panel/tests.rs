@@ -2219,3 +2219,32 @@ fn pr90_m1_recheck_send_reply_forward_and_draft_keep_resolved_account() {
         assert_eq!(card.account.as_deref(), Some("sales@example.test"), "case {i} must preserve resolved sending account");
     }
 }
+
+#[test]
+fn panel_offers_and_uses_added_openai_menu_model() {
+    let reply = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello from added model.\"}}]}\n\ndata: [DONE]\n\n";
+    let server = FakeServer::start(vec![Reply::stream(200, vec![reply.as_bytes().to_vec()])]);
+    let mut settings = config::Settings::default();
+    settings.add_named("openai", config::Kind::OpenAi, "openrouter");
+    let c = settings.conn_mut("openai").unwrap();
+    c.base_url = format!("{}/v1", server.base);
+    c.model = "openai/gpt-4o-mini".into();
+    c.model_list = vec![crate::assistant::anthropic::ModelInfo { id: "openai/gpt-4o".into(), name: "GPT-4o".into() }];
+    c.menu_models = vec!["openai/gpt-4o".into()];
+    let mut panel = Panel::default();
+    panel.configure(settings.clone());
+    assert_eq!(panel.providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["openai", "openai:openai/gpt-4o"]);
+    assert_eq!(panel.providers[1].title.as_deref(), Some("OpenRouter · GPT-4o"));
+    panel.preferred = Some("openai:openai/gpt-4o".into());
+    let provider = panel.provider().unwrap();
+    assert_eq!(provider.model, "openai/gpt-4o");
+    let store = Arc::new(tools::mail::MailStore::new(vec![], vec![]));
+    let ctx = tools::Ctx::new(&settings, Arc::new(tools::fake::TestHost::new(false)), store, Cancel::new());
+    let mut text = String::new();
+    Conversation::new("Panel").send(&provider, &ctx, "Hi", None, "", |ev| {
+        if let AnswerEvent::Text(chunk) = ev { text.push_str(&chunk); }
+    }).unwrap();
+    assert_eq!(text, "Hello from added model.");
+    let body: Value = serde_json::from_str(&server.requests()[0].body).unwrap();
+    assert_eq!(body["model"], "openai/gpt-4o");
+}

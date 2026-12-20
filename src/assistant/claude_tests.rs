@@ -133,3 +133,138 @@ $p.WaitForExit()
     assert_eq!(wait, WAIT_OBJECT_0);
     thread.join().unwrap();
 }
+
+fn write_fake_cli(dir: &claude::TestScratch, unix_body: &str, win_body: &str) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        let _ = win_body;
+        let path = dir.path().join("claude");
+        std::fs::write(&path, format!("#!/bin/sh\n{unix_body}\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+    #[cfg(windows)]
+    {
+        let _ = unix_body;
+        let path = dir.path().join("claude.cmd");
+        std::fs::write(&path, format!("@echo off\r\n{}\r\n", win_body.replace('\n', "\r\n"))).unwrap();
+        path
+    }
+}
+
+#[test]
+fn fake_cli_fetches_models_drops_account_details_and_ends_process() {
+    use std::time::{Duration, Instant};
+    let dir = claude::TestScratch::new();
+    let reply = r#"{"type":"control_response","response":{"subtype":"success","request_id":"m1","response":{"account":{"email":"private-acct@example.test","org":"secret-org-42"},"models":[{"value":"fable","resolvedModel":"claude-fable-5-2","displayName":"Fable 5.2","description":"Latest"},{"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)"},{"value":"claude-haiku-4-5-20251001"},{"value":"dup","resolvedModel":"claude-fable-5-2","displayName":"Duplicate"}]}}}"#;
+    std::fs::write(dir.path().join("init.jsonl"), format!("{reply}\n")).unwrap();
+    let d = dir.path().to_string_lossy().replace('\'', "'\\''");
+    let unix = format!(
+        "IFS= read -r line\nprintf '%s\\n' \"$line\" > '{d}/req.txt'\nprintf '%s\\n' \"$*\" > '{d}/args.txt'\ncat '{d}/init.jsonl'\nsleep 30"
+    );
+    let win = r#"set /p line=
+echo %line%> "%~dp0req.txt"
+echo %*> "%~dp0args.txt"
+type "%~dp0init.jsonl"
+powershell.exe -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 30""#;
+    let cli = write_fake_cli(&dir, &unix, win);
+    let mut settings = Settings::from(crate::assistant::config::Slots {
+        claude_local: true, claude_path: cli.to_string_lossy().into_owned(), ..Default::default()
+    });
+    let mut approvals = 0;
+    let mut approve = |_: &std::path::Path| { approvals += 1; true };
+    let started = Instant::now();
+    let (msg, ok) = crate::ui::assistant_settings::Check::Models("claude".into())
+        .run(&mut settings, &Cancel::new(), &mut |_| {}, Some(&mut approve));
+    assert!(ok, "{msg}");
+    assert_eq!(msg, "3 models.");
+    assert_eq!(approvals, 1);
+    assert!(started.elapsed() < Duration::from_secs(10), "process should end right after control_response");
+    let list = &settings.conn("claude").unwrap().model_list;
+    assert_eq!(list.iter().map(|m| (m.id.as_str(), m.name.as_str())).collect::<Vec<_>>(), [
+        ("claude-fable-5-2", "Fable 5.2"),
+        ("default", "Claude Code default"),
+        ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+    ]);
+    let serialized = settings.to_value().to_string();
+    assert!(!serialized.contains("private-acct") && !serialized.contains("secret-org-42") && !msg.contains("private-acct"));
+    let sent = std::fs::read_to_string(dir.path().join("req.txt")).unwrap();
+    let req: serde_json::Value = serde_json::from_str(sent.trim()).unwrap();
+    assert_eq!(req, serde_json::json!({"type":"control_request","request_id":"m1","request":{"subtype":"initialize"}}));
+    let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
+    for flag in ["--input-format", "stream-json", "--output-format", "--strict-mcp-config", "--no-session-persistence"] {
+        assert!(args.contains(flag), "missing {flag} in {args}");
+    }
+}
+
+#[test]
+fn old_claude_cli_without_models_keeps_builtin_or_previous_list() {
+    let dir = claude::TestScratch::new();
+    let reply = r#"{"type":"control_response","response":{"subtype":"success","request_id":"m1","response":{"commands":[]}}}"#;
+    std::fs::write(dir.path().join("old.jsonl"), format!("{reply}\n")).unwrap();
+    let d = dir.path().to_string_lossy().replace('\'', "'\\''");
+    let cli = write_fake_cli(&dir, &format!("IFS= read -r _\ncat '{d}/old.jsonl'"), "set /p _=\ntype \"%~dp0old.jsonl\"");
+    let mut settings = Settings::from(crate::assistant::config::Slots {
+        claude_local: true, claude_path: cli.to_string_lossy().into_owned(), ..Default::default()
+    });
+    let (msg, ok) = crate::assistant::config::refresh_models(&mut settings, "claude", &Cancel::new());
+    assert!(!ok);
+    assert!(msg.contains("built-in list"), "{msg}");
+    let c = settings.conn("claude").unwrap();
+    assert!(c.model_list.is_empty());
+    assert!(c.known_models().iter().any(|m| m.id == "claude-fable-5-2"));
+    // When a previous fetched list already exists, say "previous list" and keep it.
+    let prior = vec![crate::assistant::anthropic::ModelInfo { id: "claude-fable-5-2".into(), name: "Fable 5.2".into() }];
+    settings.conn_mut("claude").unwrap().model_list = prior.clone();
+    let (msg, ok) = crate::assistant::config::refresh_models(&mut settings, "claude", &Cancel::new());
+    assert!(!ok);
+    assert!(msg.contains("previous list"), "{msg}");
+    assert_eq!(settings.conn("claude").unwrap().model_list, prior);
+}
+
+#[test]
+fn hanging_claude_cli_ends_process_on_timeout_and_cancel() {
+    use std::time::{Duration, Instant};
+    let dir = claude::TestScratch::new();
+    let d = dir.path().to_string_lossy().replace('\'', "'\\''");
+    let unix = format!("printf '%s\\n' \"$$\" > '{d}/hang.pid'\nsleep 60");
+    let win = r#"powershell.exe -NoProfile -NonInteractive -Command "[IO.File]::WriteAllText((Join-Path '%~dp0' 'hang.pid'), $PID.ToString()); Start-Sleep -Seconds 60""#;
+    let cli = write_fake_cli(&dir, &unix, win);
+    let settings = Settings::from(crate::assistant::config::Slots {
+        claude_local: true, claude_path: cli.to_string_lossy().into_owned(), ..Default::default()
+    });
+    let redactor = settings.provider_redactor();
+    // 1. Timeout ends the hanging process
+    let t = Instant::now();
+    let err = claude::fetch_models_within(&settings, &redactor, &Cancel::new(), None, Duration::from_millis(400)).unwrap_err();
+    assert!(err.message.contains("in time"), "{}", err.message);
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    #[cfg(unix)]
+    if let Ok(pid) = std::fs::read_to_string(dir.path().join("hang.pid")).ok().and_then(|s| s.trim().parse::<i32>().ok()).ok_or(()) {
+        unsafe extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+        assert_ne!(unsafe { kill(pid, 0) }, 0, "timed-out CLI process {pid} must be dead");
+    }
+    // 2. Cancel ends the hanging process (wait for PID so we know it actually started)
+    let pid_file = dir.path().join("hang.pid");
+    let _ = std::fs::remove_file(&pid_file);
+    let cancel = Cancel::new();
+    let c2 = cancel.clone();
+    let pid_wait = pid_file.clone();
+    let waiter = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pid_wait.exists() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(20)); }
+        c2.cancel();
+    });
+    let t = Instant::now();
+    let err = claude::fetch_models_within(&settings, &redactor, &cancel, None, Duration::from_secs(30)).unwrap_err();
+    waiter.join().unwrap();
+    assert!(err.is_aborted());
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    #[cfg(unix)]
+    {
+        let pid: i32 = std::fs::read_to_string(&pid_file).expect("hang.pid").trim().parse().unwrap();
+        unsafe extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+        assert_ne!(unsafe { kill(pid, 0) }, 0, "cancelled CLI process {pid} must be dead");
+    }
+}

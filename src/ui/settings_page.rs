@@ -775,8 +775,10 @@ pub const VALUE_ID: u32 = 1 << 21;
 const AI_MODEL: u32 = 1 << 22;
 const CHILD_ID: u32 = 1 << 23;
 const EDITOR_ID: u32 = 1 << 24;
-/// Claude on this computer's model row (`ai.c.<id>.claudeModel`).
-fn is_ai_model(key: &str) -> bool { key.starts_with("ai.c.") && key.ends_with(ai::CLAUDE_MODEL) }
+/// A model combo row (`ai.c.<id>.model`, `.claudeModel`, `.addModel`).
+fn is_ai_model(key: &str) -> bool {
+    matches!(ai::conn_field(key), Some((_, "model" | "claudeModel" | "addModel")))
+}
 
 /// A settings row as the form's row; `id` is its index in the page (with `NOTE_ID` or `VALUE_ID`
 /// for a note or a read-only value), with a separate range for child marks. The Claude model ID is fixed.
@@ -806,7 +808,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
             let placeholder = match (r.key.as_str(), field) {
                 (_, Some("base")) => "https://…/v1",
                 (_, Some("key")) => "sk-…",
-                (_, Some("model")) => "Model name",
+                (_, Some("model" | "addModel")) => "Model name",
                 (_, Some("claudeModel")) => crate::assistant::config::DEFAULT_CLAUDE_MODEL,
                 (_, Some("path")) => "Found automatically",
                 ("server.sec.client.id", _) => "Client ID",
@@ -817,7 +819,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
                 (OTHER_ADDRESS_INPUT, _) => "you@example.com",
                 _ => vacation::placeholder(&r.key),
             };
-            let id = if is_ai_model(&r.key) { AI_MODEL } else { id };
+            let id = if is_ai_model(&r.key) { id | AI_MODEL } else { id };
             let row = Row::text(id, r.label.clone(), r.text.clone()).help(r.desc.clone()).placeholder(placeholder);
             if r.kind == "password" { row.secret() } else { row }
         }
@@ -2626,8 +2628,10 @@ impl Page {
                 self.form.show_with_controls(control.as_ref().and_then(Row::id).unwrap(), c);
             }
             if is_ai_model(&row.key) && row.kind == "text" {
-                self.form.show_as_combo(AI_MODEL, crate::assistant::config::CLAUDE_MODELS.iter()
-                    .map(|&(id, title)| (title, id)));
+                if let Some(cid) = control.as_ref().and_then(Row::id) {
+                    let items = self.ai_model_items(&row.key);
+                    self.form.show_as_combo(cid, items.iter().map(|(title, detail)| (title.as_str(), detail.as_str())));
+                }
             }
             // a read-only value and a note (toolkit Form row marks)
             if matches!(row.kind.as_str(), "value" | "empty") || (row.kind.starts_with("wrapped-") && row.text == "padded")
@@ -2755,8 +2759,7 @@ impl Page {
     }
 
     fn form_row_index(&self, id: u32) -> Option<usize> {
-        if id == AI_MODEL { return (self.tab_id() == settings::page::AI).then(|| self.rows.iter().position(|r| is_ai_model(&r.key))).flatten(); }
-        let base = if id & EDITOR_ID != 0 { id & !(NOTE_ID | VALUE_ID | CHILD_ID) } else { id & !CHILD_ID };
+        let base = if id & EDITOR_ID != 0 { id & !(NOTE_ID | VALUE_ID | CHILD_ID | AI_MODEL) } else { id & !(CHILD_ID | AI_MODEL) };
         if self.row_ids.len() == self.rows.len() {
             if let Some(i) = self.row_ids.iter().position(|&x| x == base) { return Some(i); }
         } else if id & EDITOR_ID != 0 {
@@ -2764,6 +2767,17 @@ impl Page {
         }
         // a row's place (the automation's `settings set N`, rows set without the form)
         (id & EDITOR_ID == 0).then_some(base as usize).filter(|&i| i < self.rows.len())
+    }
+
+    fn ai_model_items(&self, key: &str) -> Vec<(String, String)> {
+        let Some((conn_id, _)) = ai::conn_field(key) else { return Vec::new() };
+        let scratch;
+        let form = if let Some(f) = &self.ai_form { f } else { scratch = ai::for_file(); &scratch };
+        let Some(c) = form.conn(conn_id) else { return Vec::new() };
+        c.known_models().into_iter().map(|m| {
+            let title = if m.name.is_empty() { m.id.clone() } else { m.name };
+            (title, m.id)
+        }).collect()
     }
 
     /// Row `i`'s control as the form knows it: its id with the marks `form_row` adds (a
@@ -3594,9 +3608,12 @@ impl Page {
                 }
             }
         }
+        let was_open = self.dropdown_open();
         let enter = *key == KeyName::Enter && self.pending.is_some();
         // Keep the old shortcut alongside the toolkit combo's Down and Alt+Down.
-        let mods = if *key == KeyName::Down && mods.ctrl && !mods.alt && !mods.shift && self.form.focus_id() == Some(AI_MODEL) {
+        let mods = if *key == KeyName::Down && mods.ctrl && !mods.alt && !mods.shift
+            && self.form.focus_id().is_some_and(|id| id & AI_MODEL != 0)
+        {
             Mods { ctrl: false, ..mods }
         } else { mods };
         let mut o = self.wrapped_choice_key(key, mods).unwrap_or_else(|| self.form.key_with_repeat(key, mods, typed, repeat));
@@ -3613,7 +3630,9 @@ impl Page {
             return Act::Redraw;
         }
         let a = self.outcome(o);
-        if enter { let f = self.flush(); if f != Act::None { return f; } }
+        let picked = *key == KeyName::Enter && was_open && !self.dropdown_open()
+            && self.pending.as_ref().is_some_and(|p| p.key.ends_with(".addModel"));
+        if enter || picked { let f = self.flush(); if f != Act::None { return f; } }
         match self.after_focus() { Act::None => a, b => b }
     }
 
@@ -3684,13 +3703,24 @@ impl Page {
         // a press beside the card closes an open dropdown, never the view: the card is the page
         self.kb = false;
         if matches!(hit, Some(SetHit::AiSave)) || self.form.body_rect().contains(x, y) { self.ai_split.focus = ai_split::Focus::Form; }
+        let was_open = self.dropdown_open();
         let o = match ptr {
             Some((now, gfx, scale)) => self.form.pointer_press((x, y), mods, clicks, now, gfx, scale),
             None => self.form.press(x, y, mods, clicks),
         };
         // A press may move focus. Commit the old row after the release, since a
         // commit can rebuild the form and clear the target that is still held.
-        if self.press.armed().is_some() || o == Outcome::Closed { Act::Redraw } else { self.outcome(o) }
+        if self.press.armed().is_some() || o == Outcome::Closed {
+            Act::Redraw
+        } else {
+            let picked = matches!(o, Outcome::Changed { .. }) && was_open && !self.dropdown_open();
+            let a = self.outcome(o);
+            if picked && self.pending.as_ref().is_some_and(|p| p.key.ends_with(".addModel")) {
+                let f = self.flush();
+                if f != Act::None { return f; }
+            }
+            a
+        }
     }
 
     pub fn release(&mut self, x: f32, y: f32) -> Act { self.release_with(x, y, None) }
@@ -3710,11 +3740,18 @@ impl Page {
             return match self.press.release(at) { Some(h) => self.button_act(h), None => Act::Redraw };
         }
         if self.lines.is_some() || self.in_list() { return Act::None; }
+        let was_open = self.dropdown_open();
         let o = match ptr {
             Some((now, gfx, _)) => self.form.pointer_release((x, y), now, gfx),
             None => self.form.release(x, y),
         };
-        self.finish_pointer(o)
+        let picked = matches!(o, Outcome::Changed { .. }) && was_open && !self.dropdown_open();
+        let a = self.finish_pointer(o);
+        if picked && self.pending.as_ref().is_some_and(|p| p.key.ends_with(".addModel")) {
+            let f = self.flush();
+            if f != Act::None { return f; }
+        }
+        a
     }
 
     pub(super) fn cancel_pointer(&mut self) -> Act {
@@ -3897,7 +3934,9 @@ impl Page {
     }
 
     pub(super) fn combo_activation_key(&self, key: &KeyName, mods: Mods) -> bool {
-        !self.find_focus && self.ai_form_has_focus() && self.form.focus_id() == Some(AI_MODEL) && !mods.ctrl && !mods.control
+        !self.find_focus && self.ai_form_has_focus()
+            && self.form.focus_id().is_some_and(|id| id & AI_MODEL != 0)
+            && !mods.ctrl && !mods.control
             && if mods.alt { matches!(key, KeyName::Down | KeyName::Up) } else { *key == KeyName::F(4) }
     }
 
@@ -5182,17 +5221,28 @@ impl Page {
         }
     }
 
-    /// The editable model field's list (Claude on this computer): the same suggestions the form
-    /// was given (`decorate`), opened under the field and placed in the body as the toolkit does.
+    /// The editable model field's list: the same suggestions the form was given (`decorate`),
+    /// opened under the field and placed in the body as the toolkit does.
     /// The whole list: a filtered one is shorter and lies inside it.
     fn model_list_rect(&self, p: &mut Painter, body: Rect) -> Option<Rect> {
-        if self.form.focus_id()? != AI_MODEL { return None; }
-        let fi = self.form_index(self.form_row_index(AI_MODEL)?)?;
+        let id = self.form.focus_id().filter(|id| id & AI_MODEL != 0)?;
+        let row_idx = self.form_row_index(id)?;
+        let fi = self.form_index(row_idx)?;
         let field = self.form.control_rect(fi);
+        let items = self.ai_model_items(&self.rows[row_idx].key);
+        if items.is_empty() { return None; }
+        // Cap the measurement sample so 500+ model lists don't re-shape every entry on each frame:
+        // 50 items already fills the body height, and keeping the widest preserves width.
+        let mut sample: Vec<&(String, String)> = items.iter().take(50).collect();
+        if items.len() > 50 {
+            if let Some(widest) = items[50..].iter().max_by_key(|(t, d)| t.len() + d.len()) {
+                sample.push(widest);
+            }
+        }
         let mut combo = mdshared_ui::combo::ComboBox::default()
-            .with_details(crate::assistant::config::CLAUDE_MODELS.iter().map(|&(id, title)| (title, id)))
+            .with_details(sample.into_iter().map(|(title, detail)| (title.as_str(), detail.as_str())))
             .with_check(true);
-        if let Some(FormValue::Text(text)) = self.form.value(AI_MODEL) { combo.field_mut().set_text(&text); }
+        if let Some(FormValue::Text(text)) = self.form.value(id) { combo.field_mut().set_text(&text); }
         combo.open(field);
         let menu = combo.menu_mut()?;
         menu.place_in(p, body);
@@ -5596,20 +5646,21 @@ mod tests {
 
     fn tab(id: &str) -> SettingTab { SettingTab { id: id.into(), label: id.into(), ..Default::default() } }
 
-    fn claude_model_page() -> Page {
+    fn claude_model_page() -> (Page, u32) {
         let mut page = Page::new(true, settings::Account::default());
         page.ai_form = Some(crate::assistant::config::Settings::from(crate::assistant::config::Slots {
             claude_model: "claude-sonnet-5-5".into(), default_provider: crate::assistant::config::Kind::Claude, ..Default::default()
         }));
         assert!(page.open_id("ai"));
-        assert!(page.form.focus_row(AI_MODEL));
+        let model_id = page.form_id(page.row_by_key("ai", "ai.c.claude.claudeModel").unwrap()).unwrap();
+        assert!(page.form.focus_row(model_id));
 
         let mut bitmap = mdshared_text::Bitmap::new(1280, 800);
         let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let pal = super::super::metrics::Colours::new(false).pal;
         page.form.draw(&mut painter, &pal, Rect::new(0.0, 0.0, 1280.0, 800.0), true);
-        page
+        (page, model_id)
     }
 
     /// Round 2, item 7 (code M5): the model field's list has the place the toolkit gives it,
@@ -5617,18 +5668,18 @@ mod tests {
     /// was unknown and overlays around it were left out or estimated from the row's choices).
     #[test]
     fn the_model_list_has_its_real_place_for_the_overlays() {
-        let mut page = claude_model_page();
+        let (mut page, model_id) = claude_model_page();
         let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::metrics::Colours::new(false).pal;
         let mut bmp = mdshared_text::Bitmap::new(1280, 800);
         let area = Rect::new(0.0, 0.0, 1280.0, 800.0);
         page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, area, &Metrics::DEFAULT, false, &mut Animator::new());
-        let fi = page.form_index(page.form_row_index(AI_MODEL).unwrap()).unwrap();
+        let fi = page.form_index(page.form_row_index(model_id).unwrap()).unwrap();
         let field = page.form.control_rect(fi);
         // the arrow at the field's right opens the whole list
         page.press(field.right() - 8.0, field.cy(), Mods::default(), 1);
         page.release(field.right() - 8.0, field.cy());
-        assert!(page.form.combo_open(AI_MODEL), "the list is open");
+        assert!(page.form.combo_open(model_id), "the list is open");
         page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, area, &Metrics::DEFAULT, false, &mut Animator::new());
         let body = page.form.body_rect();
         let cover = page.popup_cover(&mut Painter::new(&mut mdshared_text::Bitmap::new(1, 1), &mut gfx, 1.0), body).unwrap();
@@ -5643,15 +5694,15 @@ mod tests {
 
     #[test]
     fn held_escape_closes_the_model_list_without_discarding_the_edit() {
-        let mut page = claude_model_page();
+        let (mut page, model_id) = claude_model_page();
         let plain = Mods::default();
         let ctrl = Mods { ctrl: true, ..plain };
         page.key(&KeyName::Char('a'), ctrl, None);
         page.key(&KeyName::Char('s'), plain, Some("sonnet"));
         page.key(&KeyName::Down, plain, None);
-        assert!(page.form.combo_open(AI_MODEL));
+        assert!(page.form.combo_open(model_id));
         assert_eq!(page.key_with_repeat(&KeyName::Escape, plain, None, false), Act::Redraw);
-        assert!(!page.form.combo_open(AI_MODEL));
+        assert!(!page.form.combo_open(model_id));
         assert_eq!(page.key_with_repeat(&KeyName::Escape, plain, None, true), Act::None);
         assert_eq!(page.pending.as_ref().unwrap().text, "sonnet");
         assert_eq!(page.key_with_repeat(&KeyName::Escape, plain, None, false), Act::Redraw);
@@ -5764,25 +5815,25 @@ mod tests {
 
     #[test]
     fn ctrl_s_closes_suggestions_and_saves_the_text_shown_in_the_model_field() {
-        let mut page = claude_model_page();
+        let (mut page, model_id) = claude_model_page();
         let plain = Mods::default();
         let ctrl = Mods { ctrl: true, ..plain };
         page.key(&KeyName::Char('a'), ctrl, None);
         page.key(&KeyName::Char('s'), plain, Some("sonnet"));
-        assert!(page.form.combo_open(AI_MODEL));
+        assert!(page.form.combo_open(model_id));
         page.key(&KeyName::Down, plain, None);
         assert_eq!(page.key(&KeyName::Char('s'), ctrl, None), Act::Button(ai::SAVE.into()));
-        assert!(!page.form.combo_open(AI_MODEL));
+        assert!(!page.form.combo_open(model_id));
         assert!(page.pending.is_none());
         assert_eq!(page.ai_form.as_ref().unwrap().conn("claude").unwrap().model, "sonnet");
     }
 
     #[test]
     fn the_claude_model_combo_applies_ids_and_custom_text() {
-        let mut page = claude_model_page();
+        let (mut page, model_id) = claude_model_page();
         let mods = Mods::default();
         page.key(&KeyName::Down, mods, None);
-        assert!(page.form.combo_open(AI_MODEL));
+        assert!(page.form.combo_open(model_id));
         page.key(&KeyName::Down, mods, None);
         page.key(&KeyName::Enter, mods, None);
         page.flush();
@@ -5792,6 +5843,101 @@ mod tests {
         page.key(&KeyName::Char('c'), mods, Some("custom-model"));
         page.key(&KeyName::Tab, mods, None);
         assert_eq!(page.ai_form.as_ref().unwrap().conn("claude").unwrap().model, "custom-model");
+    }
+
+    #[test]
+    fn model_combo_works_for_all_kinds_and_stays_fast_with_500_models() {
+        use crate::assistant::anthropic::ModelInfo;
+        use crate::assistant::config::{Kind, Settings};
+        let mut form = Settings::default();
+        form.add_named("openai", Kind::OpenAi, "openrouter");
+        let models: Vec<ModelInfo> = (0..500).map(|i| ModelInfo {
+            id: format!("openrouter/model-{i:03}"),
+            name: format!("Provider Model {i:03}"),
+        }).collect();
+        let o = form.conn_mut("openai").unwrap();
+        o.model = "openrouter/model-000".into();
+        o.model_list = models;
+        form.add_named("anthropic", Kind::Anthropic, "");
+        let mut page = Page::new(true, settings::Account::default());
+        page.ai_form = Some(form);
+        assert!(page.open_id("ai"));
+        let model_row = page.row_by_key("ai", "ai.c.openai.model").unwrap();
+        let model_id = page.form_id(model_row).unwrap();
+        assert!(page.form.focus_row(model_id));
+        let mut gfx = crate::ui::settings_page::test_gfx();
+        let pal = super::super::metrics::Colours::new(false).pal;
+        let area = Rect::new(0.0, 0.0, 1280.0, 800.0);
+        let mut bmp = mdshared_text::Bitmap::new(1280, 800);
+        let mut anim = Animator::new();
+        let started = std::time::Instant::now();
+        page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, area, &Metrics::DEFAULT, false, &mut anim);
+        let mods = Mods::default();
+        page.key(&KeyName::Down, mods, None);
+        assert!(page.form.combo_open(model_id), "OpenAI model combo opens with 500 models");
+        page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, area, &Metrics::DEFAULT, false, &mut anim);
+        let body = page.form.body_rect();
+        let cover = page.popup_cover(&mut Painter::new(&mut mdshared_text::Bitmap::new(1, 1), &mut gfx, 1.0), body).unwrap();
+        // Scrolling works while the 500-model combo is open
+        assert!(page.wheel(cover.cx(), cover.cy(), 120.0));
+        // Typing narrows the 500 models and picks the matching id
+        page.key(&KeyName::Char('a'), Mods { ctrl: true, ..mods }, None);
+        page.key(&KeyName::Char('4'), mods, Some("model-499"));
+        assert!(page.form.combo_open(model_id));
+        page.key(&KeyName::Down, mods, None);
+        page.key(&KeyName::Enter, mods, None);
+        page.flush();
+        assert_eq!(page.ai_form.as_ref().unwrap().conn("openai").unwrap().model, "openrouter/model-499");
+        // Unknown model typed by hand stays allowed
+        page.key(&KeyName::Char('a'), Mods { ctrl: true, ..mods }, None);
+        page.key(&KeyName::Char('u'), mods, Some("my-custom-unlisted-model"));
+        page.key(&KeyName::Enter, mods, None);
+        assert_eq!(page.ai_form.as_ref().unwrap().conn("openai").unwrap().model, "my-custom-unlisted-model");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "500-model combo took {:?}", started.elapsed());
+        // Anthropic model row is also a combo
+        assert!(page.ai_connection_button("ai.select.anthropic"));
+        let ant_id = page.form_id(page.row_by_key("ai", "ai.c.anthropic.model").unwrap()).unwrap();
+        assert!(page.form.focus_row(ant_id));
+        page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, area, &Metrics::DEFAULT, false, &mut anim);
+        page.key(&KeyName::Down, mods, None);
+        assert!(page.form.combo_open(ant_id));
+    }
+
+    #[test]
+    fn openai_add_model_combo_adds_checkbox_and_unticking_removes_it() {
+        use crate::assistant::anthropic::ModelInfo;
+        use crate::assistant::config::{Kind, Settings};
+        let mut form = Settings::default();
+        form.add_named("openai", Kind::OpenAi, "openrouter");
+        let o = form.conn_mut("openai").unwrap();
+        o.model = "openai/gpt-4o-mini".into();
+        o.model_list = vec![
+            ModelInfo { id: "openai/gpt-4o-mini".into(), name: "GPT-4o mini".into() },
+            ModelInfo { id: "openai/o3-mini".into(), name: "o3 mini".into() },
+        ];
+        let mut page = Page::new(true, settings::Account::default());
+        page.ai_form = Some(form);
+        assert!(page.open_id("ai"));
+        let add_id = page.form_id(page.row_by_key("ai", "ai.c.openai.addModel").unwrap()).unwrap();
+        assert!(page.form.focus_row(add_id));
+        let mut gfx = crate::ui::settings_page::test_gfx();
+        let pal = super::super::metrics::Colours::new(false).pal;
+        let mut bmp = mdshared_text::Bitmap::new(1280, 900);
+        page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, Rect::new(0.0, 0.0, 1280.0, 900.0), true);
+        let mods = Mods::default();
+        // Pick from combo via keyboard: immediately adds checkbox row and clears the input
+        page.key(&KeyName::Char('o'), mods, Some("o3-mini"));
+        assert!(page.form.combo_open(add_id));
+        page.key(&KeyName::Down, mods, None);
+        page.key(&KeyName::Enter, mods, None);
+        assert_eq!(page.ai_form.as_ref().unwrap().conn("openai").unwrap().menu_models, ["openai/o3-mini"]);
+        let row_idx = page.row_by_key("ai", "ai.show-model.openai:openai/o3-mini").expect("added checkbox row");
+        assert!(page.rows[row_idx].on);
+        assert_eq!(page.rows[page.row_by_key("ai", "ai.c.openai.addModel").unwrap()].text, "");
+        // Unticking removes it
+        page.apply(page.control_id(row_idx), FormValue::Bool(false));
+        assert!(page.ai_form.as_ref().unwrap().conn("openai").unwrap().menu_models.is_empty());
+        assert!(page.row_by_key("ai", "ai.show-model.openai:openai/o3-mini").is_none());
     }
 
     #[test]
