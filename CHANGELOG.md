@@ -5,7 +5,7 @@ GitHub release, its first line is the note Hub shows, and a release is refused w
 has no section here. Before tagging, rename "Unreleased" to the version and the date, for
 example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
-## Unreleased
+## 0.20.0 — 2026-12-20
 
 Replies go to the right person in shared mailboxes and when mail comes from one of your own addresses; guests get their invitation when you add a meeting to someone else's calendar; a long folder keeps loading after you empty the list; contact search looks at company, title, phone and address; and text pasted from Word, Google Docs and web pages keeps its formatting.
 
@@ -24,7 +24,7 @@ Replies go to the right person in shared mailboxes and when mail comes from one 
 - Composer: text pasted from Word, Google Docs and web pages keeps its headings, lists with their numbers, tables, links, code blocks and colours in the formatted editor. Numbers Word makes itself, as in contract clauses, footnotes and table cells, come along as text. Text colours from a dark page that could not be read on white are left out, and in dark mode mdmail shows pasted colours so that you can read them; the mail you send keeps the original ones.
 - Settings: signatures may be longer than about 2,000 characters. Your server decides; when it refuses one, mdmail says so and keeps what you typed.
 - Settings: Out of office says when the automatic reply has ended or has not started yet.
-- Filters: the text in a rule is always saved on one line.
+- Filters: the text in a rule is always saved on one line. After updating, look once at Settings > Filters and at the "Server rules" part of the script for anything you did not add.
 - Sign-in: mdmail only signs in through a server's own page over https.
 
 ## 0.19.2 — 2026-12-20
