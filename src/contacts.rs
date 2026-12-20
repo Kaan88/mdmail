@@ -148,15 +148,180 @@ pub fn sender_photo(account: &str, email: &str) -> Option<crate::avatars::Contac
 
 pub fn card_revision(id: &str) -> Option<u64> { ST.with(|s| s.borrow().revisions.get(id).copied()) }
 
-/// The cards the list shows (filter and search applied).
-pub fn shown_cards() -> Vec<Value> {
-    let dupes = crate::contacts_x::dupe_ids();
+/// The app's own "Trusted Senders" book (mdmail `trustbook` and Bulwark
+/// `TRUSTED_SENDERS_BOOK_NAME`): exact name match, never a shared book.
+fn is_trusted_senders_book(book: &Value) -> bool {
+    book["isShared"] != true && book["name"].as_str() == Some(crate::trustbook::BOOK_NAME)
+}
+
+fn trusted_book_ids(books: &[Value]) -> HashSet<&str> {
+    books.iter().filter(|b| is_trusted_senders_book(b)).filter_map(|b| b["id"].as_str()).collect()
+}
+
+/// Whether a card belongs exclusively to Trusted Senders book(s); a card also filed in another
+/// book is still a regular contact (Bulwark #2108).
+fn is_trusted_only(card: &Value, trusted: &HashSet<&str>) -> bool {
+    if trusted.is_empty() { return false; }
+    let Some(books) = card["addressBookIds"].as_object() else { return false };
+    let mut any = false;
+    for (id, on) in books {
+        if *on != true { continue; }
+        if !trusted.contains(id.as_str()) { return false; }
+        any = true;
+    }
+    any
+}
+
+fn in_trusted_book(card: &Value, trusted: &HashSet<&str>) -> bool {
+    if trusted.is_empty() { return false; }
+    card["addressBookIds"].as_object().is_some_and(|books| {
+        books.iter().any(|(id, on)| *on == true && trusted.contains(id.as_str()))
+    })
+}
+
+/// Regular contacts (excludes cards filed only in "Trusted Senders").
+pub(crate) fn regular_cards() -> Vec<Value> {
     ST.with(|s| {
         let s = s.borrow();
-        let q = s.query.to_lowercase();
-        s.cards.iter().filter(|c| in_filter_x(c, &s.filter, &dupes)).filter(|c| {
-            q.is_empty() || full_name(c).to_lowercase().contains(&q) || all(c, "emails", "address").iter().any(|e| e.to_lowercase().contains(&q))
-        }).cloned().collect()
+        let trusted = trusted_book_ids(&s.books);
+        s.cards.iter().filter(|c| !is_trusted_only(c, &trusted)).cloned().collect()
+    })
+}
+
+/// Cards eligible for duplicate detection and merging (never cards in "Trusted Senders").
+pub(crate) fn mergeable_cards() -> Vec<Value> {
+    ST.with(|s| {
+        let s = s.borrow();
+        let trusted = trusted_book_ids(&s.books);
+        s.cards.iter().filter(|c| !in_trusted_book(c, &trusted)).cloned().collect()
+    })
+}
+
+/// Whether `card` belongs to any loaded "Trusted Senders" book.
+pub(crate) fn in_trusted_senders_book(card: &Value) -> bool {
+    ST.with(|s| {
+        let s = s.borrow();
+        let trusted = trusted_book_ids(&s.books);
+        in_trusted_book(card, &trusted)
+    })
+}
+
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() { return true; }
+    if haystack.is_ascii() {
+        return needle_lower.is_ascii()
+            && haystack.as_bytes().windows(needle_lower.len()).any(|w| w.eq_ignore_ascii_case(needle_lower.as_bytes()));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+fn is_phone_sep(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '-' | '(' | ')' | '[' | ']' | '.' | '\u{2010}'..='\u{2014}' | '\u{2212}')
+}
+
+/// Normalized phone digits (with optional leading `+`) when the query is a phone number.
+fn phone_query(q: &str) -> Option<String> {
+    let mut out = String::with_capacity(q.len());
+    let mut has_digit = false;
+    for (i, ch) in q.chars().enumerate() {
+        if ch.is_ascii_digit() { has_digit = true; out.push(ch); }
+        else if ch == '+' && i == 0 { out.push(ch); }
+        else if is_phone_sep(ch) { continue; }
+        else { return None; }
+    }
+    has_digit.then_some(out)
+}
+
+fn phone_matches(number: &str, query: &str) -> bool {
+    let needle = query.as_bytes();
+    let mut chars = number.chars();
+    while let Some(first) = chars.next() {
+        if is_phone_sep(first) || first as u32 != needle[0] as u32 { continue; }
+        let mut rest = chars.clone();
+        if needle[1..].iter().all(|&b| rest.find(|&c| !is_phone_sep(c)).is_some_and(|c| c as u32 == b as u32)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn map_has(card: &Value, map: &str, field: &str, q: &str) -> bool {
+    card[map].as_object().is_some_and(|m| m.values().any(|v| v[field].as_str().is_some_and(|s| contains_ci(s, q))))
+}
+
+struct SearchQuery {
+    lower: String,
+    phone: Option<String>,
+}
+
+impl SearchQuery {
+    fn new(raw: &str) -> Option<Self> {
+        let lower = raw.trim().to_lowercase();
+        if lower.is_empty() { return None; }
+        let phone = phone_query(&lower);
+        Some(Self { lower, phone })
+    }
+
+    /// Match name, email, nickname, company, department, job title, phone or postal address
+    /// (Bulwark #2070), short-circuiting without building a combined string per card.
+    fn matches(&self, card: &Value) -> bool {
+        let q = self.lower.as_str();
+        if card["name"]["full"].as_str().is_some_and(|s| !s.is_empty() && contains_ci(s, q)) { return true; }
+        if let Some(comps) = card["name"]["components"].as_array() {
+            let mut count = 0usize;
+            for part in comps {
+                if let Some(v) = part["value"].as_str().filter(|s| !s.is_empty()) {
+                    if contains_ci(v, q) { return true; }
+                    count += 1;
+                }
+            }
+            if count > 1 && q.contains(char::is_whitespace) {
+                let joined: Vec<&str> = comps.iter().filter_map(|p| p["value"].as_str().filter(|s| !s.is_empty())).collect();
+                if contains_ci(&joined.join(" "), q) { return true; }
+            }
+        }
+        if map_has(card, "emails", "address", q) { return true; }
+        if map_has(card, "nicknames", "name", q) { return true; }
+        if let Some(orgs) = card["organizations"].as_object() {
+            for org in orgs.values() {
+                if org["name"].as_str().is_some_and(|s| contains_ci(s, q)) { return true; }
+                if org["units"].as_array().is_some_and(|units| {
+                    units.iter().any(|u| u["name"].as_str().is_some_and(|s| contains_ci(s, q)))
+                }) { return true; }
+            }
+        }
+        if map_has(card, "titles", "name", q) { return true; }
+        if let Some(phones) = card["phones"].as_object() {
+            for phone in phones.values() {
+                if let Some(num) = phone["number"].as_str() {
+                    if contains_ci(num, q) { return true; }
+                    if self.phone.as_deref().is_some_and(|pq| phone_matches(num, pq)) { return true; }
+                }
+            }
+        }
+        if let Some(addrs) = card["addresses"].as_object() {
+            for addr in addrs.values() {
+                if ["full", "fullAddress", "street", "locality", "region", "postcode", "country", "postOfficeBox", "extendedAddress"]
+                    .iter().any(|k| addr[*k].as_str().is_some_and(|s| contains_ci(s, q))) { return true; }
+                if addr["components"].as_array().is_some_and(|parts| {
+                    parts.iter().any(|p| p["value"].as_str().is_some_and(|s| contains_ci(s, q)))
+                }) { return true; }
+            }
+        }
+        false
+    }
+}
+
+/// The cards the list shows (filter and search applied).
+pub fn shown_cards() -> Vec<Value> {
+    let dupes = if current_filter() == "dupes:" { crate::contacts_x::dupe_ids() } else { HashSet::new() };
+    ST.with(|s| {
+        let s = s.borrow();
+        let q = SearchQuery::new(&s.query);
+        let trusted = trusted_book_ids(&s.books);
+        s.cards.iter()
+            .filter(|c| in_filter_x(c, &s.filter, &dupes, &trusted) && q.as_ref().is_none_or(|q| q.matches(c)))
+            .cloned().collect()
     })
 }
 
@@ -177,9 +342,9 @@ fn server_default_book(c: &Client) -> Option<String> {
     })
 }
 
-fn in_filter_x(c: &Value, f: &str, dupes: &std::collections::HashSet<String>) -> bool {
-    if f == "dupes:" { return c["id"].as_str().is_some_and(|i| dupes.contains(i)); }
-    in_filter(c, f)
+fn in_filter_x(c: &Value, f: &str, dupes: &HashSet<String>, trusted: &HashSet<&str>) -> bool {
+    if f == "dupes:" { return !in_trusted_book(c, trusted) && c["id"].as_str().is_some_and(|i| dupes.contains(i)); }
+    in_filter(c, f, trusted)
 }
 
 fn full_name(c: &Value) -> String {
@@ -441,7 +606,9 @@ pub(crate) fn category_catalog<'a>(cards: impl IntoIterator<Item = &'a Value>) -
     }).collect()
 }
 
-fn in_filter(c: &Value, f: &str) -> bool {
+fn in_filter(c: &Value, f: &str, trusted: &HashSet<&str>) -> bool {
+    if let Some(b) = f.strip_prefix("book:") { return c["addressBookIds"][b] == true; }
+    if is_trusted_only(c, trusted) { return false; }
     if f.is_empty() { return true; }
     if f == "uncat" { return keywords(c).is_empty(); }
     if f == "fav" { return is_favourite(c); }
@@ -449,14 +616,15 @@ fn in_filter(c: &Value, f: &str) -> bool {
         let key = category_key(k);
         return keywords(c).iter().any(|x| category_key(x) == key);
     }
-    if let Some(b) = f.strip_prefix("book:") { return c["addressBookIds"][b] == true; }
     true
 }
 
 /// Every category (keyword) in use, with its contact count, by name.
 pub fn all_keywords() -> Vec<(String, usize)> {
     ST.with(|s| {
-        let mut categories: Vec<_> = category_catalog(&s.borrow().cards).into_values().collect();
+        let s = s.borrow();
+        let trusted = trusted_book_ids(&s.books);
+        let mut categories: Vec<_> = category_catalog(s.cards.iter().filter(|c| !is_trusted_only(c, &trusted))).into_values().collect();
         categories.sort_by(|a, b| a.0.cmp(&b.0));
         categories
     })
@@ -481,8 +649,11 @@ fn nav(kind: &str, id: &str, label: &str, icon: &str, count: usize, header: &str
 pub fn nav_rows() -> (Vec<NavRow>, i32) {
     ST.with(|s| {
         let s = s.borrow();
-        let mut v = vec![nav("all", "", "All contacts", "\u{E77B}", s.cards.len(), "")];
-        v.push(nav("fav", "", "Starred", "\u{E734}", s.cards.iter().filter(|c| is_favourite(c)).count(), ""));
+        let trusted = trusted_book_ids(&s.books);
+        let all_count = s.cards.iter().filter(|c| !is_trusted_only(c, &trusted)).count();
+        let fav_count = s.cards.iter().filter(|c| !is_trusted_only(c, &trusted) && is_favourite(c)).count();
+        let mut v = vec![nav("all", "", "All contacts", "\u{E77B}", all_count, "")];
+        v.push(nav("fav", "", "Starred", "\u{E734}", fav_count, ""));
         // `depth` is the row's index within its section (the sidebar tints groups and lays
         // categories out as a two-column chip grid by it)
         for (i, b) in s.books.iter().enumerate() {
@@ -493,7 +664,7 @@ pub fn nav_rows() -> (Vec<NavRow>, i32) {
             r.depth = i as i32;
             v.push(r);
         }
-        let uncat = s.cards.iter().filter(|c| keywords(c).is_empty()).count();
+        let uncat = s.cards.iter().filter(|c| !is_trusted_only(c, &trusted) && keywords(c).is_empty()).count();
         drop(s);
         // duplicates (Bulwark contact-duplicates-view). A server "Directory" row used to follow
         // it, behind a principals capability check nothing ever set, so it never showed. That
@@ -521,14 +692,15 @@ pub fn contact_rows() -> Vec<ContactRow> {
     let p = crate::settings::Settings::load();
     let by_letter = p.bool("groupContactsByLetter", true);
     let by_last = p.bool("sortContactsByLastName", false);
-    let dupes = crate::contacts_x::dupe_ids();
+    let dupes = if current_filter() == "dupes:" { crate::contacts_x::dupe_ids() } else { HashSet::new() };
     ST.with(|s| {
         let s = s.borrow();
-        let q = s.query.to_lowercase();
+        let q = SearchQuery::new(&s.query);
+        let trusted = trusted_book_ids(&s.books);
         let mut last = String::new();
-        let mut shown: Vec<(String, &Value)> = s.cards.iter().filter(|c| in_filter_x(c, &s.filter, &dupes)).filter(|c| {
-            q.is_empty() || full_name(c).to_lowercase().contains(&q) || all(c, "emails", "address").iter().any(|e| e.to_lowercase().contains(&q))
-        }).map(|c| (sort_name(c, by_last), c)).collect();
+        let mut shown: Vec<(String, &Value)> = s.cards.iter()
+            .filter(|c| in_filter_x(c, &s.filter, &dupes, &trusted) && q.as_ref().is_none_or(|q| q.matches(c)))
+            .map(|c| (sort_name(c, by_last), c)).collect();
         shown.sort_by_key(|(k, _)| k.to_lowercase());
         shown.into_iter().map(|(key, c)| {
             let name = full_name(c);
@@ -922,5 +1094,153 @@ mod write_tests {
         assert_eq!(default_book_in(&[json!({"id": "a"}), json!({"id": "b", "isDefault": true})]).as_deref(), Some("b"));
         assert_eq!(default_book_in(&[json!({"id": "a"})]).as_deref(), Some("a"));
         assert_eq!(default_book_in(&[]), None);
+    }
+
+    #[test]
+    fn search_matches_extended_fields_and_phone_formatting() {
+        let books = vec![json!({"id": "b1", "name": "Personal", "isDefault": true})];
+        let cards = vec![
+            json!({
+                "id": "c-carol", "addressBookIds": {"b1": true},
+                "name": {"full": "Carol Vance"},
+                "nicknames": {"k0": {"name": "Rocket"}},
+                "emails": {"e0": {"address": "carol@example.org"}},
+                "organizations": {"o0": {"name": "Acme Corp", "units": [{"name": "Purchasing"}, {"name": "Logistics"}]}},
+                "titles": {"t0": {"name": "Buyer", "kind": "title"}, "t1": {"name": "Auditor", "kind": "role"}},
+                "phones": {
+                    "p0": {"number": "+1 (555) 014-7000"},
+                    "p1": {"number": "+1 555 0100 ext. 12"}
+                },
+                "addresses": {"a0": {"components": [
+                    {"kind": "name", "value": "12 Example Street"},
+                    {"kind": "locality", "value": "Springfield"},
+                    {"kind": "postcode", "value": "97477"}
+                ]}},
+                "notes": {"n0": {"note": "Secret note only"}}
+            }),
+            json!({
+                "id": "c-grace", "addressBookIds": {"b1": true},
+                "name": {"components": [{"kind": "given", "value": "Grace"}, {"kind": "surname", "value": "Hopper"}]},
+                "phones": {"p0": {"number": "030.123.4567"}, "p1": {"number": "+44 [20] 7946-0000"}},
+                "addresses": {"a0": {"locality": "München", "region": "Bavaria", "country": "Germany"}}
+            }),
+        ];
+        install(books, cards);
+        set_filter("");
+        let ids = |q: &str| -> Vec<String> {
+            search(q);
+            let shown: Vec<String> = shown_cards().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+            let rows: Vec<String> = contact_rows().iter().map(|r| r.id.clone()).collect();
+            let mut s_sorted = shown.clone(); s_sorted.sort();
+            let mut r_sorted = rows; r_sorted.sort();
+            assert_eq!(s_sorted, r_sorted, "shown_cards and contact_rows must match for {q:?}");
+            s_sorted
+        };
+
+        assert_eq!(ids(""), ["c-carol", "c-grace"]);
+        assert_eq!(ids("   "), ["c-carol", "c-grace"]);
+        // Name (full and components-only) and email
+        assert_eq!(ids("carol"), ["c-carol"]);
+        assert_eq!(ids("grace hopper"), ["c-grace"]);
+        assert_eq!(ids("carol@example"), ["c-carol"]);
+        // Nickname, company, departments, job title and role
+        assert_eq!(ids("rocket"), ["c-carol"]);
+        assert_eq!(ids("acme"), ["c-carol"]);
+        assert_eq!(ids("purchasing"), ["c-carol"]);
+        assert_eq!(ids("logistics"), ["c-carol"]);
+        assert_eq!(ids("buyer"), ["c-carol"]);
+        assert_eq!(ids("auditor"), ["c-carol"]);
+        // Phone numbers ignoring spaces, dashes, brackets and dots when query is a number
+        for q in ["5550147000", "555-014-7000", "(555) 014.7000", "+15550147", "1 555 0147", "ext. 12"] {
+            assert_eq!(ids(q), ["c-carol"], "phone query {q:?}");
+        }
+        for q in ["030 123 4567", "030-123-4567", "44 20 7946", "[20] 7946.0000"] {
+            assert_eq!(ids(q), ["c-grace"], "phone query {q:?}");
+        }
+        // Non-numeric or punctuation-only queries do not trigger separator-stripped phone matching
+        assert_eq!(phone_query("room 555"), None);
+        assert_eq!(phone_query("---"), None);
+        assert_eq!(phone_query("()"), None);
+        assert_eq!(phone_query("+"), None);
+        assert!(ids("room 555").is_empty());
+        assert!(ids("---").is_empty());
+        assert!(ids("()").is_empty());
+        // Postal address (structured components and flat fields)
+        for q in ["example street", "springfield", "97477"] {
+            assert_eq!(ids(q), ["c-carol"], "address query {q:?}");
+        }
+        for q in ["münchen", "MÜNCHEN", "bavaria", "germany"] {
+            assert_eq!(ids(q), ["c-grace"], "address query {q:?}");
+        }
+        // Accent-insensitive search is intentionally not done here
+        assert!(ids("munchen").is_empty());
+        // Notes are not part of Bulwark 1.23 contact search
+        assert!(ids("secret note").is_empty());
+        search("");
+    }
+
+    #[test]
+    fn trusted_senders_book_stays_out_of_all_uncat_dupes_and_search_but_opens_directly() {
+        let books = vec![
+            json!({"id": "b-main", "name": "Personal", "isDefault": true}),
+            json!({"id": "b-trusted", "name": "Trusted Senders"}),
+            json!({"id": "b-loose-case", "name": "trusted senders"}),
+            json!({"id": "b-loose-sub", "name": "My Trusted Senders"}),
+            json!({"id": "b-shared", "name": "Trusted Senders", "isShared": true}),
+        ];
+        let cards = vec![
+            json!({"id": "c-alice", "addressBookIds": {"b-main": true}, "name": {"full": "Alice Smith"}, "emails": {"e0": {"address": "alice@example.com"}}}),
+            json!({"id": "c-trusted-alice", "addressBookIds": {"b-trusted": true}, "name": {"full": "Alice Smith"}, "emails": {"e0": {"address": "alice@example.com"}}}),
+            json!({"id": "c-trusted-news", "addressBookIds": {"b-trusted": true}, "name": {"full": "Newsletter"}, "emails": {"e0": {"address": "news@example.org"}}}),
+            json!({"id": "c-in-both", "addressBookIds": {"b-main": true, "b-trusted": true}, "name": {"full": "Bob Jones"}, "emails": {"e0": {"address": "bob@example.com"}}, "keywords": {"vip": true}}),
+            json!({"id": "c-loose-case", "addressBookIds": {"b-loose-case": true}, "name": {"full": "Cara"}, "emails": {"e0": {"address": "cara@example.org"}}}),
+            json!({"id": "c-loose-sub", "addressBookIds": {"b-loose-sub": true}, "name": {"full": "Dan"}, "emails": {"e0": {"address": "dan@example.org"}}}),
+            json!({"id": "c-shared", "addressBookIds": {"b-shared": true}, "name": {"full": "Eve"}, "emails": {"e0": {"address": "eve@example.org"}}}),
+        ];
+        install(books, cards);
+        set_filter("");
+        search("");
+
+        // Sidebar counts: All contacts, No category and Duplicates exclude trusted-only cards;
+        // loose book names and shared books are untouched; Trusted Senders book keeps its own row/count.
+        let (rows, _) = nav_rows();
+        let count_of = |kind: &str, id: &str| rows.iter().find(|r| r.kind == kind && r.id == id).map(|r| r.count.as_str());
+        assert_eq!(count_of("all", ""), Some("5"));
+        assert_eq!(count_of("uncat", ""), Some("4"));
+        assert_eq!(count_of("book", "b-trusted"), Some("3"));
+        assert_eq!(count_of("dupes", ""), None, "trusted sender matching Alice is not a duplicate");
+
+        let ids = || -> Vec<String> {
+            let mut shown: Vec<String> = shown_cards().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+            let mut list: Vec<String> = contact_rows().iter().map(|r| r.id.clone()).collect();
+            shown.sort();
+            list.sort();
+            assert_eq!(shown, list);
+            shown
+        };
+
+        // All contacts shows real contacts (including a real contact sharing an email with a trusted sender,
+        // a card filed in both books, and cards in loosely-named or shared books)
+        assert_eq!(ids(), ["c-alice", "c-in-both", "c-loose-case", "c-loose-sub", "c-shared"]);
+
+        // Search inside All contacts follows the same rule
+        search("news@example.org");
+        assert!(ids().is_empty());
+        search("alice@example.com");
+        assert_eq!(ids(), ["c-alice"]);
+        search("");
+
+        // No category excludes trusted-only cards and categorized cards
+        set_filter("uncat");
+        assert_eq!(ids(), ["c-alice", "c-loose-case", "c-loose-sub", "c-shared"]);
+
+        // Opening the Trusted Senders book itself shows its cards and searches them
+        set_filter("book:b-trusted");
+        assert_eq!(ids(), ["c-in-both", "c-trusted-alice", "c-trusted-news"]);
+        search("news@example.org");
+        assert_eq!(ids(), ["c-trusted-news"]);
+
+        set_filter("");
+        search("");
     }
 }

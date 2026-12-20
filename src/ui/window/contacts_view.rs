@@ -458,6 +458,10 @@ impl Shell {
         if sets.is_empty() { return; }
         let cards: Option<Vec<Vec<_>>> = sets.iter().map(|set| set.ids.iter().map(|id| contacts::card(id)).collect()).collect();
         let Some(cards) = cards else { self.contacts_failed(cx, contacts_x::CONTACT_CHANGED.into()); return; };
+        if cards.iter().any(|set| set.iter().any(contacts::in_trusted_senders_book)) {
+            self.contacts_failed(cx, contacts_x::TRUSTED_MERGE_BLOCKED.into());
+            return;
+        }
         if let Some(client) = self.live() {
             self.contacts_job("Checking merge…");
             std::thread::spawn(move || {
@@ -511,7 +515,11 @@ impl Shell {
             let cards: Option<Vec<_>> = review.selection.ids.iter().map(|id| contacts::card(id)).collect();
             let cards = cards.filter(|cards| cards.iter().position(|card| card["id"] == review.books.keep_id)
                 .is_some_and(|keep| review.books.agrees(cards, keep)));
-            if let Some(cards) = cards { sets.push((review, cards)); }
+            if let Some(cards) = cards {
+                if cards.iter().any(contacts::in_trusted_senders_book) {
+                    skipped.push((review.label, contacts_x::TRUSTED_MERGE_BLOCKED.into()));
+                } else { sets.push((review, cards)); }
+            }
             else { skipped.push((review.label, contacts_x::CONTACT_CHANGED.into())); }
         }
         match self.live() {
