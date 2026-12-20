@@ -5,6 +5,27 @@ GitHub release, its first line is the note Hub shows, and a release is refused w
 has no section here. Before tagging, rename "Unreleased" to the version and the date, for
 example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
+## Unreleased
+
+Replies go to the right person in shared mailboxes and when mail comes from one of your own addresses; guests get their invitation when you add a meeting to someone else's calendar; a long folder keeps loading after you empty the list; and contact search looks at company, title, phone and address.
+
+- Reply: in a shared mailbox, a reply goes to the person who wrote instead of to the mailbox itself, and the message you answered there is marked as answered.
+- Reply: mail someone else sent from one of your own addresses, such as a colleague writing as info@, is answered to that address and sent from the one it reached; a message from your website's contact form is answered to the visitor. Both used to open with nobody in To.
+- Reply: replying to a message that has not loaded yet now loads it first, as Forward does, so the reply has its quoted text and goes to its Reply-To address. If you do something else meanwhile, no reply opens.
+- Mail: after you delete, move or archive everything the list had loaded of a long folder, the next messages load by themselves. The list showed as empty until you opened the folder again.
+- Mail: "Always move from sender" made from a message that looked like spam, but reached your Inbox because the sender is a contact or was answering you, now also moves the sender's next ones.
+- Mail: when mdmail can't confirm that a one-click unsubscribe link comes from the sender, it unsubscribes by email if the sender offers that, asking first as always. It used to open a web page that often fails.
+- Conversations: some messages that were cut off after a few lines now show in full.
+- Calendar: a meeting with guests in a calendar someone shared with you is now organised by that calendar's owner, with you as the sender (a group's calendar: by the group alone). Stalwart only sends invitations for the owner's address, so guests got none before.
+- Calendar: when several of your addresses are invited to a meeting and one has answered, mdmail no longer asks you to answer again.
+- Calendar: an invitation to an address with a letter such as ü near its start can't close mdmail.
+- Tasks and events: notes written as formatted text, as Outlook does, show as text with their links and line breaks instead of raw tags, and editing them saves plain text.
+- Contacts: search also looks at company, department, job title, phone numbers and postal addresses. Trusted senders no longer fill up All contacts or show under Duplicates, and can't be merged away.
+- Settings: signatures may be longer than about 2,000 characters. Your server decides; when it refuses one, mdmail says so and keeps what you typed.
+- Settings: Out of office says when the automatic reply has ended or has not started yet.
+- Filters: the text in a rule is always saved on one line.
+- Sign-in: mdmail only signs in through a server's own page over https.
+
 ## 0.19.2 — 2026-12-20
 
 Cells copied from Excel paste as a table; with the Servo reader, long and wide messages show scrollbars and Copy code works; the AI assistant can do much more of what you can: write and revise mail, plan repeating events with guests, and manage contacts, Files, filters and calendars, always asking before it emails anyone or deletes mail, events, contacts or files; attachments open in mdmail's own preview; and on Windows, notifications no longer fill up memory and the Servo reader shows emoji in colour. Includes everything from 0.19.0.
