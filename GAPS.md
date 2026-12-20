@@ -443,6 +443,24 @@ Reviewers' notes left for later under the owner's bar (realistic problems were f
 - **Servo reader (#73 review r2):** the 15 s start-up timeout can switch Servo off for the session if a slow shell becomes ready just after it fires (`src/ui/webview/win_servo.rs:221`); the status probe can still say "starting" after the view failed (`src/ui/webview/servo.rs:154`); the teardown test may drop the view before its first load (`engines/servo/tests/engine.rs:187`); the bench times the first message after `open` returns, leaving out Servo's start-up, and labels runs by the requested engine (`tools/servo-desktop-check.py:843`, `:845`). Drag-select copy fails in the desktop check on both engines.
 - **Narrow reader (#76 review r4):** reopening a kept conversation can apply a stale read mark to a card from another folder (`src/ui/window.rs:2748`); the reopen test stops before timer scheduling and receipt dispatch.
 
+## Later (0.19.1 reviews, 2026-12-20)
+
+Low or unlikely findings from the Neon and Opus reviews of #157 and #158 that did not block a merge.
+
+- **Tables from Excel (#157):** a one-row or one-column table copied inside mdmail pastes back as lines; one
+  row from Google Sheets pastes as lines; a partial table row copied in Firefox becomes a table; a range of two
+  rows and two columns or more with one filled cell stays a mostly empty table; an all-empty Excel range pastes
+  a picture. No test for one filled cell of many, or for reopening a one-row draft.
+- **Servo scrollbars (#158):** a box inside a message that scrolls by itself (`overflow:auto`) shows no bar,
+  and can move by up to 12 px when the page is fitted again; holding the button on the track moves one page
+  only; the wheel in a conversation on a scaled display uses device pixels; a message opened after one with a
+  shorter header can show its bar about 150 ms late and wrap again; a wide message's card cut by the pane's
+  edge is laid out a few times more per scroll step (`hbFit`, `src/mailview.rs`). The wait timer and the
+  diagonal wheel have no tests of their own.
+- **Servo pointer (#158):** a button held while the view is loaded again or the engine is switched stays in
+  `View::down` until its next press (`src/ui/webview/servo.rs`); in a view about 60 px wide a release outside
+  can count as a click.
+
 ## Later (0.19.0 reviews, 2026-12-19)
 
 Low or unlikely findings from the Neon and Opus reviews of #139–#154 that did not block a merge. Later
