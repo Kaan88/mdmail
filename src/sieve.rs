@@ -945,6 +945,11 @@ mod tests {
         }
         let script = super::generate(&[json!({"id": "r1", "name": "R", "conditions": [{"field": "subject", "comparator": "contains", "value": "a\r\n\r\nb\u{2028}c"}], "actions": [{"type": "star"}]})], "");
         assert!(script.contains(r#"header :contains "Subject" "a b c" {"#), "{script}");
+        // a folder, its id and a tag are one line as well
+        let script = super::generate_meta(&json!({"version": 1, "rules": [{"id": "r1", "name": "R", "conditions": [{"field": "all"}], "actions": [
+            {"type": "move", "value": "In\nbox", "mailboxId": "m\r\n1"}, {"type": "add_label", "value": "to\ndo"}]}]}), "", &["mailboxid".into()]);
+        let rules = &script[script.find("*/").unwrap()..];
+        for one in ["In box", "m 1", "to do"] { assert!(rules.contains(one), "{one}: {script}"); }
     }
 
     /// A script an earlier version (or Bulwark 1.22 and 1.23) saved has the value's line breaks in

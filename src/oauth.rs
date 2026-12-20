@@ -1208,6 +1208,34 @@ mod tests {
         }
     }
 
+    /// The account's discovery document can name a sign-in service elsewhere: one without https
+    /// stops the sign-in before the browser opens, and is never asked for a client id.
+    #[test]
+    fn a_sign_in_service_without_https_is_refused_before_the_browser_opens() {
+        for doc in [
+            r#"{"authorization_endpoint":"http://id.example.test/login","token_endpoint":"https://id.example.test/token"}"#,
+            r#"{"authorization_endpoint":"https://id.example.test/login","token_endpoint":"http://id.example.test/token"}"#,
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                for (status, body) in [("404 Not Found", "{}"), ("404 Not Found", "{}"), ("200 OK", doc)] {
+                    let (mut sock, _) = listener.accept().unwrap();
+                    read_fixture_request(&mut sock);
+                    fixture_reply(&mut sock, status, body);
+                }
+            });
+            let refused = sign_in(&base, "fixture", "mdmail", None, crate::app::attempt_generation(), &|_| panic!("the browser opened"));
+            assert!(refused.unwrap_err().contains("nothing was sent"), "{doc}");
+            server.join().unwrap();
+        }
+        // 0.0.0.0 reaches this computer on Linux, so a request would be counted
+        let (url, n) = fake_registration();
+        let meta = Meta { authorization: String::new(), token: String::new(), registration: Some(url.replace("127.0.0.1", "0.0.0.0")), revocation: None, scope: String::new(), external: true };
+        assert_eq!(client_id(&meta, REDIRECT, "mdmail", "openid", None), "mdmail");
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn password_code_transport_refuses_cleartext_except_on_loopback() {
         for base in ["https://mail.example.test", "http://127.0.0.1", "http://127.77.6.5:8080", "http://[::1]", "http://localhost:9090"] {
