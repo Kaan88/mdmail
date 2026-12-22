@@ -108,7 +108,7 @@ wry = { version = "=0.57.2", default-features = false, features = ["os-webview",
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06", "x11"] }
 keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust"] }
 # Match Secret Service items by attributes without opening a secret session.
-zbus = "4.4"
+zbus = "6.3"
 rfd = { version = "0.15", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
