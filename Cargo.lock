@@ -2682,7 +2682,7 @@ dependencies = [
  "windows-sys 0.60.2",
  "winit",
  "wry",
- "zbus 4.4.0",
+ "zbus 6.3.0",
  "zeroize",
 ]
 
@@ -5186,7 +5186,9 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -6578,6 +6580,8 @@ dependencies = [
  "serde",
  "serde_repr",
  "socket2",
+ "tokio",
+ "tracing",
  "uds_windows",
  "uuid",
  "windows-sys 0.61.2",
@@ -6796,6 +6800,7 @@ dependencies = [
  "futures-io",
  "rustix 1.1.6",
  "socket2",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 
