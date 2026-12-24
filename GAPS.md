@@ -133,6 +133,15 @@ planned, or delete it:
   of a single drag, and uses the paragraph for the hit area. Watch the next hosted runs for recurrence.
   The release runs this test too; there, re-run the failed job on the same tag.
 
+## Owner todos (2026-12-24)
+
+- **Later: the Servo reader is very slow with a big pasted Excel table.** A real message (the owner has the .eml)
+  renders very slowly in Servo. Its HTML part is about 2.9 MB: one table with 138 rows and about 6,700 cells, an
+  inline `style` on nearly every cell (about 13,900 in all), about 1,800 `class` attributes and one `<style>` block; no
+  pictures, no `colspan`. Find where the time goes (style matching, table layout, our dark conversion in
+  `email_dark.js`, or the shell's fitting and height passes in `mailview.rs`) and compare with WebView2 on the same
+  message. Possibly related: a page fitted again on every resize (`hbFit`).
+
 ## Owner todos (2026-12-21)
 
 - **Light mode for one message (#176).** The palette button (Alt+L) in the dark reader and on HTML
