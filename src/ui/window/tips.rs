@@ -254,6 +254,9 @@ impl Shell {
                 let r = self.reader.tool_rect(t)?;
                 over(format!("tool:{t:?}"), self.reader_tool_tip(t), r)
             }
+            Target::Part(part @ rp::Part::Banner(i, _)) if self.reader.banners.get(i as usize)?.key == "replied" => {
+                over("replied".into(), "Open your reply (Alt+R)".into(), self.reader.part_rect(part)?)
+            }
             Target::Part(part @ rp::Part::Lighting(card)) => {
                 let flip = match card {
                     Some(i) => self.reader.flipped_cards.contains(&self.reader.conv.as_ref()?.cards.get(i as usize)?.id),

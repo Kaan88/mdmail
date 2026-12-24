@@ -436,6 +436,7 @@ pub struct Rx {
     /// The list row the shown message (`msg`) was shown for: its page's reports and menus are of
     /// that row only (`body_ctx::page_is_open`).
     pub shown_row: Option<String>,
+    reply_link: Option<(String, String, String)>,
     /// Undo entries the last Ctrl+Z refused (a login not connected) and when: a second Ctrl+Z
     /// moments later skips them to the next one (`undoing::undo_pick`).
     pub undo_skip: (Vec<u64>, Option<std::time::Instant>),
@@ -2210,6 +2211,7 @@ impl Shell {
         }
         // and its conversation's neighbours, now that they are known
         self.prefetch_bodies(id, &crate::msgload::thread_rows(id, &thread));
+        self.find_sent_reply(id, &m, &thread, client);
         self.refresh_banners();
         self.want_thumbs();
     }
@@ -2253,6 +2255,33 @@ impl Shell {
         v
     }
 
+    fn find_sent_reply(&mut self, row: &str, m: &Value, thread: &[Value], client: Option<Arc<jmap::Client>>) {
+        self.rx.reply_link = None;
+        let Some(original) = m["messageId"][0].as_str().filter(|s| !s.is_empty() && s.len() <= 998) else { return };
+        let Some(c) = client else { return };
+        let Some(sent) = c.cached_sent_folder().or_else(|| if mail::foreign(row) { None } else { mail::role_id("sent") }) else { return };
+        let row = row.to_string();
+        if let Some((id, date)) = crate::reader::sent_reply(thread, &sent, original) {
+            let target = crate::unified::same_source(&row, crate::unified::real_id(&id));
+            self.rx.reply_link = Some((row, target, settings::long_stamp(&date)));
+            return;
+        }
+        if m["keywords"]["$answered"] != true { return; }
+        let guard = self.reader.guard.clone();
+        let original = original.to_string();
+        std::thread::spawn(move || {
+            let Ok(rows) = c.possible_replies(&sent, &original) else { return };
+            let Some((id, date)) = crate::reader::sent_reply(&rows, &sent, &original) else { return };
+            post::hop(move |sh, cx| {
+                if sh.reader.guard != guard || !guard.is_open(&row) { return; }
+                let target = crate::unified::same_source(&row, &id);
+                sh.rx.reply_link = Some((row, target, settings::long_stamp(&date)));
+                sh.refresh_banners();
+                cx.request_redraw_all();
+            });
+        });
+    }
+
     // ---------------- banners ----------------
 
     /// The open message's banners: the spam verdict, remote images blocked, then the reader's
@@ -2289,6 +2318,12 @@ impl Shell {
                 v.push(BannerView { key: "images".into(), severity: Severity::Warning, title: "Remote images are blocked".into(), message: message.into(), actions: acts, closable: true });
             }
         }
+        if let Some((row, _, date)) = &self.rx.reply_link {
+            if self.reader.guard.is_open(row) && self.rx.msg.is_some() {
+                v.push(BannerView { key: "replied".into(), severity: Severity::Info, title: String::new(), message: String::new(),
+                    actions: vec![("open".into(), format!("You replied on {date}"), true)], closable: false });
+            }
+        }
         if let Some(b) = self.scheduled_banner() { v.push(b); }
         for b in crate::reader::current_banners() {
             if self.rx.closed.contains(&b.id) { continue; }
@@ -2310,6 +2345,12 @@ impl Shell {
         self.rx.last = format!("banner {} {act}", b.key);
         let step = |b: Banner, s: Step| { crate::reader::set_banner_step(&id, b, s); };
         match (b.key.as_str(), act.as_str()) {
+            ("replied", "open") => {
+                if let Some((_, target, _)) = self.rx.reply_link.clone().filter(|(row, _, _)| row == &id) {
+                    self.open_message(cx, &target);
+                }
+                return;
+            }
             ("images", "show") => {
                 if crate::allow_images_now() { self.show_page(); }
                 self.rx.closed.insert("images".into());

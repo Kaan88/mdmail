@@ -20,6 +20,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Writing: Merged Excel headings span their columns in the rich editor and sent mail. Clear formatting also removes cell fills and borders.
 - Sender pictures: Quitting saves recent choices and a brand logo can expire while the computer sleeps.
 - Writing: If a recipient’s domain looks mistyped, click the suggested spelling beside it to correct that address.
+- Reading: The open message shows when you replied. Click the date or press Alt+R in the reader to open that reply.
 
 ## 0.21.0 — 2026-12-21
 

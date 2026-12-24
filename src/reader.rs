@@ -1868,3 +1868,36 @@ fn clean_full_refetch_reopens_the_links_without_dropping_other_keywords() {
     let reopened = cache.get("a", "long").unwrap();
     assert!(!full_body_current(crate::prepare_message_body(&reopened), &reopened, false, false).links_off);
 }
+
+/// Use the direct parent. An older References ancestor is not the answered message.
+pub(crate) fn sent_reply(rows: &[Value], sent: &str, original: &str) -> Option<(String, chrono::DateTime<chrono::Local>)> {
+    rows.iter().filter_map(|row| {
+        if row["mailboxIds"][sent] != true || row["keywords"]["$draft"] == true { return None; }
+        let direct = row["inReplyTo"].as_array().filter(|ids| !ids.is_empty());
+        let matches = match direct {
+            Some(ids) => ids.iter().any(|id| id.as_str() == Some(original)),
+            None => row["references"].as_array()?.last()?.as_str()? == original,
+        };
+        if !matches { return None; }
+        let date = chrono::DateTime::parse_from_rfc3339(row["sentAt"].as_str()?).ok()?;
+        Some((row["id"].as_str()?.to_owned(), date.with_timezone(&chrono::Local)))
+    }).max_by_key(|(_, date)| *date)
+}
+
+#[test]
+fn reply_banner_needs_a_sent_direct_reply_with_a_date() {
+    let sent = json!({"id":"one","mailboxIds":{"s":true},"sentAt":"2026-12-12T14:05:00Z","inReplyTo":["original"]});
+    let mut via_ref = sent.clone();
+    via_ref["id"] = json!("two");
+    via_ref["inReplyTo"] = Value::Null;
+    via_ref["references"] = json!(["ancestor", "original"]);
+    assert!(sent_reply(&[sent.clone()], "s", "original").is_some());
+    assert!(sent_reply(&[via_ref.clone()], "s", "original").is_some());
+    assert!(sent_reply(&[via_ref], "s", "ancestor").is_none());
+    for (field, value) in [("mailboxIds", json!({"inbox":true})), ("sentAt", Value::Null),
+        ("keywords", json!({"$draft":true})), ("inReplyTo", json!(["original-long"]))] {
+        let mut other = sent.clone();
+        other[field] = value;
+        assert!(sent_reply(&[other], "s", "original").is_none());
+    }
+}

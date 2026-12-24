@@ -4069,6 +4069,13 @@ impl Shell {
         if name == KeyName::Escape && focused != Some(Fid::Search) && self.reader_shown()
             && self.close_reader_source(cx) { return; }
         if matches!(focused, Some(Fid::Reader | Fid::ReaderDetails)) && self.reader_shown()
+            && matches!(name, KeyName::Char('r' | 'R')) && k.mods.alt && !k.mods.ctrl && !k.mods.shift {
+            if let Some(i) = self.reader.banners.iter().position(|b| b.key == "replied") {
+                if !k.repeat { self.banner_action(cx, i, 0); }
+                return;
+            }
+        }
+        if matches!(focused, Some(Fid::Reader | Fid::ReaderDetails)) && self.reader_shown()
             && matches!(name, KeyName::Char('l' | 'L')) && k.mods.alt && !k.mods.ctrl && !k.mods.shift {
             let card = match &self.reader.conv {
                 Some(c) => match c.focus_entry() {

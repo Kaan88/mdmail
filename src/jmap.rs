@@ -1712,12 +1712,35 @@ impl Client {
         Ok(m["mailboxIds"].as_object().map(|o| o.iter().filter(|(_, v)| **v == true).map(|(k, _)| k.clone()).collect()))
     }
 
+    /// Do not issue a Mailbox/get just to decorate the reader.
+    pub(crate) fn cached_sent_folder(&self) -> Option<String> {
+        self.roles.lock().ok()?.as_ref()?.1.get("sent").cloned()
+    }
+
+    /// One bounded request, no message bodies. Header filters match substrings,
+    /// so the reader verifies the parsed ids before offering a link.
+    pub(crate) fn possible_replies(&self, sent: &str, original: &str) -> R<Vec<Value>> {
+        let result = self.call(json!([
+            ["Email/query", {"accountId": self.account, "limit": 10, "filter": {
+                "operator": "AND", "conditions": [{"inMailbox":sent,"notKeyword":"$draft"},
+                {"operator":"OR","conditions":[{"header":["In-Reply-To", original]}, {"header":["References", original]}]}]
+            }}, "query"],
+            ["Email/get", {"accountId": self.account, "#ids":{"resultOf":"query","name":"Email/query","path":"/ids"},
+                "properties":["id","mailboxIds","keywords","sentAt","inReplyTo","references"]}, "replies"]
+        ]))?;
+        Ok(result.get(1).and_then(|r| r[1]["list"].as_array()).cloned().unwrap_or_default())
+    }
+
     pub fn thread_emails(&self, email_id: &str) -> R<Vec<Value>> {
+        let mut properties = email_list_properties();
+        if let Some(fields) = properties.as_array_mut() {
+            fields.extend([json!("inReplyTo"), json!("references")]);
+        }
         let r = self.call(json!([
             ["Email/get", {"accountId": self.account, "ids": [email_id], "properties": ["threadId"]}, "a"],
             ["Thread/get", {"accountId": self.account, "#ids": {"resultOf": "a", "name": "Email/get", "path": "/list/*/threadId"}}, "b"],
             ["Email/get", {"accountId": self.account, "#ids": {"resultOf": "b", "name": "Thread/get", "path": "/list/*/emailIds"},
-                "properties": email_list_properties()}, "c"]
+                "properties": properties}, "c"]
         ]))?;
         let mut emails = r[2][1]["list"].as_array().cloned().unwrap_or_default();
         for m in &mut emails { self.annotate_sender(m, false); }
@@ -6818,4 +6841,17 @@ fn a_reply_marks_its_original_answered_and_read_unless_turned_off() {
     assert!(crate::settings::default_bool(MARK_READ_ON_REPLY));
     crate::settings::set_pref(MARK_READ_ON_REPLY, json!(false));
     assert!(!mark_read_on_reply());
+}
+
+#[test]
+fn reply_lookup_combines_a_bounded_sent_query_and_header_projection() {
+    let client = Client::fake("https://reply.test", "account", &[], |calls| {
+        assert_eq!(calls.as_array().unwrap().len(), 2);
+        assert_eq!(calls[0][1]["filter"]["conditions"][0]["inMailbox"], "sent");
+        assert_eq!(calls[0][1]["limit"], 10);
+        assert_eq!(calls[1][1]["#ids"]["resultOf"], "query");
+        assert!(!calls[1][1]["properties"].as_array().unwrap().iter().any(|v| v == "bodyValues"));
+        Ok(vec![json!(["Email/query",{"ids":["r"]},"query"]), json!(["Email/get",{"list":[{"id":"r"}]},"replies"])])
+    });
+    assert_eq!(client.possible_replies("sent", "source").unwrap()[0]["id"], "r");
 }
