@@ -2244,16 +2244,7 @@ pub fn raster_mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 pub fn mime_for(name: &str) -> &'static str {
-    match name.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
-        "pdf" => "application/pdf", "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif",
-        "webp" => "image/webp", "svg" => "image/svg+xml", "txt" => "text/plain", "csv" => "text/csv", "html" | "htm" => "text/html",
-        "zip" => "application/zip", "doc" => "application/msword",
-        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "xls" => "application/vnd.ms-excel", "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "ppt" => "application/vnd.ms-powerpoint", "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        "ics" => "text/calendar", "eml" => "message/rfc822", "mp3" => "audio/mpeg", "mp4" => "video/mp4",
-        _ => "application/octet-stream",
-    }
+    mime_guess::from_path(name).first_raw().unwrap_or("application/octet-stream")
 }
 
 /// Bulwark lib/placeholder-check findUnfilledPlaceholders (English words): template fields
@@ -2801,6 +2792,18 @@ line two"), "{t:?}");
         assert_eq!(with_tag("Ann <ann@example.test>", "shop", "+"), "Ann <ann+shop@example.test>");
         assert_eq!(with_tag("ann@example.test", "shop", "-"), "ann-shop@example.test");
         assert_eq!(with_tag("Ann <ann@example.test>", "", "+"), "Ann <ann@example.test>");
+    }
+
+    #[test]
+    fn common_attachment_content_types() {
+        for (extension, mime) in [
+            ("odt", "application/vnd.oasis.opendocument.text"), ("HEIC", "image/heic"),
+            ("7z", "application/x-7z-compressed"), ("mov", "video/quicktime"),
+            ("json", "application/json"), ("md", "text/markdown"),
+            ("mp4", "video/mp4"), ("mp3", "audio/mpeg"),
+        ] {
+            assert_eq!(mime_for(&format!("file.{extension}")), mime);
+        }
     }
 
     #[test]
