@@ -280,8 +280,6 @@ pub struct Pool {
     main: MainPage,
     /// Card pictures asked for a screenshot, keyed by (tag, request).
     shots: HashMap<(u32, u64), CardPreview>,
-    /// What answering a card waits for: (message, kind) once its body lands.
-    then: Option<(String, Kind)>,
     /// A draft card's body on its way (it opens the composer when it lands).
     draft: Option<String>,
     /// Card bodies waiting to be fetched, and those on their way.
@@ -470,7 +468,6 @@ impl Shell {
         self.release_card_pages();
         self.rx.cards.prepared.clear();
         self.rx.cards.images.clear();
-        self.rx.cards.then = None;
         self.reader.conv = Some(conv);
         self.reader.open_scroll = true;
         self.reader.anchor = None;
@@ -761,21 +758,12 @@ impl Shell {
 
     /// The same for message `id` (a menu keeps the id: the cards' places can change while it is up).
     pub(super) fn card_answer_id(&mut self, cx: &mut Cx<'_, Msg>, kind: Kind, id: &str) {
-        let id = id.to_string();
-        let loaded = (self.reader.guard.current() == Some(id.as_str()) && self.rx.msg.is_some())
-            || self.reader.cards.get(&id).is_some_and(|b| b.msg.is_some());
-        if kind == Kind::Forward {
-            let cached = loaded.then(|| self.card_message(&id)).flatten();
-            return self.load_and_answer(cx, kind, &id, cached);
-        }
-        match (loaded, self.card_message(&id)) {
-            (true, Some(m)) => self.compose_answer(cx, kind, &id, &m),
-            _ => {
-                self.rx.cards.then = Some((id.clone(), kind));
-                self.load_card(cx, &id);
-                cx.request_redraw_all();
-            }
-        }
+        // All answers share the request, focus, selection and draft generation
+        // checks in load_and_answer. A header-only card is not a complete reply.
+        let loaded = (self.reader.guard.current() == Some(id) && self.rx.msg.is_some())
+            || self.reader.cards.get(id).is_some_and(|b| b.msg.is_some());
+        let cached = loaded.then(|| self.card_message(id)).flatten();
+        self.load_and_answer(cx, kind, id, cached);
     }
 
     /// The reply bar: Reply all to the newest message.
@@ -1208,10 +1196,10 @@ impl Shell {
             }
             Session::Live { .. } => {
                 // at most LOADS_MAX fetches at once (Expand all on a long conversation queues the
-                // rest); what the user asked for (an answer, a draft) goes first
-                // already on its way: what waits for it (an answer, a draft) is served when it lands
+                // rest); a requested draft goes first
+                // already on its way: a pending draft is served when it lands
                 if self.rx.cards.flying.contains(id) { return; }
-                let asked = self.rx.cards.then.as_ref().is_some_and(|(t, _)| t == id) || self.rx.cards.draft.as_deref() == Some(id);
+                let asked = self.rx.cards.draft.as_deref() == Some(id);
                 self.rx.cards.queue.retain(|q| q != id);
                 if asked { self.rx.cards.queue.insert(0, id.to_string()); } else { self.rx.cards.queue.push(id.to_string()); }
                 self.pump_loads();
@@ -1229,7 +1217,7 @@ impl Shell {
             let id = self.rx.cards.queue.remove(0);
             if self.rx.cards.flying.contains(&id) { continue; }
             let wanted = self.reader.conv.as_ref().and_then(|c| c.index_of(&id)).is_some_and(|i| self.reader.conv.as_ref().is_some_and(|c| c.is_open(i)))
-                || self.rx.cards.then.as_ref().is_some_and(|(t, _)| *t == id) || self.rx.cards.draft.as_deref() == Some(id.as_str());
+                || self.rx.cards.draft.as_deref() == Some(id.as_str());
             if !wanted {
                 // the card closed before its turn: its waiting body goes (it is asked for again
                 // when the card opens)
@@ -1283,16 +1271,10 @@ impl Shell {
                     if self.composer.is_none() && self.draft_is_ours(id) { self.compose_draft_from(cx, Some(id), &m); }
                     else { self.status = "This draft opens from the Drafts folder.".as_warning(); }
                 }
-                if let Some((_, kind)) = self.rx.cards.then.take_if(|(t, _)| t == id) {
-                    self.compose_answer(cx, kind, id, &m);
-                }
                 self.refresh_quick_who();
             }
             Err(e) => {
                 if let Some(b) = self.reader.cards.get_mut(id) { b.failed(e.clone()); }
-                if self.rx.cards.then.take_if(|(t, _)| t == id).is_some() {
-                    self.status = format!("Could not load the message: {e}").as_error();
-                }
                 if self.rx.cards.draft.as_deref() == Some(id) { self.rx.cards.draft = None; }
             }
         }

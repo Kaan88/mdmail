@@ -492,8 +492,6 @@ one: Stalwart 1.2.4 and 1.3.1 read it as UTC (`live_ics_utc_z_import`). What is 
 - **Left over from the reviews of those fixes (S each):** Shared reply address resolved via Principal/get (#176).
   Forward of mail that came in from one of the
   user's own addresses goes out from that address (Reply no longer does).
-- **An answer from a conversation card that is still loading** (`rx.cards.then`, `src/ui/window/thread_web.rs`)
-  opens even when the user has started something else meanwhile; `load_and_answer` has the checks it lacks.
 - **Bulwark 1.24 plugin sections (found in the review of #162, S):** a filter save in mdmail drops a `require`
   above the metadata and the section's `# END` line, so Bulwark no longer knows the section and the server may
   refuse the script (`parse`, `external_blocks`, `src/sieve.rs`). Traced on our side only.

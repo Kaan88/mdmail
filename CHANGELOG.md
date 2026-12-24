@@ -26,6 +26,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - If the shared calendar owner cannot be verified, saving a meeting explains why invitations were not sent.
 - Shared mailboxes with the same account ID on different servers keep their own addresses.
 - When a server refuses a signature, you see its reason when available.
+- A reply that is still loading in a conversation no longer opens over another task.
 
 ## 0.21.0 — 2026-12-21
 
