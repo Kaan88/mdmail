@@ -843,15 +843,16 @@ impl Shell {
         }
     }
 
-    /// Owner email of the shared mailbox holding row `id`, if it is a shared account whose JMAP
-    /// account name is an address (Bulwark #2194).
+    /// Prefer a resolved principal for a bare account name. Never query on the UI thread.
     pub(super) fn shared_mailbox_email(&self, id: &str) -> Option<String> {
         let (_, account, _) = crate::shared_mail::folder_ref(id)?;
-        let name = crate::shared_mail::names().into_iter()
-            .find(|a| a.id == account).map(|a| a.name)
-            .or_else(|| self.row_client(id).and_then(|c| c.session_snapshot()["accounts"][account]["name"].as_str().map(str::to_owned)))?;
-        let trimmed = name.trim();
-        trimmed.contains('@').then(|| trimmed.to_string())
+        crate::shared_mail::names().into_iter().find(|a| a.id == account)
+            .and_then(|a| a.email.or_else(|| a.name.contains('@').then(|| a.name.trim().to_owned())))
+            .or_else(|| {
+                let session = self.row_client(id)?.session_snapshot();
+                let name = session["accounts"][account]["name"].as_str()?.trim();
+                name.contains('@').then(|| name.to_owned())
+            })
     }
 
     /// `switch`: a message of another signed-in login (the unified view) is answered from that
@@ -4901,4 +4902,28 @@ mod after_send_tests {
         assert_eq!(shell.shared_mailbox_email(&row_with_email).as_deref(), Some("team@example.test"));
         assert_eq!(shell.shared_mailbox_email("plain-id"), None);
     }
+    #[test]
+    fn backlog_shared_reply_uses_the_principal_for_a_bare_name() {
+        let client = jmap::Client::fake("https://share.test", "me", &["urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:principals"], |calls| {
+            let body = match calls[0][0].as_str().unwrap() {
+                "Mailbox/get" => json!({"list":[{"id":"in","role":"inbox"}]}),
+                "Principal/get" => json!({"list":[{"id":"team","email":"team@example.test"}]}),
+                _ => panic!("unexpected request"),
+            };
+            Ok(vec![json!([calls[0][0],body,calls[0][2]])])
+        });
+        let mut session = client.session_snapshot();
+        session["accounts"] = json!({"team":{"name":"team","accountCapabilities":{"urn:ietf:params:jmap:mail":{}}}});
+        client.set_live_session(session);
+        let mut shell = Shell::new(true);
+        let login = client.login_key().to_owned();
+        let row = crate::unified::row_id(&login, Some("team"), "m");
+        let accounts = crate::shared_mail::fetch(&client, false).unwrap();
+        assert_eq!(accounts.len(), 1);
+        crate::shared_mail::install(client.state_key(), login, accounts);
+        shell.session = Session::Live { client: Arc::new(client) };
+        assert!(shell.shared_mailbox_email(&row).as_deref() == Some("team@example.test"));
+        crate::shared_mail::clear();
+    }
+
 }

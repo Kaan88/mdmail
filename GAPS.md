@@ -489,9 +489,8 @@ Low or unlikely findings from the Neon and Opus reviews of #157 and #158 that di
 The 13 bugs found by that comparison are fixed (branch `fx-upstream-bugs`). An `.ics` time ending in `Z` was never
 one: Stalwart 1.2.4 and 1.3.1 read it as UTC (`live_ics_utc_z_import`). What is left:
 
-- **Left over from the reviews of those fixes (S each):** a shared mailbox whose account name is not an address
-  still counts as nobody's, so a reply there can go to the mailbox (`shared_mailbox_email`,
-  `src/ui/window/composing.rs`; the calendar asks `Principal/get`). Forward of mail that came in from one of the
+- **Left over from the reviews of those fixes (S each):** Shared reply address resolved via Principal/get (#176).
+  Forward of mail that came in from one of the
   user's own addresses goes out from that address (Reply no longer does). When `Principal/get` fails, a meeting in
   a shared calendar is organised by the user without a word, and guests may get no invitation. Two servers with the
   same short account id could give the wrong shared address. Any refusal of a signature field reads "too long".

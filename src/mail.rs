@@ -1695,6 +1695,7 @@ fn shared_junk_lookup_does_not_use_a_same_named_primary_id() {
     let login = "member@example.test";
     install_mailboxes("own", "scope", vec![json!({"id": "same", "role": "junk"}), json!({"id": "other", "role": "inbox"})]);
     shared_mail::install("scope".into(), login.into(), vec![Account {
+            email: None,
         id: "shared".into(), name: "Team".into(), error: None,
         boxes: vec![json!({"id": "same", "role": "inbox"}), json!({"id": "other", "role": "junk"}),
             json!({"id": "bin", "role": "trash"})],
@@ -4537,6 +4538,7 @@ mod tests {
         set_view_login("login-a");
         set_conv_messages(vec![json!({"id":"same-email","subject":"A only"})]);
         shared_mail::install("A".into(), "login-a".into(), vec![Account {
+            email: None,
             id:"group".into(), name:"A group".into(), error:None, boxes:vec![json!({"id":"shared","name":"A shared"})],
         }]);
         let b = Client::fake("https://mx.example.test/B", "account", &[], |_| {
@@ -5146,6 +5148,7 @@ mod tests {
         let c = crate::jmap::Client::fake("https://hover-acl.example.test", "personal", &[], |_| panic!("rights should be cached"));
         c.set_live_session(json!({"accounts": {account: {"isReadOnly": false, "accountCapabilities": {"urn:ietf:params:jmap:mail": {}}}}}));
         shared_mail::install("personal".into(), login.into(), vec![shared_mail::Account {
+            email: None,
             id: account.into(), name: "Team".into(), error: None,
             boxes: vec![
                 json!({"id": "in", "myRights": {"mayRemoveItems": true}}),

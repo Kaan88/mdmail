@@ -14,6 +14,7 @@ pub const ACTION: &str = "all-mail:";
 pub struct Account {
     pub id: String,
     pub name: String,
+    pub email: Option<String>,
     pub boxes: Vec<Value>,
     pub error: Option<String>,
 }
@@ -59,9 +60,14 @@ pub fn fetch(c: &Client, rediscover: bool) -> Result<Vec<Account>, String> {
     for id in unified::shared_accounts(&session, &c.account) {
         let name = session["accounts"][&id]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&id).to_owned();
         match unified::mailboxes_of(c, &id) {
-            Ok(boxes) if !boxes.is_empty() => accounts.push(Account { id, name, boxes, error: None }),
+            Ok(boxes) if !boxes.is_empty() => {
+                let email = if name.contains('@') { Some(name.trim().to_owned()) } else {
+                    crate::cal_editor::fetch_account_owner(c, &id).and_then(|owner| owner.emails.into_iter().next())
+                };
+                accounts.push(Account { id, name, email, boxes, error: None });
+            }
             Ok(_) => {}
-            Err(error) => accounts.push(Account { id, name, boxes: vec![], error: Some(error) }),
+            Err(error) => accounts.push(Account { id, name, email: None, boxes: vec![], error: Some(error) }),
         }
     }
     Ok(accounts)
@@ -473,7 +479,7 @@ mod tests {
         let c = Client::fake("https://acl.example.test", "own", &[], |_| panic!("ACL preflight must not write"));
         let row = unified::row_id(LOGIN, Some("team"), "message");
         let m = json!({"mailboxIds": {"in": true}});
-        let account = Account { id: "team".into(), name: "Team".into(), error: None, boxes: vec![
+        let account = Account { email: None, id: "team".into(), name: "Team".into(), error: None, boxes: vec![
             json!({"id": "in", "role": "inbox", "myRights": {"maySetSeen": true, "maySetKeywords": false, "mayRemoveItems": true, "mayDelete": false}}),
             json!({"id": "archive", "role": "archive", "myRights": {"mayAddItems": false}}),
             json!({"id": "trash", "role": "trash", "myRights": {"mayAddItems": true}}),

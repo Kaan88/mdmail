@@ -5463,6 +5463,7 @@ mod search_action_tests {
         let inbox = crate::unified::row_id(&login, Some("team"), "in-hit");
         let trash = crate::unified::row_id(&login, Some("team"), "tr-hit");
         let install = |may_remove: bool, may_add| crate::shared_mail::install("search-acl".into(), login.clone(), vec![crate::shared_mail::Account {
+            email: None,
             id: "team".into(), name: "Team".into(), error: None,
             boxes: vec![
                 json!({"id": "in", "role": "inbox", "myRights": {"mayRemoveItems": true, "mayDelete": false}}),
@@ -5497,6 +5498,7 @@ mod search_action_tests {
         let head = crate::unified::row_id(login, Some("team"), "head");
         let sibling = crate::unified::row_id(login, Some("team"), "sibling");
         crate::shared_mail::install("search-buttons".into(), login.into(), vec![crate::shared_mail::Account {
+            email: None,
             id: "team".into(), name: "Team".into(), error: None,
             boxes: vec![
                 json!({"id": "in", "role": "inbox", "myRights": {"mayRemoveItems": true}}),

@@ -22,6 +22,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Writing: If a recipient’s domain looks mistyped, click the suggested spelling beside it to correct that address.
 - Reading: The open message shows when you replied. Click the date or press Alt+R in the reader to open that reply.
 - Replying also marks earlier unread messages in the conversation as read when marking on reply is on.
+- Replies can recognise a shared mailbox even when its name is not an address.
 
 ## 0.21.0 — 2026-12-21
 
