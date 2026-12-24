@@ -779,7 +779,7 @@ mod tests {
         // Red on the left, blue on the right. Compare the first pixel as well
         // as the dimensions to tell opposite rotations apart.
         let image = image::RgbImage::from_fn(32, 16, |x, _| {
-            image::Rgb(if x < 16 { [255, 0, 0] } else { [0, 0, 255] })
+            image::Rgb(if x < 16 { [u8::MAX, 0, 0] } else { [0, 0, u8::MAX] })
         });
         let mut jpeg = vec![];
         image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&image).unwrap();
