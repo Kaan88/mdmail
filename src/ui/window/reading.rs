@@ -1204,7 +1204,7 @@ impl Shell {
         let (html, script, bg, key) = match made {
             Some(p) => (p.html, p.script, p.bg, Some(p.key)),
             None => {
-                let Some((html, script, bg)) = crate::current_page(&settings::snapshot()) else { return };
+                let Some((html, script, bg)) = crate::current_page(&settings::snapshot(), self.reader.flip_light) else { return };
                 (html, script, bg, None)
             }
         };
@@ -4063,6 +4063,19 @@ impl Shell {
                 self.rx.last = "unsub start".into();
                 self.unsub_start(&id);
                 self.refresh_banners();
+                cx.request_redraw_all();
+            }
+            Part::Lighting(card) => {
+                if !crate::is_dark() { return; }
+                if let Some(i) = card {
+                    self.toggle_card_light(i as usize);
+                } else if self.reader.html {
+                    self.reader.flip_light = !self.reader.flip_light;
+                    self.drop_page_made();
+                    if let Some((html, script, bg)) = crate::current_page(&settings::snapshot(), self.reader.flip_light) {
+                        self.page_show(&html, script, &bg, true);
+                    }
+                }
                 cx.request_redraw_all();
             }
             Part::VerifiedBrand | Part::CardVerifiedBrand(_) => {}

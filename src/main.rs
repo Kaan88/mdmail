@@ -800,13 +800,13 @@ pub(crate) fn current_state() -> Option<(bool, bool, bool, bool)> {
 }
 
 /// The open message's reader page: the document, whether it carries our script, and its colour.
-pub(crate) fn current_page(prefs: &settings::Snapshot) -> Option<(String, bool, String)> {
+pub(crate) fn current_page(prefs: &settings::Snapshot, flip: bool) -> Option<(String, bool, String)> {
     let a = a11y::A11y::from(prefs, a11y::System::detect());
     CUR.with(|c| {
         let c = c.borrow();
         let cur = c.as_ref()?;
         mailview::set_links_off(cur.links_off);
-        Some(page(&shown_body(cur, a.plain_view), cur.allow, true, prefs, &a))
+        Some(message_page(&shown_body(cur, a.plain_view), cur.allow, true, prefs, &a, flip))
     })
 }
 
@@ -814,7 +814,7 @@ pub(crate) fn current_page(prefs: &settings::Snapshot) -> Option<(String, bool, 
 /// it the open message. Its remote content loads by the policy and the sender (or `images`), its
 /// links are off when it was reported as phishing. The document, whether it carries our script,
 /// its colour, and whether remote content was there and blocked.
-pub(crate) fn page_for(m: &Value, prepared: Prepared, images: bool, prefs: &settings::Snapshot) -> (String, bool, String, bool) {
+pub(crate) fn page_for(m: &Value, prepared: Prepared, images: bool, prefs: &settings::Snapshot, flip: bool) -> (String, bool, String, bool) {
     let a = a11y::A11y::from(prefs, a11y::System::detect());
     let links_off = ui::actions::links_off_at_open(m, false);
     let cur = current_for(prepared, images || allow_remote(m), links_off);
@@ -822,7 +822,7 @@ pub(crate) fn page_for(m: &Value, prepared: Prepared, images: bool, prefs: &sett
     // `page` reads the click-time link switch, which is the open message's: set for this page, put back
     let was = mailview::links_off();
     mailview::set_links_off(links_off);
-    let (html, script, bg) = page(&shown_body(&cur, a.plain_view), cur.allow, true, prefs, &a);
+    let (html, script, bg) = message_page(&shown_body(&cur, a.plain_view), cur.allow, true, prefs, &a, flip);
     mailview::set_links_off(was);
     (html, script, bg, blocked)
 }
@@ -1197,6 +1197,41 @@ pub fn set_dark(dark: bool) -> bool { DARK.with(|d| d.replace(dark)) != dark }
 /// when `recolor` (dark_mail.rs, email_dark.js) and the accessibility colour override is off;
 /// anything else is on white.
 fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Snapshot, a: &a11y::A11y) -> (String, bool, String) {
+    message_page(sanitized_body, images, recolor, prefs, a, false)
+}
+
+fn message_dark(dark: bool, always: bool, flip: bool) -> bool {
+    dark && (always == flip)
+}
+
+#[test]
+fn a_message_can_invert_either_reading_preference_only_in_dark_mode() {
+    for always in [false, true] {
+        assert_eq!(message_dark(true, always, false), !always);
+        assert_eq!(message_dark(true, always, true), always);
+        assert!(!message_dark(false, always, true));
+        assert!(!message_dark(false, always, false));
+    }
+}
+
+#[test]
+fn temporary_message_colours_switch_the_scheme_and_script() {
+    let was = is_dark();
+    set_dark(true);
+    for always in [false, true] {
+        let prefs = Arc::new(serde_json::Map::from_iter([("emailAlwaysLightMode".into(), Value::Bool(always))]));
+        let a = a11y::A11y::from(&prefs, a11y::System::default());
+        for flip in [false, true] {
+            let (html, script, _) = message_page("<p style='color:red'>x</p>", false, true, &prefs, &a, flip);
+            assert_eq!(html.contains("data-scheme=\"dark\""), always == flip);
+            assert_eq!(script, always == flip);
+        }
+        assert_eq!(settings::get_bool(&prefs, "emailAlwaysLightMode", false), always);
+    }
+    set_dark(was);
+}
+
+fn message_page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Snapshot, a: &a11y::A11y, flip: bool) -> (String, bool, String) {
     // no <base>, no meta refresh, no names that shadow `document` (mailview::sanitize_mail_html,
     // already applied on the fetch thread); in a message reported as phishing also no link
     // address (mailview::links_off), applied at render since that state can arrive later
@@ -1204,7 +1239,7 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
     // remote pictures that are blocked draw as quiet boxes, not the engine's broken-image glyph
     let placed = (!images).then(|| mailview::blocked_images(sanitized_body));
     let body: &str = placed.as_deref().unwrap_or(sanitized_body);
-    let dark = DARK.with(|d| d.get()) && !settings::get_bool(prefs, "emailAlwaysLightMode", false);
+    let dark = message_dark(is_dark(), settings::get_bool(prefs, "emailAlwaysLightMode", false), flip);
     let plain = body.starts_with("<pre>");
     let themed = dark && (plain || html_uncolored(body));
     let recolor = recolor && dark && !themed && !a.override_active();

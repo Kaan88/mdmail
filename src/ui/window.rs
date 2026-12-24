@@ -3226,7 +3226,7 @@ impl Shell {
             // has drawn in the new ones (R3); a conversation's cards take the window's card fill,
             // so they follow the window as before
             let live = self.rx.place == Some(crate::ui::webview::Place::Shown) && !self.rx.covered && self.reader.conv.is_none() && self.reader_shown();
-            match crate::current_page(&settings::snapshot()).filter(|_| self.reader.html && self.rx.msg.is_some()) {
+            match crate::current_page(&settings::snapshot(), self.reader.flip_light).filter(|_| self.reader.html && self.rx.msg.is_some()) {
                 Some((html, script, page_bg)) => if self.web.is_some() {
                     // the pages kept in the old colours can never show again
                     self.rx.kept.drop_kept();
@@ -4067,6 +4067,19 @@ impl Shell {
         let focused = self.focus.focused();
         if name == KeyName::Escape && focused != Some(Fid::Search) && self.reader_shown()
             && self.close_reader_source(cx) { return; }
+        if matches!(focused, Some(Fid::Reader | Fid::ReaderDetails)) && self.reader_shown()
+            && matches!(name, KeyName::Char('l' | 'L')) && k.mods.alt && !k.mods.ctrl && !k.mods.shift {
+            let card = match &self.reader.conv {
+                Some(c) => match c.focus_entry() {
+                    crate::ui::thread_view::Entry::Card(i) => (i != c.main).then_some(i as u16),
+                    _ => return,
+                },
+                None => None,
+            };
+            let part = rp::Part::Lighting(card);
+            if !k.repeat && self.reader.part_rect(part).is_some() { self.reader_part(cx, part); }
+            return;
+        }
         // Enter or Space on the keyboard's Actions button: that row's own menu
         if focused == Some(Fid::RowActions) && !k.repeat && matches!(name, KeyName::Enter | KeyName::Space) {
             if let Some(i) = self.mlist.sel.cursor() { self.row_action(cx, i, mlist::RowAction::More); }

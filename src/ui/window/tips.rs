@@ -254,6 +254,14 @@ impl Shell {
                 let r = self.reader.tool_rect(t)?;
                 over(format!("tool:{t:?}"), self.reader_tool_tip(t), r)
             }
+            Target::Part(part @ rp::Part::Lighting(card)) => {
+                let flip = match card {
+                    Some(i) => self.reader.flipped_cards.contains(&self.reader.conv.as_ref()?.cards.get(i as usize)?.id),
+                    None => self.reader.flip_light,
+                };
+                let mode = if settings::bool_pref("emailAlwaysLightMode", false) == flip { "light" } else { "dark" };
+                over(format!("lighting-{card:?}-{mode}"), format!("Show this message in {mode} mode (Alt+L)"), self.reader.part_rect(part)?)
+            }
             Target::Part(rp::Part::Unsub) => {
                 let r = self.reader.part_rect(rp::Part::Unsub)?;
                 over("unsub".into(), self.reader.unsub_tip.clone()?, r)

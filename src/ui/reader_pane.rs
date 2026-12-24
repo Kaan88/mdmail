@@ -585,6 +585,8 @@ pub enum Part {
     CardQuote(u16),
     CardAtt(u16, u16),
     CardImages(u16),
+    /// Invert the reading preference for this HTML body (None is the main page).
+    Lighting(Option<u16>),
     /// The "N messages in Trash" line: shows the messages the conversation leaves out.
     ConvHidden,
     /// The "•••" pill under a text body: shows or folds the quoted history.
@@ -744,6 +746,8 @@ pub enum ConvAnchor {
 
 pub struct Reader {
     pub guard: OpenGuard,
+    pub flip_light: bool,
+    pub flipped_cards: std::collections::HashSet<String>,
     pub mark: PendingMark,
     pub shown: Shown,
     pub head: Option<Head>,
@@ -881,6 +885,8 @@ impl Reader {
     pub fn new() -> Reader {
         Reader {
             guard: OpenGuard::default(),
+            flip_light: false,
+            flipped_cards: Default::default(),
             mark: PendingMark::default(),
             shown: Shown::Empty,
             head: None,
@@ -964,6 +970,8 @@ impl Reader {
     }
 
     fn reset_extras(&mut self) {
+        self.flip_light = false;
+        self.flipped_cards.clear();
         // another message: a drag of the old one ends (nothing scrolls the new one)
         self.drag_at = None;
         self.selecting = false;
@@ -2651,13 +2659,13 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         // the star tile (kit `.btn.subtle.icon`, 32 square) at the right of the sender row: it stars or unstars;
         // in a conversation the card has reply and more there instead (the star stays on the toolbar)
         let date_right = if conv {
-            card_buttons(p, m, &pal, rd, main_i, Rect::new(w - pad - 15.0 - 32.0, from_y, 32.0, 32.0), to_screen)
+            card_buttons(p, m, &pal, rd, main_i, rd.html, Rect::new(w - pad - 15.0 - 32.0, from_y, 32.0, 32.0), to_screen)
         } else {
             let star = Rect::new(w - pad - 32.0, from_y, 32.0, 32.0);
             if head.flagged { p.rbox(star, m.radius, pal.on); } else if rd.hover_part == Some(Part::Star) { p.rbox(star, m.radius, pal.hover); }
             p.icon(icons::STAR, 16.0, star.cx(), star.cy(), if head.flagged { tk::STAR } else { pal.muted });
             rd.geo.parts.push((Part::Star, to_screen(star)));
-            star.x - 12.0
+            lighting_button(p, m, &pal, rd, star, None, rd.html, to_screen) - 12.0
         };
         draw_sender_header(p, cols, m, rd, &head, &geo_c,
             FromLine { av, tx, date_right, card: None, card_details: None, visible: !conv || av.y < main_card.bottom() }, to_screen);
@@ -3448,14 +3456,36 @@ fn focus_mark(p: &mut Painter, pal: &mdshared_ui::theme::Palette, m: &Metrics, r
 
 
 /// A card's reply and more buttons at `more` (its right one); answers where the date ends.
-fn card_buttons(p: &mut Painter, m: &Metrics, pal: &mdshared_ui::theme::Palette, rd: &mut Reader, i: usize, more: Rect, to_screen: impl Fn(Rect) -> Rect) -> f32 {
+fn card_buttons(p: &mut Painter, m: &Metrics, pal: &mdshared_ui::theme::Palette, rd: &mut Reader, i: usize, html: bool, more: Rect, to_screen: impl Fn(Rect) -> Rect) -> f32 {
     let reply = Rect::new(more.x - 4.0 - 32.0, more.y, 32.0, 32.0);
     for (r, part, glyph) in [(reply, Part::CardReply(i as u16), icons::REPLY), (more, Part::CardMore(i as u16), icons::MORE)] {
         if rd.hover_part == Some(part) { p.rbox(r, m.radius, pal.hover); }
         p.icon(glyph, 14.0, r.cx(), r.cy(), pal.muted);
         rd.geo.parts.push((part, to_screen(r)));
     }
-    reply.x - 12.0
+    let card = rd.conv.as_ref().filter(|c| c.main != i).map(|_| i as u16);
+    lighting_button(p, m, pal, rd, reply, card, html, to_screen) - 12.0
+}
+
+fn lighting_button(p: &mut Painter, m: &Metrics, pal: &mdshared_ui::theme::Palette, rd: &mut Reader,
+    next: Rect, card: Option<u16>, html: bool, to_screen: impl Fn(Rect) -> Rect) -> f32 {
+    if !pal.dark || !html { return next.x; }
+    let part = Part::Lighting(card);
+    let r = Rect::new(next.x - 36.0, next.y, 32.0, 32.0);
+    if rd.hover_part == Some(part) { p.rbox(r, m.radius, pal.hover); }
+    p.icon(icons::PALETTE, 16.0, r.cx(), r.cy(), pal.muted);
+    rd.geo.parts.push((part, to_screen(r)));
+    r.x
+}
+
+#[test]
+fn message_lighting_ends_when_another_message_opens() {
+    let mut r = Reader::new();
+    r.opening("1", None, &[]);
+    r.flip_light = true;
+    r.flipped_cards.insert("2".into());
+    r.opening("3", None, &[]);
+    assert!(!r.flip_light && r.flipped_cards.is_empty());
 }
 
 /// An expanded card other than the open message's: its header, its body (text, or the slot of
@@ -3471,7 +3501,7 @@ fn draw_card(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: u
     p.frame(r, m.radius + 2.0, card_fill(&pal), pal.line);
     let (top, tx) = (r.y + 15.0, g.bx);
     let av = Rect::new(r.x + 15.0, top, 32.0, 32.0);
-    let date_right = card_buttons(p, m, &pal, rd, i, Rect::new(r.right() - 15.0 - 32.0, top, 32.0, 32.0), to_screen);
+    let date_right = card_buttons(p, m, &pal, rd, i, b.html, Rect::new(r.right() - 15.0 - 32.0, top, 32.0, 32.0), to_screen);
     let card_details = (b.state == Shown::Ready).then(|| rd.card_detail_key(&id));
     draw_sender_header(p, cols, m, rd, &b.head, g,
         FromLine { av, tx, date_right, card: Some(i as u16), card_details, visible: av.y < r.bottom() }, |part| {

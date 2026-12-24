@@ -1151,6 +1151,13 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    pub(super) fn toggle_card_light(&mut self, i: usize) {
+        let Some(id) = self.reader.conv.as_ref().and_then(|c| c.cards.get(i)).map(|k| &k.id) else { return };
+        if !self.reader.cards.get(id).is_some_and(|b| b.html) { return; }
+        if !self.reader.flipped_cards.remove(id) { self.reader.flipped_cards.insert(id.clone()); }
+        if let Some(w) = self.rx.cards.webs.iter_mut().find(|w| w.owner.as_ref() == Some(id)) { w.bg.clear(); }
+    }
+
     /// A card's "Show images": its page again, its remote content on (this message, this visit).
     pub(super) fn card_images(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
         let Some(id) = self.reader.conv.as_ref().and_then(|c| c.cards.get(i)).map(|k| k.id.clone()) else { return };
@@ -1596,7 +1603,7 @@ impl Shell {
             if wanted && w.bg != bg {
                 let id = w.owner.clone().unwrap_or_default();
                 if let (Some(m), Some(prep)) = (self.reader.cards.get(&id).and_then(|b| b.msg.clone()), self.rx.cards.prepared.get(&id).cloned()) {
-                    let (html, script, page_bg, blocked) = crate::page_for(&m, prep, self.rx.cards.images.contains(&id), &prefs);
+                    let (html, script, page_bg, blocked) = crate::page_for(&m, prep, self.rx.cards.images.contains(&id), &prefs, self.reader.flipped_cards.contains(&id));
                     w.web.set_background(&bg);
                     w.seq = w.web.reshow(&html, script, &page_bg);
                     w.bg = bg.clone();
@@ -1640,7 +1647,7 @@ impl Shell {
             };
             let (Some(m), Some(prep)) = (self.reader.cards.get(&id).and_then(|b| b.msg.clone()), self.rx.cards.prepared.get(&id).cloned()) else { continue };
             let images = self.rx.cards.images.contains(&id);
-            let (html, script, page_bg, blocked) = crate::page_for(&m, prep, images, &prefs);
+            let (html, script, page_bg, blocked) = crate::page_for(&m, prep, images, &prefs, self.reader.flipped_cards.contains(&id));
             let links_off = crate::ui::actions::links_off_at_open(&m, false);
             let w = &mut self.rx.cards.webs[at];
             w.web.set_links_off(links_off);
