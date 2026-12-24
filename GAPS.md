@@ -117,6 +117,14 @@ planned, or delete it:
 - B8 keeps every X- property, including large X-MS-CARDPICTURE blobs.
 - B6 rescues only `require` lines above the metadata.
 - B7 returns an empty body when the first line alone is too long. No workflow runs `tools/test_upstream_watch.py`.
+- From the check of the fixes: M1 gives no hint for a misspelt ending that is not a real one (`gmail.con`, `gmail.cm`);
+  apply the "same name, other ending" rule only when the ending is a known suffix. A reopened reply draft counts every
+  recipient saved in it as an original participant, so a typo saved in the draft loses its hint. In a very narrow
+  conversation (card under 220 px), an open light card is laid out wider than a parked one and re-wraps once. The unread
+  count of a message outside the loaded page can drop twice when a push refresh lands between Email/set's answer and the
+  list update (clamped; the next refresh corrects it).
+- Before the next release: remove the CHANGELOG line about links such as www.dhl.de; that fault existed only inside
+  #176, never in a release.
 
 ## Flaky test: Servo drag selection on macOS (2026-12-21)
 
