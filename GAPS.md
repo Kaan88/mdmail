@@ -99,6 +99,25 @@ planned, or delete it:
   geometry with a real Windows IME.
 - **Font pass (S) [G-092].** Compare font sizes and weights with Bulwark by view on the hidden desktop.
 
+## Later (PR #176 review, 2026-12-24)
+
+- TNEF attachment names should use `attOemCodepage` instead of guessing the encoding.
+- A crash between write and rename can leave a uniquely named `.tmp` file that nothing removes for callers without stale-file cleanup.
+- Rotating a picture for EXIF orientation can briefly double memory use outside the decode limits.
+- `zone_to_local` mixes bundled rules with the OS rules, which can be stale for Vancouver, Edmonton and Winnipeg.
+- Linux now links three versions of zbus.
+- M2 can show “You replied” for a scheduled reply or one still in Undo, only shows it on the open message, may match a forward with In-Reply-To and repeats the query after a miss.
+- E2 lets the caret enter a covered slot of a merged cell.
+- M1 puts Cc and Bcc hints after the To field in Tab order.
+- M3 also marks earlier unread messages in Trash or Junk as read.
+- The B5 test checks only the source text.
+- Alt+L and Alt+R are untested on macOS, where Option can change the character.
+- B2 refuses the whole save when the calendar owner can't be identified.
+- B4 drops the length hint when the server gives a reason.
+- B8 keeps every X- property, including large X-MS-CARDPICTURE blobs.
+- B6 rescues only `require` lines above the metadata.
+- B7 returns an empty body when the first line alone is too long. No workflow runs `tools/test_upstream_watch.py`.
+
 ## Flaky test: Servo drag selection on macOS (2026-12-21)
 
 - `ui::webview::servo::tests::the_shell_runs_in_servo` sometimes fails on the macOS runner at "a drag selects
@@ -106,6 +125,7 @@ planned, or delete it:
   50684758465, whose re-run passed). Run 50606348070 failed in the same test at another assertion. The retry
   added in 8388f2b3 was not enough. #176 waits for the message to receive the press and each held move
   of a single drag, and uses the paragraph for the hit area. Watch the next hosted runs for recurrence.
+  The release runs this test too; there, re-run the failed job on the same tag.
 
 ## Owner todos (2026-12-21)
 
