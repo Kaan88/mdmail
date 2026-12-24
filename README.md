@@ -94,10 +94,9 @@ it can't do.
 
 ## Install
 
-On Windows, install and update mdmail with [Hub](https://github.com/Kaan88/mdhub), or download
-the installer from [Releases](https://github.com/Kaan88/mdmail/releases). The same page has the
-macOS app (Apple silicon) and, for Linux x86-64, an AppImage and a `.deb`. The macOS app and the
-AppImage update themselves; install a newer `.deb` by hand.
+On Windows, download the installer from [Releases](https://github.com/Kaan88/mdmail/releases). The
+same page has the macOS app (Apple silicon) and, for Linux x86-64, an AppImage and a `.deb`. mdmail
+updates itself on Windows, on macOS and as an AppImage; install a newer `.deb` by hand.
 
 The macOS app isn't notarized by Apple. If macOS blocks it the first time, allow it in **System
 Settings > Privacy & Security > Open Anyway**.

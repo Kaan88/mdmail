@@ -1,4 +1,5 @@
-//! The Windows setup manifest produced by mdmail's Hub release writer.
+//! `hub.txt`, the Windows setup manifest that `tools/write-hub-txt.ps1` writes for every release. The
+//! name is that of Hub, a retired launcher; it stays because installed copies read it.
 use mdshared_app::update::{Version, MAX_NOTES_BYTES};
 use std::collections::HashMap;
 
@@ -24,7 +25,7 @@ impl Offer {
     pub fn release_page(&self) -> String { format!("{RELEASES}/tag/v{}", self.version) }
 }
 
-/// Hub accepts several platform and package formats. The updater only consumes
+/// The format has several platforms and package kinds. The updater only consumes
 /// the Windows x64 per-user setup format emitted by mdmail's release workflow.
 pub(super) fn parse(bytes: &[u8]) -> Result<Offer, String> {
     if bytes.len() > 16 * 1024 { return Err("hub.txt is too large.".into()); }

@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   Reads the CHANGELOG.md entry of one version (the release workflow's source for the GitHub release
-  body, Hub's one-line note and the release-notes-<version>.md asset). Runs locally too.
+  body, hub.txt's one-line note and the release-notes-<version>.md asset). Runs locally too.
 
 .EXAMPLE
   pwsh tools/changelog-notes.ps1 -Version 1.2.0                       # prints the entry
@@ -10,10 +10,10 @@
   An entry is the text under a heading "## <version>" or "## <version> - <date>" (a leading v and
   [brackets] are accepted) up to the next "## " heading. "## Unreleased" is never an entry: the
   release is blocked until it has been renamed to the version. Exits 1, writing nothing, when the
-  version has no entry, the entry is empty or it is over 64 KiB (Hub's limit for notes.file).
+  version has no entry, the entry is empty or it is over 64 KiB.
 
   Outputs an object: Body (the entry without its heading) and OneLine (its first line that is not
-  a heading, without the list marker: the note Hub shows; write-hub-txt.ps1 cuts it to 1024 bytes).
+  a heading, without the list marker: the note in hub.txt; write-hub-txt.ps1 cuts it to 1024 bytes).
   With -Out the body is also written there as UTF-8 without a BOM.
 #>
 [CmdletBinding()]

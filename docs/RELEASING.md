@@ -1,12 +1,12 @@
 # Releasing mdmail 0.5.0
 
-Hub and the in-app updater use the same public GitHub release and per-user Windows
-installer. The in-app updater follows stable releases. Pre-releases stay on their
+The in-app updater uses the public GitHub release and the per-user Windows
+installer. It follows stable releases. Pre-releases stay on their
 own GitHub release pages.
 
 1. Add a `## 0.5.0` entry to `CHANGELOG.md` with the release highlights. The complete
-   entry must fit within 64 KiB of UTF-8. Hub uses the first text line as its short
-   note. Check the entry before committing it to the release commit.
+   entry must fit within 64 KiB of UTF-8. The first text line is the short
+   note in `hub.txt`. Check the entry before committing it to the release commit.
 
    ```powershell
    pwsh -NoProfile -File tools/changelog-notes.ps1 -Version 0.5.0
@@ -46,10 +46,10 @@ on `main`, or change `SERVO_ENGINE_ARTIFACT` in both workflows.
 
 | Platform | Assets | Used for |
 | --- | --- | --- |
-| Windows | `mdmail-Setup-<v>.exe`, `mdmail-<v>-windows-x86_64.zip` (the MSI only with `vars.BUILD_MSI`) | Hub, the in-app updater, manual install |
+| Windows | `mdmail-Setup-<v>.exe`, `mdmail-<v>-windows-x86_64.zip` (the MSI only with `vars.BUILD_MSI`) | The in-app updater, manual install |
 | Linux | `mdmail-<v>-linux-x86_64.AppImage`, the `.deb` from cargo-deb | AppImage self-update and manual install; the `.deb` is manual install |
 | macOS | `mdmail-<v>-macos-aarch64.zip` (ditto ZIP with one ad-hoc-signed `mdmail.app`), `mdmail-<v>-macos-aarch64.dmg` | ZIP for self-update; DMG for manual install |
-| All | `hub.txt`, `mdmail-update.txt`, `mdmail-update-macos.txt`, `release-notes-<v>.md`, `SHA256SUMS` | Hub, the toolkit updater, notes, checksums |
+| All | `hub.txt`, `mdmail-update.txt`, `mdmail-update-macos.txt`, `release-notes-<v>.md`, `SHA256SUMS` | The in-app updater (`hub.txt` on Windows), notes, checksums |
 
 The update manifests come from `packaging/write-desktop-manifests.sh`. Each is a
 small `key: value` file with `manifest: 1`, `version`, and `<platform>.asset`,
@@ -64,7 +64,8 @@ The script refuses a package over 128 MiB, the toolkit's limit. Windows keeps
 Developer ID, no notarisation), so the first launch on a Mac needs **System
 Settings → Privacy & Security → Open Anyway**.
 
-The `hub.txt` and SHA-256 rules for Hub apply to the Windows files only. Everything
+`hub.txt` describes the Windows setup only. It is named after Hub, a retired launcher, and stays
+because every Windows mdmail since 0.5.0 reads it to update itself. Everything
 in `dist/` is uploaded, so macOS and Linux files appear next to them.
 
 CI builds on pushes and pull requests keep the macOS DMG, the macOS app ZIP and the Linux
@@ -78,15 +79,9 @@ builds and never a release.
   `release-notes-0.5.0.md`, plus the AppImage, `.deb`, macOS ZIP and DMG, and
   `mdmail-update.txt` and `mdmail-update-macos.txt`. Check that the latest `hub.txt`
   downloads publicly.
-- Confirm Hub shows version `0.5.0` and its notes. Hub can cache release
-  information for up to six hours. For an upgrade from `0.2.1`, use the tray
-  icon's **Quit** once before starting Setup from Hub. Check that mdmail retains
-  its data and that Hub and the installed executable both show `0.5.0`.
 - On the next newer stable release, use **Settings → About → Check now** in the
   default profile of an Inno install and verify the in-app update separately.
   The updater uses GitHub HTTPS and compares the installer size and SHA-256 with
   `hub.txt` before staging and again before setup.
 
-The D-007 Hub stand-down rule is pending. Hub and the in-app updater can both
-offer updates. The Windows setup mutex guards concurrent installer launches.
-[Hub compliance contract](https://github.com/Kaan88/mdhub/blob/main/docs/COMPLIANCE.md)
+The Windows setup mutex guards concurrent installer launches.

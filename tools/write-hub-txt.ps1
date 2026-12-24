@@ -1,4 +1,4 @@
-# Copy of tools/write-hub-txt.ps1 from the Hub repository (Kaan88/mdhub), commit 160c006f26a0a8fc3aab1aa14eeb24ff3004eef5. Do not edit here; change it in Hub and copy it again.
+# This repository's own script. It came from Hub (Kaan88/mdhub, commit 160c006), which is retired. mdmail's Windows updater reads the file it writes.
 <#
 .SYNOPSIS
   Writes hub.txt, the one manifest every app's release carries for Hub (docs/launcher-plan.md 3.4,
