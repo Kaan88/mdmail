@@ -3308,6 +3308,11 @@ thread_local! {
     static NEXT_WRITE_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
 }
 
+/// A later explicit change to this row is already visible.
+pub(crate) fn seen_pending(id: &str) -> bool {
+    UNCONFIRMED.with(|u| u.borrow().contains_key(&(id.to_owned(), "$seen".into())))
+}
+
 fn tag_write_pending(filter: &Value) -> bool {
     required_tag(filter).is_some_and(|tag| UNCONFIRMED.with(|u| u.borrow().keys().any(|(_, key)| tag_id(key) == Some(tag))))
 }

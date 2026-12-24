@@ -235,7 +235,7 @@ pub struct Sent {
     pub after: Option<AfterSend>,
     /// Foreign original (shared account or other login) to mark `$answered` / `$forwarded`.
     pub foreign_answered: Option<ForeignAnswered>,
-    earlier: Option<(Arc<jmap::Client>, String, Option<String>)>,
+    earlier: Option<EarlierRead>,
 }
 
 /// Foreign original (shared account, or another login's unified row) to mark `$answered` or
@@ -341,22 +341,72 @@ pub(super) fn learn_style_on_exit(s: &Sent) {
     after.run();
 }
 
+#[derive(Clone)]
+struct EarlierRead {
+    session: Arc<jmap::Client>,
+    owner: Arc<jmap::Client>,
+    row: String,
+}
+
+fn should_read_earlier(forwarding: bool, at: Option<i64>) -> bool {
+    !forwarding && at.is_none() && jmap::mark_read_on_reply()
+}
+
 // Run only on the committed-send path, after the Undo window. Account-qualified
 // rows must use the original account and check each affected folder's rights.
 fn read_earlier_on_reply(s: &Sent) {
-    let Some((client, parent, shared)) = s.earlier.clone() else { return };
-    if !jmap::mark_read_on_reply() || client.account_read_only(&client.account) == Some(true) { return; }
+    let Some(EarlierRead { session, owner, row }) = s.earlier.clone() else { return };
+    if !jmap::mark_read_on_reply() || owner.account_read_only(&owner.account) == Some(true) { return; }
     let guard = FilingGuard::enter();
-    std::thread::spawn(move || {
-        let _guard = guard;
-        let boxes = if let Some(row) = shared {
-            if crate::shared_mail::account_writable(&client, &client.account).is_err() { return; }
-            let Some(boxes) = crate::unified::row_boxes(&row)
-                .or_else(|| crate::unified::mailboxes_of(&client, &client.account).ok()) else { return };
-            Some(boxes)
+    let parent = row.clone();
+    crate::writeq::other(crate::writeq::global(), &owner, move |client| {
+        let boxes = if crate::shared_mail::is_shared(&parent) {
+            crate::shared_mail::account_writable(client, &client.account)?;
+            Some(match crate::unified::row_boxes(&parent) {
+                Some(boxes) => boxes,
+                None => crate::unified::mailboxes_of(client, &client.account)?,
+            })
         } else { None };
-        client.read_earlier(&parent, boxes.as_deref());
+        client.read_earlier(crate::unified::real_id(&parent), boxes.as_deref())
+    }, move |result| {
+        let _guard = guard;
+        let Ok(messages) = result else { return };
+        if messages.is_empty() { return; }
+        post::hop(move |sh, cx| {
+            if sh.apply_earlier_reads(&session, &row, &messages) {
+                sh.folders_changed(cx);
+                cx.request_redraw_all();
+            }
+        });
     });
+}
+
+impl Shell {
+    /// Reflect this batch without submitting another write. Keep foreign ids
+    /// qualified, even if the user has since left the unified view.
+    fn apply_earlier_reads(&mut self, session: &Arc<jmap::Client>, parent: &str, messages: &[Value]) -> bool {
+        if !self.is_live(session) { return false; }
+        let mut changed = false;
+        for message in messages {
+            let Some(raw) = message["id"].as_str() else { continue };
+            let id = if crate::unified::parse_row(parent).is_some() {
+                crate::unified::same_source(parent, raw)
+            } else {
+                let qualified = crate::unified::row_id(session.login_key(), None, raw);
+                if mail::has_email(&qualified) || self.reader.conv.as_ref().is_some_and(|c| c.index_of(&qualified).is_some()) {
+                    qualified
+                } else { raw.to_owned() }
+            };
+            if mail::seen_pending(&id) { continue; }
+            let (_, revert) = self.mark_read_row(&id, Some(message));
+            mail::settle(&revert, true);
+            if let Some(conv) = self.reader.conv.as_mut() {
+                if let Some(i) = conv.index_of(&id) { conv.mark_read(i); }
+            }
+            changed = true;
+        }
+        changed
+    }
 }
 
 fn enqueue_style_learning(s: &Sent) {
@@ -3074,11 +3124,13 @@ impl Shell {
                     .and_then(|target| ForeignAnswered::plan(client, target, row_id, o.forwarding, mboxes));
             }
         }
-        if !o.forwarding && at.is_none() && jmap::mark_read_on_reply() {
-            if let (Session::Live { client }, Some(parent)) = (&self.session, &o.answering) {
-                snap.earlier = Some((client.clone(), parent.clone(), None));
-            } else if let Some(fa) = &snap.foreign_answered {
-                snap.earlier = Some((fa.client.clone(), fa.real_id.clone(), fa.shared.then(|| fa.row_id.clone())));
+        if should_read_earlier(o.forwarding, at) {
+            if let Session::Live { client } = &self.session {
+                if let Some(parent) = &o.answering {
+                    snap.earlier = Some(EarlierRead { session: client.clone(), owner: client.clone(), row: parent.clone() });
+                } else if let Some(fa) = &snap.foreign_answered {
+                    snap.earlier = Some(EarlierRead { session: client.clone(), owner: fa.client.clone(), row: fa.row_id.clone() });
+                }
             }
         }
         let pending = PendingSend { gen, seq, outgoing: o, delay, at, snap, review: None, resending: false, key };
@@ -4645,6 +4697,57 @@ fn reopening_a_qualified_draft_looks_up_the_row_owners_origin() {
 mod after_send_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn review_earlier_read_requires_an_unscheduled_reply_and_the_preference() {
+        let _prefs = settings::CacheScope::new();
+        for on in [true, false] {
+            settings::set_pref(jmap::MARK_READ_ON_REPLY, json!(on));
+            assert_eq!(should_read_earlier(false, None), on);
+            assert!(!should_read_earlier(false, Some(42)));
+            assert!(!should_read_earlier(true, None));
+            assert!(!should_read_earlier(true, Some(42)));
+        }
+    }
+
+    #[test]
+    fn review_earlier_reads_update_the_list_and_count_only_for_accepted_ids() {
+        let _prefs = settings::CacheScope::new();
+        let item = |id, at| json!({"id":id, "threadId":"t", "receivedAt":at, "mailboxIds":{"in":true}, "keywords":{}});
+        let rows = vec![item("old", "2026-12-01T00:00:00Z"), item("refused", "2026-12-01T01:00:00Z"),
+            item("parent", "2026-12-02T00:00:00Z"), item("newer", "2026-12-03T00:00:00Z")];
+        let mut thread = rows.clone();
+        // Counts include older messages beyond the loaded part of the list.
+        thread.push(item("unloaded", "2026-11-30T20:00:00Z"));
+        let client = Arc::new(jmap::Client::fake("https://earlier.test", "a", &[], move |calls| {
+            match calls[0][0].as_str() {
+                Some("Email/get") => Ok(vec![json!(["Email/get",{},"a"]), json!(["Thread/get",{},"b"]),
+                    json!(["Email/get",{"list":thread},"c"])]),
+                Some("Email/set") => {
+                    let patches = &calls[0][1]["update"];
+                    assert_eq!(patches.as_object().unwrap().len(), 3);
+                    assert!(patches["old"]["keywords/$seen"] == true && patches["refused"]["keywords/$seen"] == true);
+                    Ok(vec![json!(["Email/set",{"updated":{"old":null, "unloaded":null},"notUpdated":{"refused":{"type":"forbidden"}}},calls[0][2]])])
+                }
+                _ => panic!("unexpected call"),
+            }
+        }));
+        let mut sh = Shell::new(true);
+        sh.session = Session::Live { client: client.clone() };
+        mail::install_mailboxes("a", "test", vec![json!({"id":"in", "totalEmails":5, "unreadEmails":5})]);
+        mail::set_rows_for_test(false, rows);
+        sh.mlist.rows = mail::list_rows();
+        assert_eq!(sh.mlist.rows.iter().filter(|r| r.unread).count(), 4);
+        let messages = client.read_earlier("parent", None).unwrap();
+        let stale = Arc::new(jmap::Client::fake("https://other.test", "a", &[], |_| panic!("unexpected call")));
+        assert!(!sh.apply_earlier_reads(&stale, "parent", &messages));
+        assert_eq!(mail::mailboxes()[0]["unreadEmails"], 5);
+        assert!(sh.apply_earlier_reads(&client, "parent", &messages));
+        assert!(!sh.mlist.rows.iter().find(|r| r.id == "old").unwrap().unread);
+        assert!(sh.mlist.rows.iter().filter(|r| r.id != "old").all(|r| r.unread));
+        assert!(mail::email("old").unwrap()["keywords"]["$seen"] == true);
+        assert_eq!(mail::mailboxes()[0]["unreadEmails"], 3);
+    }
 
     /// Bulwark 1.22.2: File in folder files the reply too and moves the original; Archive after
     /// replying archives the original only while it is in the Inbox, and never with File in.

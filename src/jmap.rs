@@ -4010,11 +4010,14 @@ fn earlier_unread(mail: &[Value], parent: &str, boxes: Option<&[Value]>) -> Vec<
 }
 
 impl Client {
-    pub(crate) fn read_earlier(&self, parent: &str, boxes: Option<&[Value]>) {
-        let Ok(mail) = self.thread_emails(parent) else { return };
-        for ids in earlier_unread(&mail, parent, boxes).chunks(self.max_set()) {
-            let _ = self.set_keyword(ids, "$seen", true);
-        }
+    /// Keep the mailbox membership for unread counts, even for thread
+    /// members outside the loaded list. Never reflect a refused write.
+    pub(crate) fn read_earlier(&self, parent: &str, boxes: Option<&[Value]>) -> R<Vec<Value>> {
+        let mail = self.thread_emails(parent)?;
+        let mut accepted: std::collections::HashSet<_> = earlier_unread(&mail, parent, boxes).into_iter().collect();
+        let updates: Vec<_> = accepted.iter().map(|id| (id.clone(), json!({"keywords/$seen":true}))).collect();
+        for (id, _) in self.email_set_report(&updates, &[]) { accepted.remove(&id); }
+        Ok(mail.into_iter().filter(|m| m["id"].as_str().is_some_and(|id| accepted.remove(id))).collect())
     }
 }
 

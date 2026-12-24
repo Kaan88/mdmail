@@ -2848,6 +2848,19 @@ impl Shell {
         }
     }
 
+    /// Apply the row and count changes together for reader opens and sent replies.
+    fn mark_read_row(&mut self, id: &str, earlier: Option<&serde_json::Value>) -> (Vec<(String, i64, i64)>, mail::Revert) {
+        // Prefer the current list state if a sync already delivered this mark.
+        // Another account's folders can have the same ids as ours.
+        let local = mail::email(id).or_else(|| if earlier.is_none() { mail::conv_message(id) } else { None });
+        let deltas = local.as_ref().or(earlier).filter(|m| !mail::foreign(id) && m["keywords"]["$seen"] != true)
+            .map(|m| mail::count_deltas(std::slice::from_ref(m), "read", None, false, false)).unwrap_or_default();
+        mail::adjust_counts(&deltas);
+        let revert = mail::revert_for(&[id.to_string()], "read");
+        mail::mark_read_local(&mut self.mlist.rows, id);
+        (deltas, revert)
+    }
+
     /// Marks message `id` read: the row at once, the server on a worker (the demo keeps it in
     /// the list state only). The row goes back to unread when the server does not take it.
     fn mark_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
@@ -2857,14 +2870,8 @@ impl Shell {
             if revision.is_some() { self.status = error.as_warning(); cx.request_redraw_all(); }
             return;
         }
-        // the folder counts follow at once (they did not before U5)
-        // (not for another account's row: its folders are not the ones counted here)
-        let deltas = mail::email(id).or_else(|| mail::conv_message(id)).filter(|m| !mail::foreign(id) && m["keywords"]["$seen"].as_bool() != Some(true))
-            .map(|m| mail::count_deltas(&[m], "read", None, false, false)).unwrap_or_default();
-        mail::adjust_counts(&deltas);
+        let (deltas, revert) = self.mark_read_row(id, None);
         if !deltas.is_empty() { self.folders_changed(cx); }
-        let revert = mail::revert_for(&[id.to_string()], "read");
-        mail::mark_read_local(&mut self.mlist.rows, id);
         if let Session::Live { client, .. } = &self.session {
             // in the account's write lane: a Mark unread pressed right after goes after it; the
             // row's own login and account (`row_client`), never the same id in the active one
