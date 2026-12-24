@@ -1010,9 +1010,7 @@ fn write_state(v: &Value) {
     STATE_WRITES.with(|n| n.set(n.get() + 1));
     #[cfg(not(test))]
     {
-        let _ = std::fs::create_dir_all(crate::account_data_dir());
-        let tmp = crate::account_data_dir().join("settings-sync.json.tmp");
-        if std::fs::write(&tmp, v.to_string()).is_ok() { let _ = std::fs::rename(&tmp, state_path()); }
+        let _ = crate::settings::write_text(&state_path(), &v.to_string());
     }
     #[cfg(test)]
     let _ = v;

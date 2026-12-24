@@ -12,6 +12,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Reading and replying: accented letters and punctuation display correctly, even in older Turkish files and attachment names. A missing closing head tag no longer hides the message.
 - Composer: recipient search finds names without accents, including Turkish names. More attachments go out with their correct file type.
 - Photos: phone pictures appear upright in mail, file previews and contacts.
+- Settings and calendar: saving no longer overwrites a temporary file used by another save.
 
 ## 0.21.0 — 2026-12-21
 

@@ -75,11 +75,9 @@ fn load_offer() -> Option<Offer> {
 }
 
 fn save_offer(bytes: &[u8]) -> std::io::Result<()> {
-    let file = offer_file();
-    if let Some(dir) = file.parent() { std::fs::create_dir_all(dir)?; }
-    let temporary = file.with_extension("tmp");
-    std::fs::write(&temporary, bytes)?;
-    std::fs::rename(&temporary, file)
+    // hub::parse has already required UTF-8. Preserve the exact bytes, including line ends.
+    let text = std::str::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    crate::settings::write_text(&offer_file(), text)
 }
 
 // ---------------- state ----------------

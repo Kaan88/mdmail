@@ -140,11 +140,7 @@ fn read_file(p: &Path) -> Option<Saved> { parse(&std::fs::read_to_string(p).ok()
 
 /// Written next to the file and renamed over it, so a crash never leaves half a file.
 fn write_file(p: &Path, s: &Saved) {
-    if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
-    let tmp = p.with_extension("json.tmp");
-    if std::fs::write(&tmp, to_json(s)).is_ok() && std::fs::rename(&tmp, p).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let _ = crate::settings::write_text(p, &to_json(s));
 }
 
 #[cfg(test)]

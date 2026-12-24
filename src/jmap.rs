@@ -4478,10 +4478,9 @@ fn list_query_and_changes_use_the_same_collapse_sort_and_filter() {
 
 /// Percent-encode a URI template value (RFC 6570 level 1, as RFC 8620 §6.2 asks).
 pub fn pct(s: &str) -> String {
-    s.bytes().map(|b| match b {
-        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
-        _ => format!("%{b:02X}"),
-    }).collect()
+    const ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-').remove(b'_').remove(b'.').remove(b'~');
+    percent_encoding::utf8_percent_encode(s, ESCAPE).to_string()
 }
 
 /// A keyword as RFC 8621 §4.1.1 allows it: 1-255 of %x21-7E without `( ) { ] % * " \`.

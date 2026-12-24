@@ -252,17 +252,7 @@ pub fn load() -> Saved {
 }
 
 pub fn save(s: &Saved) {
-    let p = path();
-    if let Some(dir) = p.parent() { let _ = std::fs::create_dir_all(dir); }
-    let _ = write_atomic(&p, s.to_json().as_bytes());
-}
-
-/// Writes `bytes` to a file beside `p` and renames it over `p`, so a crash or a full disk in the
-/// middle never leaves half a file where the sizes were.
-fn write_atomic(p: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = p.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, p).inspect_err(|_| { let _ = std::fs::remove_file(&tmp); })
+    let _ = crate::settings::write_text(&path(), &s.to_json());
 }
 
 /// The 1 px line between two panes (the mockups' `.split`): the last pixel of the left pane's rect.
@@ -843,7 +833,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("layout.json");
         std::fs::write(&p, "old").unwrap();
-        write_atomic(&p, b"{\"new\":1}").unwrap();
+        crate::settings::write_text(&p, "{\"new\":1}").unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"new\":1}");
         assert!(!p.with_extension("json.tmp").exists(), "nothing left beside it");
         let _ = std::fs::remove_dir_all(&dir);

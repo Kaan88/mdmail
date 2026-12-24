@@ -27,7 +27,7 @@ normal feature-sized pull request.
 | 6 | Done (#176) **Upright photos** | `image` (ours already) | Phone photos follow their rotation tag (code: nothing reads it). One shared decode function instead of four | S |
 | 7 | **Excel tables** | `clipboard-win` (in the tree), `css-inline`, `color` | The owner todo in `GAPS.md`: read the whole clipboard, turn Excel's classes into cell styles, parse the colours (`gold`, `lightblue` and `rgb(0 0 0)` are dropped today; run). Widths and merged cells stay our own work | M |
 | 8 | **Assistant Markdown** | the toolkit's `mdshared-md-core` (ours already) | Drops about 1,150 lines of a second Markdown parser; keep the `email` draft block and the link rules | M |
-| 9 | **Small duplicates** | `percent-encoding` and `ring` (both in the tree) | Four URL encoders become one; `sha1` goes. Seven file savers use `settings::write_text` (syncs, unique name, retries), the settings-sync and calendar journals first | S |
+| 9 | Done (#176) **Small duplicates** | `percent-encoding` and `ring` (both in the tree) | Four URL encoders become one; `sha1` goes. Seven file savers use `settings::write_text` (syncs, unique name, retries), the settings-sync and calendar journals first | S |
 | 10 | **Flaky tests** | `cargo-nextest` | Retries only the three tests named as flaky in `GAPS.md`, and reports them. Trial first: it runs one process per test. Never retry layout tests | S-M |
 
 Found on the way, no crate needed: cap the size of one push event (`jmap::SseParser`; the assistant's reader
