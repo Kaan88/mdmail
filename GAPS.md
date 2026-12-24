@@ -456,10 +456,8 @@ Reviewers' notes left for later under the owner's bar (realistic problems were f
 
 Low or unlikely findings from the Neon and Opus reviews of #157 and #158 that did not block a merge.
 
-- **Tables from Excel (#157):** a one-row or one-column table copied inside mdmail pastes back as lines; one
-  row from Google Sheets pastes as lines; a partial table row copied in Firefox becomes a table; a range of two
-  rows and two columns or more with one filled cell stays a mostly empty table; an all-empty Excel range pastes
-  a picture. No test for one filled cell of many, or for reopening a one-row draft.
+- **Tables from Excel (#157, #176):** one row from Google Sheets may still paste as lines and a
+  partial table row copied in Firefox becomes a table. A sparse grid with one filled cell stays a grid.
 - **Servo scrollbars (#158):** a box inside a message that scrolls by itself (`overflow:auto`) shows no bar,
   and can move by up to 12 px when the page is fitted again; holding the button on the track moves one page
   only; the wheel in a conversation on a scaled display uses device pixels; a message opened after one with a
@@ -498,8 +496,7 @@ rounds changed nearby code, so recheck before fixing.
 - **Reader (#139, #140):** Space on the quoted-text button scrolls the page in conversation mode (the shell's
   key handler should leave SUMMARY/BUTTON alone); the quote-fold CSS is on every page (harmless). Files-area
   HTML risky-link text; F6/Delete guard over the preview; CSV "0 rows" note.
-- **Composer tables (#143):** in the text editor a table with merged cells now sends filler cells; `pad_tables`
-  builds rows × columns with colspan up to 64; a caption or ragged row can make `pad_tables` skip a grid. In
+- **Composer tables (#143, #176):** a caption before a ragged grid passes the import test. In
   the plain text editor a reopened draft's HTML signature never swaps on a From change (predates #143).
 - **Colour emoji (#146):** a COLRv1 glyph with a huge transform may make vello flatten slowly (unverified);
   colour fonts add glyph cache entries per text colour and alpha; emoji above about 445 px fall back to one

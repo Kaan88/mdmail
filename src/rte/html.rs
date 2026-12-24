@@ -646,8 +646,10 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
                                 let (cols, rows) = (span("colspan"), span("rowspan"));
                                 let mut col = b.next_col;
                                 while b.spanned.contains(&(t.1, col)) { col += 1; }
-                                for r in 1..rows as i32 {
-                                    for c in col..col + cols { b.spanned.insert((t.1 + r, c)); }
+                                if (col + cols) <= MAX_GRID_CELLS && b.spanned.len() < MAX_GRID_CELLS as usize {
+                                    for r in 1..rows as i32 {
+                                        for c in col..col + cols { b.spanned.insert((t.1 + r, c)); }
+                                    }
                                 }
                                 b.next_col = col + cols;
                                 t.2 = col as i32 + 1;
@@ -667,7 +669,7 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
                                     }
                                 }
                                 let mut blk = Block::new(Kind::Cell { table: t.0, row: t.1 as u32, col, header: n == "th", width: 0, look });
-                                if rich && (cols > 1 || rows > 1) { blk.merge = Some((cols as u8, rows as u8)); }
+                                if cols > 1 || rows > 1 { blk.merge = Some((cols as u8, rows as u8)); }
                                 blk.align = align.unwrap_or_default();
                                 b.cur = Some(blk);
                             }
@@ -795,7 +797,15 @@ fn pad_tables(blocks: &mut Vec<Block>) {
             }
             i += 1;
         }
-        if rows as usize * cols as usize != i - s {
+        // One very wide row in a tall table must not amplify a few KB of
+        // clipboard HTML into millions of empty Blocks. Retain its text in order.
+        let slots = rows.saturating_mul(cols);
+        if slots > MAX_GRID_CELLS && slots as usize != i - s {
+            for cell in &mut blocks[s..i] {
+                cell.kind = Kind::Para;
+                cell.merge = None;
+            }
+        } else if slots as usize != i - s {
             let d = Doc { blocks: blocks[s..i].to_vec() };
             let r = 0..d.blocks.len();
             let grid = d.grid_with_dims(&r, rows, cols);
@@ -824,6 +834,8 @@ pub fn import_text(text: &str) -> Vec<Block> {
 
 /// The most columns or rows one HTML table cell spans.
 const MAX_SPAN: u32 = 64;
+/// Ten times the TSV limit for formatted spreadsheets with merged headings.
+const MAX_GRID_CELLS: u32 = 100_000;
 
 /// The most cells a tab-separated paste becomes; a bigger one stays text.
 const MAX_TSV_CELLS: usize = 10_000;
@@ -1517,6 +1529,34 @@ mod tests {
         // bold and italic set on a cell itself (Google Sheets) are kept
         let sheets = import("<table><tr><td style=\"font-weight:bold\">Head</td><td style=\"font-style:italic\">note</td><td>plain</td></tr></table>");
         assert!(sheets[0].runs[0].marks.bold && sheets[1].runs[0].marks.italic && sheets[2].runs[0].marks.is_plain());
+    }
+
+    #[test]
+    fn a_sparse_table_cannot_allocate_a_huge_rectangle() {
+        let first = "<td colspan=64>wide</td>".repeat(16);
+        let rest = "<tr><td>narrow</td></tr>".repeat(100);
+        let blocks = import(&format!("<table><tr>{first}</tr>{rest}</table>"));
+        assert!(blocks.len() < 200);
+        assert!(blocks.iter().all(|b| !b.kind.is_cell()));
+        assert_eq!(blocks.iter().filter(|b| b.text() == "narrow").count(), 100);
+    }
+
+    #[test]
+    fn a_caption_stays_outside_a_ragged_table() {
+        let doc = Doc { blocks: import("<table><caption>Title</caption><tr><td>A</td><td>B</td></tr><tr><td>C</td></tr></table>") };
+        assert_eq!(doc.blocks[0].text(), "Title");
+        let r = doc.table_range(1).unwrap();
+        assert_eq!(doc.table_dims(&r), (2, 2));
+        assert_eq!(r.len(), 4);
+    }
+
+    #[test]
+    fn plain_editor_retains_a_merge_when_sending_the_table() {
+        let _mode = crate::compose::RichEditorScope::for_mode(false);
+        let doc = Doc { blocks: import("<table><tr><td colspan=2>Title</td></tr><tr><td>A</td><td>B</td></tr></table>") };
+        let sent = export(&doc);
+        assert!(sent.contains("colspan=\"2\""));
+        assert_eq!(sent.matches("<td").count(), 3);
     }
 
     #[test]

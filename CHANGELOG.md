@@ -32,6 +32,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Changes to trusted senders update the open message. Warnings stay with the signed-in account.
 - The account colour selector matches older settings. Inbox sync sees older login-specific folder choices. A rejected forwarding change still warns before you leave.
 - Admin and retention links reach the matching settings. Opening a field menu during a selection no longer picks an item on release. Dragging to the current folder no longer promises a move.
+- A copied row or column stays a table. Empty spreadsheet grids take priority over pictures, and merged headings keep their span. Oversized sparse tables paste as text.
 
 ## 0.21.0 — 2026-12-21
 

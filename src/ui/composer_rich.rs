@@ -1647,7 +1647,11 @@ impl RichBody {
         }).collect();
         let (doc, cells) = copied_cells(Doc { blocks });
         let plain = if cells { tab_text(&doc) } else if atomic { crate::rte::html::to_text(&doc) } else { self.text()[range].to_string() };
-        Some(ClipboardSelection { html: crate::rte::html::export(&doc), plain, image })
+        // A clipboard-only marker distinguishes our narrow grids from layout
+        // tables on web pages. It never enters a saved or sent message.
+        let mut html = crate::rte::html::export(&doc);
+        if cells { html = html.replace("<table ", "<table data-mdmail-grid=1 "); }
+        Some(ClipboardSelection { html, plain, image })
     }
 
     pub(super) fn paste_clipboard(&mut self, plain: bool) -> Outcome {
@@ -1703,7 +1707,7 @@ impl RichBody {
             self.oversized_paste = true;
             return false;
         }
-        if !has_image && blocks.iter().all(Block::is_empty) { return false; }
+        if !has_image && blocks.iter().all(|b| b.is_empty() && !b.kind.is_cell()) { return false; }
         if !has_image && self.editor.focus_block().kind == Kind::Code {
             let text = blocks.iter().map(Block::text).collect::<Vec<_>>().join("\n");
             return self.paste_plain(&text) == Outcome::Edited;
@@ -2008,7 +2012,8 @@ fn editing_shortcut(key: &KeyPress) -> Option<MenuAction> {
 /// column): a single cell, or a web page's one-column layout table, comes as paragraphs.
 fn clipboard_blocks(html: &str) -> (Vec<Block>, bool) {
     let (fragment, excel) = crate::rte::paste::clean_or_fallback(html);
-    finalize_clipboard_blocks(crate::rte::html::import(&fragment), excel)
+    let grid = excel || html.contains("<table data-mdmail-grid=1 ") || html.contains("<table data-mdmail-grid=\"1\" ");
+    finalize_clipboard_blocks(crate::rte::html::import(&fragment), grid)
 }
 
 fn finalize_clipboard_blocks(mut blocks: Vec<Block>, excel: bool) -> (Vec<Block>, bool) {
@@ -2024,7 +2029,7 @@ fn finalize_clipboard_blocks(mut blocks: Vec<Block>, excel: bool) -> (Vec<Block>
             i += 1;
         }
         let filled = blocks[start..i].iter().filter(|b| !b.is_empty()).count();
-        if (rows < 2 || cols < 2) && !(excel && filled > 1) {
+        if (rows < 2 || cols < 2) && !(excel && filled != 1) {
             // one merged cell: its value without the empty places it covers
             if excel && filled == 1 {
                 let value = blocks[start..i].iter().find(|b| !b.is_empty()).cloned();
@@ -2037,6 +2042,7 @@ fn finalize_clipboard_blocks(mut blocks: Vec<Block>, excel: bool) -> (Vec<Block>
             for block in &mut blocks[start..i] {
                 drop_dark_cell_ink(block);
                 block.kind = Kind::Para;
+                block.merge = None;
                 if single { block.align = Align::Left; }
             }
         }
@@ -2814,6 +2820,31 @@ mod tests {
         let pasted = crate::rte::html::import(&copied.html);
         assert_eq!(pasted.iter().filter(|b| b.kind.is_cell()).count(), 4, "{}", copied.html);
         assert_eq!(copied.html.matches("<tr>").count(), 2, "{}", copied.html);
+    }
+
+    #[test]
+    fn backlog_internal_single_axis_tables_survive_copy_and_reopen() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        for html in ["<tr><td>A</td><td>B</td></tr>", "<tr><td>A</td></tr><tr><td>B</td></tr>"] {
+            let mut body = RichBody::new(Doc::from_text(""));
+            assert!(body.paste_html(html));
+            let a = body.editor.doc.blocks.iter().position(|b| b.text() == "A").unwrap();
+            let b = body.editor.doc.blocks.iter().position(|b| b.text() == "B").unwrap();
+            body.editor.select(Pos::new(a, 0), Pos::new(b, 1));
+            let copied = body.clipboard_selection().unwrap();
+            let (blocks, _) = clipboard_blocks(&copied.html);
+            assert_eq!(blocks.iter().filter(|b| b.kind.is_cell()).count(), 2);
+            let reopened = crate::rte::html::import(&crate::rte::html::export(&Doc { blocks }));
+            assert_eq!(reopened.iter().filter(|b| b.kind.is_cell()).count(), 2);
+        }
+    }
+
+    #[test]
+    fn backlog_empty_excel_grid_beats_a_clipboard_picture() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let mut body = RichBody::new(Doc::from_text(""));
+        assert!(body.paste_html("<tr><td></td><td></td></tr><tr><td></td><td></td></tr>"));
+        assert_eq!(body.editor.doc.blocks.iter().filter(|b| b.kind.is_cell()).count(), 4);
     }
 
     #[test]
