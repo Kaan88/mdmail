@@ -28,6 +28,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - When a server refuses a signature, you see its reason when available.
 - A reply that is still loading in a conversation no longer opens over another task.
 - Saving filters keeps plugin requirements and end markers, even with braces or include lines inside multiline text.
+- Custom vCard fields survive import and export. Editing a contact keeps birthdays without a year.
 
 ## 0.21.0 — 2026-12-21
 

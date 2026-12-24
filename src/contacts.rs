@@ -785,7 +785,12 @@ pub fn card_from_detail(d: &ContactDetail) -> Result<Value, String> {
         "notes": opt(&d.notes, "n", "note"),
     });
     let bday = d.birthday.trim();
-    card["anniversaries"] = if bday.len() == 10 { json!({"b1": {"@type": "Anniversary", "kind": "birth", "date": {"@type": "Timestamp", "utc": format!("{bday}T00:00:00Z")}}}) } else { Value::Null };
+    card["anniversaries"] = if bday.is_empty() { Value::Null } else {
+        let date = if bday.len() == 10 {
+            json!({"@type":"Timestamp", "utc":format!("{bday}T00:00:00Z")})
+        } else { crate::contacts_x::parse_date_text(bday)? };
+        json!({"b1":{"@type":"Anniversary","kind":"birth","date":date}})
+    };
     Ok(card)
 }
 
@@ -989,6 +994,15 @@ pub fn people() -> Vec<(String, String)> {
 mod live_tests {
     use super::*;
     use crate::livesync::Delta;
+
+    #[test]
+    fn editing_the_name_retains_a_yearless_birthday() {
+        let form = ContactDetail { name: "Edited".into(), birthday: "--02-29".into(), ..Default::default() };
+        let card = card_from_detail(&form).unwrap();
+        let date = &card["anniversaries"]["b1"]["date"];
+        assert_eq!(birthday_text(date), "--02-29");
+        assert!(date.get("year").is_none());
+    }
 
     #[test]
     fn contacts_loads_only_the_primary_address_book_account() {

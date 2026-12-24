@@ -509,8 +509,6 @@ rounds changed nearby code, so recheck before fixing.
   and `a_waiting_open_never_opens_unwanted_or_half_made` fail now and then on Windows.
 - **CI:** the shared local CI queue can hand one worktree another's results when two sessions submit the
   identical command; add a unique flag (such as `--no-fail-fast`) until the launcher keys jobs by worktree.
-- **vCard:** the app's vCard import and export drop custom `X-` properties (`src/vcard.rs`). A partial
-  birthday is lost on edit (#140).
 - **Reader (#139, #140):** Space on the quoted-text button scrolls the page in conversation mode (the shell's
   key handler should leave SUMMARY/BUTTON alone); the quote-fold CSS is on every page (harmless). Files-area
   HTML risky-link text; F6/Delete guard over the preview; CSV "0 rows" note.
