@@ -685,7 +685,12 @@ impl Editor {
         }
         for i in self.block_range() {
             let b = &mut self.doc.blocks[i];
-            if b.kind.is_atomic() || b.kind.is_cell() { continue; }
+            if let Kind::Cell { look, .. } = &mut b.kind {
+                *look = None;
+                b.align = Align::Left;
+                continue;
+            }
+            if b.kind.is_atomic() { continue; }
             b.kind = Kind::Para;
             b.indent = 0;
             b.align = Align::Left;
@@ -1077,6 +1082,42 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn excel_merged_title() -> Editor {
+        let excel = "Version:0.9\r\nStartHTML:0000000105\r\nEndHTML:0000000900\r\nStartFragment:0000000250\r\nEndFragment:0000000800\r\n\
+            <html><head><style><!--.xl65{background:#17365D;color:white;font-weight:700;text-align:center;}--></style></head>\
+            <body><table><!--StartFragment--><col width=100><col width=90><col width=80>\
+            <tr><td colspan=2 class=xl65 x:str>Title</td><td rowspan=2 x:str>Side</td></tr>\
+            <tr><td x:str>A</td><td x:str>B</td></tr><!--EndFragment--></table></body></html>";
+        let (clean, _) = crate::rte::paste::clean_for_import(excel);
+        Editor::new(Doc { blocks: crate::rte::html::import(&clean) })
+    }
+
+    #[test]
+    fn excel_title_and_side_cell_span_their_grid_slots() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let e = excel_merged_title();
+        let sent = crate::rte::html::export(&e.doc);
+        assert!(sent.contains("colspan=\"2\"") && sent.contains("rowspan=\"2\""));
+        assert_eq!(sent.matches("<td").count(), 4);
+        let again = Editor::new(Doc { blocks: crate::rte::html::import(&sent) });
+        assert!(crate::rte::html::export(&again.doc) == sent);
+    }
+
+    #[test]
+    fn clear_format_strips_excel_cell_look_and_keeps_the_table() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let mut e = excel_merged_title();
+        assert!(e.doc.blocks.iter().any(|b| b.kind.cell_look().is_some_and(|l| l.bg.is_some())));
+        e.select_all();
+        e.clear_format();
+        assert!(e.doc.blocks.iter().all(|b| b.kind.cell_look().is_none()));
+        let sent = crate::rte::html::export(&e.doc);
+        assert!(!sent.contains("#17365d") && sent.contains("<table"));
+        assert!(e.undo());
+        assert!(e.doc.blocks.iter().any(|b| b.kind.cell_look().is_some_and(|l| l.bg.is_some())));
+    }
+
 
     #[test]
     fn a_tables_lines_are_kept_and_a_one_cell_tables_text_is_only_text() {

@@ -130,10 +130,7 @@ planned, or delete it:
 ## Owner todos (2026-12-20)
 
 - **Pasted Excel tables: what is left.** Column widths and cell looks are kept since 0.21.0. Still to do:
-  - Merged cells that really span. The places a merge covers get no look, so Excel's "Merge & Center" title
-    row shows one coloured cell and then blank ones with mdmail's own frame.
-  - Clear formatting leaves a cell's look; there is no way to remove one. Plain text in a dark cell reads well in
-    the dark editor but is sent black on dark.
+  - Done (#176): the rich editor and sent HTML span merged cells. Clear formatting removes the cell look.
   - Not yet tried with real copies: a hidden Excel column (widths may move one column over), and whether
     Outlook takes a cell's style width (20 px narrower) over its `width` attribute.
 - **Avatars: what is left** (kept pictures and remembered sources since 0.21.0, #166). Not tried in the

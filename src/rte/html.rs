@@ -667,6 +667,7 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
                                     }
                                 }
                                 let mut blk = Block::new(Kind::Cell { table: t.0, row: t.1 as u32, col, header: n == "th", width: 0, look });
+                                if rich && (cols > 1 || rows > 1) { blk.merge = Some((cols as u8, rows as u8)); }
                                 blk.align = align.unwrap_or_default();
                                 b.cur = Some(blk);
                             }
@@ -790,14 +791,14 @@ fn pad_tables(blocks: &mut Vec<Block>) {
         while i < blocks.len() && blocks[i].kind.table() == Some(t) {
             if let Kind::Cell { row, col, .. } = blocks[i].kind {
                 rows = rows.max(row + 1);
-                cols = cols.max(col + 1);
+                cols = cols.max(col + blocks[i].merge.map_or(1, |(w, _)| u32::from(w)));
             }
             i += 1;
         }
         if rows as usize * cols as usize != i - s {
             let d = Doc { blocks: blocks[s..i].to_vec() };
             let r = 0..d.blocks.len();
-            let grid = d.table_grid(&r);
+            let grid = d.grid_with_dims(&r, rows, cols);
             let mut cells = Vec::with_capacity(rows as usize * cols as usize);
             for (ri, row) in grid.into_iter().enumerate() {
                 for (ci, mut c) in row.into_iter().enumerate() {
@@ -1065,15 +1066,25 @@ fn export_with_whitespace(doc: &Doc, exact_whitespace: bool) -> String {
                     }
                     h.push_str("</colgroup>");
                 }
+                let owners = doc.merge_owners(&r, cols);
                 let empty_cell = Block::new(Kind::cell(0, 0, 0, false));
                 for (ri, row) in grid.iter().enumerate() {
                     h.push_str("<tr>");
                     for (ci, cell) in row.iter().enumerate() {
+                        let index = r.start + ri * cols as usize + ci;
                         let c = cell.unwrap_or(&empty_cell);
+                        let mut span = String::new();
+                        if let Some(&owner) = owners.get(&index) {
+                            if index != owner { continue; }
+                            if let Some((w, h)) = c.merge {
+                                if w > 1 { span.push_str(&format!(" colspan=\"{w}\"")); }
+                                if h > 1 { span.push_str(&format!(" rowspan=\"{h}\"")); }
+                            }
+                        }
                         let header = matches!(c.kind, Kind::Cell { header: true, .. });
                         let look = c.kind.cell_look();
                         let tag = if header { "th" } else { "td" };
-                        let col_w = if ri == 0 { col_widths[ci] } else { 0 };
+                        let col_w = if ri == 0 && !span.contains("colspan") { col_widths[ci] } else { 0 };
                         const CELL: &str = "border:1px solid #d4d4d8;padding:6px 10px;vertical-align:top;";
                         if look.is_none() && col_w == 0 {
                             let bg = if header { "background-color:#f4f4f5;font-weight:700;" } else { "" };
@@ -1081,12 +1092,12 @@ fn export_with_whitespace(doc: &Doc, exact_whitespace: bool) -> String {
                                 // one text-align, and the cell's text exactly (a trailing break kept),
                                 // so a saved draft reopens with the same table
                                 let inner = block_html(c, true, exact_whitespace);
-                                h.push_str(&format!("<{tag} style=\"{CELL}{bg}text-align:{}\">{inner}</{tag}>", c.align.css()));
+                                h.push_str(&format!("<{tag}{span} style=\"{CELL}{bg}text-align:{}\">{inner}</{tag}>", c.align.css()));
                             } else {
                                 // the text editor's tables are sent as before
                                 let inner = runs_html(&c.runs, false);
                                 let al = align_style(c.align);
-                                h.push_str(&format!("<{tag} style=\"{CELL}text-align:left;{bg}{al}\">{}</{tag}>", if inner.is_empty() { "<br>".into() } else { inner }));
+                                h.push_str(&format!("<{tag}{span} style=\"{CELL}text-align:left;{bg}{al}\">{}</{tag}>", if inner.is_empty() { "<br>".into() } else { inner }));
                             }
                         } else {
                             let mut style = String::new();
@@ -1129,12 +1140,12 @@ fn export_with_whitespace(doc: &Doc, exact_whitespace: bool) -> String {
                             if rich {
                                 style.push_str(&format!("text-align:{}", c.align.css()));
                                 let inner = block_html(c, true, exact_whitespace);
-                                h.push_str(&format!("<{tag}{w_attr} style=\"{style}\">{inner}</{tag}>"));
+                                h.push_str(&format!("<{tag}{span}{w_attr} style=\"{style}\">{inner}</{tag}>"));
                             } else {
                                 style.push_str("text-align:left;");
                                 style.push_str(&align_style(c.align));
                                 let inner = runs_html(&c.runs, false);
-                                h.push_str(&format!("<{tag}{w_attr} style=\"{style}\">{}</{tag}>", if inner.is_empty() { "<br>".into() } else { inner }));
+                                h.push_str(&format!("<{tag}{span}{w_attr} style=\"{style}\">{}</{tag}>", if inner.is_empty() { "<br>".into() } else { inner }));
                             }
                         }
                     }
