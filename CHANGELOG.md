@@ -18,6 +18,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Mail: An oversized push notification now closes the stream before it can fill memory.
 - Reading: In dark mode, use the palette beside the sender or press Alt+L in the reader to switch just that message between light and dark.
 - Writing: Merged Excel headings span their columns in the rich editor and sent mail. Clear formatting also removes cell fills and borders.
+- Sender pictures: Quitting saves recent choices and a brand logo can expire while the computer sleeps.
 
 ## 0.21.0 — 2026-12-21
 

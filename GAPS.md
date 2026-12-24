@@ -133,10 +133,8 @@ planned, or delete it:
   - Done (#176): the rich editor and sent HTML span merged cells. Clear formatting removes the cell look.
   - Not yet tried with real copies: a hidden Excel column (widths may move one column over), and whether
     Outlook takes a cell's style width (20 px narrower) over its `width` attribute.
-- **Avatars: what is left** (kept pictures and remembered sources since 0.21.0, #166). Not tried in the
-  running app with a live account. Records changed in the last 3 s before quitting are not saved (a final save
-  on close would do). A brand logo's certificate end is an `Instant`, which does not advance while Linux is
-  suspended (store a `SystemTime`).
+- **Avatars (#176).** Quit saves the latest records, and brand certificates expire by wall time even
+  after suspend. Still to try in the running app with a live account.
 
 ## Owner todos (2026-12-18)
 

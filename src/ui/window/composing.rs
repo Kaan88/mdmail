@@ -3697,6 +3697,7 @@ impl Shell {
         drain_filing(Duration::from_secs(5));
         if wait_for_learning { crate::smart_compose::drain_learning(Duration::from_secs(2)); }
         crate::device_sync::flush(std::time::Duration::from_secs(2));
+        crate::avatars::flush_on_exit();
         cx.exit();
     }
 

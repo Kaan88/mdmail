@@ -117,7 +117,7 @@ pub struct Pic {
 
 enum Slot {
     Pending,
-    Answer { pic: Option<Pic>, fresh_until: Instant, hard_end: Option<Instant>, renewing: bool },
+    Answer { pic: Option<Pic>, fresh_until: Instant, hard_end: Option<SystemTime>, renewing: bool },
     Trace(Option<crate::auth::SenderAuth>, Instant),
 }
 
@@ -153,8 +153,8 @@ enum Source {
 
 struct Job { key: String, generation: u64, source: Source }
 enum FetchAnswer {
-    Fresh { pic: Option<Pic>, ttl: Duration, hard_end: Option<Duration> },
-    Stale { pic: Pic, hard_end: Option<Duration> },
+    Fresh { pic: Option<Pic>, ttl: Duration, hard_end: Option<SystemTime> },
+    Stale { pic: Pic, hard_end: Option<SystemTime> },
     KeepOld { retry: Duration },
 }
 enum WorkAnswer {
@@ -374,6 +374,33 @@ fn sync_sources(scope: &str) {
     }
 }
 
+fn final_save_due(state: &ScopeSources) -> bool {
+    // A queued snapshot may still be waiting for a worker even after dirty was cleared.
+    state.dirty || state.last_save.is_some()
+}
+
+pub(crate) fn flush_on_exit() {
+    save_before_exit(&crate::account_data_dir().join("avatars"));
+}
+
+fn save_before_exit(root: &Path) {
+    let sources = SOURCES.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    if !sources.values().any(final_save_due) { return; }
+    // A worker must not overwrite the final snapshot with an older one. The
+    // disk writer serializes commits and checks this generation under its lock.
+    let generation = GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let now = SystemTime::now();
+    for (scope, mut state) in sources {
+        if !final_save_due(&state) { continue; }
+        if !state.loaded {
+            for (k, v) in disk::load_sources(root, &scope, now) {
+                state.entries.entry(k).or_insert(v);
+            }
+        }
+        disk::save_sources(root, &scope, generation, &state.entries, now);
+    }
+}
+
 fn flush_dirty_sources(now: Instant) {
     let scopes: Vec<String> = SOURCES.with(|m| {
         m.borrow().iter()
@@ -478,7 +505,7 @@ fn warm_key(root: &Path, scope: &str, key: &str, now: SystemTime) -> Option<bool
     let slot_key = scoped(scope, key);
     let inst = Instant::now();
     let already = SLOTS.with(|s| match s.borrow().get(&slot_key) {
-        Some(Slot::Answer { pic: Some(_), hard_end, .. }) if hard_end.is_none_or(|e| e > inst) => Some(true),
+        Some(Slot::Answer { pic: Some(_), hard_end, .. }) if hard_end.is_none_or(|e| e > now) => Some(true),
         Some(Slot::Answer { pic: None, fresh_until, .. }) if *fresh_until > inst => Some(false),
         Some(Slot::Pending) => Some(false),
         _ => None,
@@ -492,7 +519,7 @@ fn warm_key(root: &Path, scope: &str, key: &str, now: SystemTime) -> Option<bool
     }
     let positive = hit.pic.is_some();
     let fresh_until = if hit.stale { inst } else { inst + hit.ttl };
-    let hard_end = hit.hard_end.map(|d| inst + d);
+    let hard_end = hit.hard_end;
     SLOTS.with(|s| {
         s.borrow_mut().insert(slot_key, Slot::Answer { pic: hit.pic, fresh_until, hard_end, renewing: false });
     });
@@ -567,7 +594,7 @@ fn guarded<T>(f: impl FnOnce() -> T) -> Option<T> {
 enum Look { Ready(Pic), Pending, Missing }
 
 fn ready_in_memory(key: &str) -> Option<Pic> {
-    let now = Instant::now();
+    let now = SystemTime::now();
     SLOTS.with(|s| match s.borrow().get(key) {
         Some(Slot::Answer { pic: Some(pic), hard_end, .. }) if hard_end.is_none_or(|e| e > now) => Some(pic.clone()),
         _ => None,
@@ -583,7 +610,7 @@ fn look(key: &str, start: impl FnOnce(bool) -> bool) -> Look {
     // the Ref alive through its arms, and borrow_mut() there panicked on the first unknown key.
     let state = SLOTS.with(|s| match s.borrow().get(key) {
         Some(Slot::Answer { pic: Some(pic), fresh_until, hard_end, renewing }) => {
-            if hard_end.is_some_and(|e| e <= now) { State::Empty }
+            if hard_end.is_some_and(|e| e <= SystemTime::now()) { State::Empty }
             else if *fresh_until > now { State::Ready(pic.clone()) }
             else { State::Stale(pic.clone(), *renewing) }
         }
@@ -938,7 +965,7 @@ fn apply_answer(slots: &mut HashMap<String, Slot>, key: String, answer: WorkAnsw
         WorkAnswer::Image(FetchAnswer::KeepOld { retry }) => {
             if let Some(Slot::Answer { pic: Some(_), fresh_until, hard_end, renewing }) = slots.get_mut(&key) {
                 *renewing = false;
-                if hard_end.is_some_and(|e| e <= now) {
+                if hard_end.is_some_and(|e| e <= SystemTime::now()) {
                     slots.remove(&key);
                     return true;
                 }
@@ -949,14 +976,14 @@ fn apply_answer(slots: &mut HashMap<String, Slot>, key: String, answer: WorkAnsw
         WorkAnswer::Image(FetchAnswer::Stale { pic, hard_end }) => {
             evict_if_full(slots);
             slots.insert(key, Slot::Answer {
-                pic: Some(pic), fresh_until: now, hard_end: hard_end.map(|d| now + d), renewing: false,
+                pic: Some(pic), fresh_until: now, hard_end, renewing: false,
             });
             true
         }
         WorkAnswer::Image(FetchAnswer::Fresh { pic, ttl, hard_end }) => {
             evict_if_full(slots);
             slots.insert(key, Slot::Answer {
-                pic, fresh_until: now + ttl, hard_end: hard_end.map(|d| now + d), renewing: false,
+                pic, fresh_until: now + ttl, hard_end, renewing: false,
             });
             true
         }
@@ -1059,7 +1086,7 @@ struct Meta { brand_tip: Option<String>, expires: Option<i64>, fetched: Option<i
 struct DiskHit {
     pic: Option<Pic>,
     ttl: Duration,
-    hard_end: Option<Duration>,
+    hard_end: Option<SystemTime>,
     stale: bool,
     has_fetched: bool,
     used_age: Duration,
@@ -1074,12 +1101,11 @@ fn parse_meta(line: &[u8]) -> Option<Meta> {
     })
 }
 
-fn cert_left(key: &str, meta: &Meta, now: SystemTime) -> Option<Duration> {
+fn cert_end(key: &str, meta: &Meta, now: SystemTime) -> Option<SystemTime> {
     if !key.starts_with("bimi:") { return None; }
     let not_after = meta.expires?;
     let end = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(not_after.max(0) as u64))?;
-    let left = end.duration_since(now).ok()?;
-    (!left.is_zero()).then_some(left)
+    (end > now).then_some(end)
 }
 
 fn ttl(key: &str, meta: &Meta, age: Duration, now: SystemTime) -> Duration {
@@ -1113,7 +1139,7 @@ fn cached(path: &Path, key: &str, max: usize, now: SystemTime) -> Option<DiskHit
     let newline = data.iter().take(4096).position(|b| *b == b'\n')?;
     let meta = parse_meta(&data[..newline])?;
     let hard_end = if key.starts_with("bimi:") {
-        Some(cert_left(key, &meta, now)?)
+        Some(cert_end(key, &meta, now)?)
     } else { None };
     let fetched_at = meta.fetched
         .and_then(|s| u64::try_from(s).ok().and_then(|s| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(s))))
@@ -1234,7 +1260,7 @@ fn fetch_with(
         Ok((mut meta, bytes)) if bytes.len() <= max => {
             if let Some(pic) = decode(key, &meta, &bytes) {
                 let ttl = ttl(key, &meta, Duration::ZERO, now);
-                let hard_end = cert_left(key, &meta, now);
+                let hard_end = cert_end(key, &meta, now);
                 if ttl.is_zero() || (key.starts_with("bimi:") && hard_end.is_none()) {
                     return FetchAnswer::Fresh { pic: None, ttl: RETRY_TTL, hard_end: None };
                 }
@@ -2028,8 +2054,10 @@ mod tests {
         let access = Arc::new(Access { prefs: Prefs { favicons: true, ..Prefs::default() }, policy: crate::trust::ContentPolicy::Allow, trusted: vec![] });
         warm_in(&root, [&sender], false, &access, false, None, &scope, Duration::from_secs(5), now);
         assert!(get_with(&sender, None, &access, false, || None, |_, _| true, &scope).is_some());
+        // A suspend advances wall time while Instant can stand still.
+        assert!(warm_key(&root, &scope, key, cert_end).is_none());
         SLOTS.with(|s| if let Some(Slot::Answer { hard_end, .. }) = s.borrow_mut().get_mut(&scoped(&scope, key)) {
-            *hard_end = Some(Instant::now());
+            *hard_end = Some(SystemTime::now());
         });
         assert!(get_with(&sender, None, &access, false, || None, |_, _| true, &scope).is_none(), "expired cert hides logo in memory");
 
@@ -2194,7 +2222,7 @@ mod tests {
         // When BIMI arrives later, the better source wins and updates the remembered source to "bimi".
         let bimi_pic = decode(bimi_key, &Meta { brand_tip: Some("Acme".into()), expires: Some(now_unix_secs(now + Duration::from_secs(3600))), fetched: None }, &test_svg("green")).unwrap();
         SLOTS.with(|s| s.borrow_mut().insert(scoped(&scope_a, bimi_key), Slot::Answer {
-            pic: Some(bimi_pic), fresh_until: Instant::now() + BIMI_TTL, hard_end: Some(Instant::now() + Duration::from_secs(3600)), renewing: false,
+            pic: Some(bimi_pic), fresh_until: Instant::now() + BIMI_TTL, hard_end: Some(SystemTime::now() + Duration::from_secs(3600)), renewing: false,
         }));
         let better = get_with(&sender, None, &access, false, || None, |_, _| panic!("bimi already ready"), &scope_a).unwrap();
         assert_eq!(better.brand_tip.as_deref(), Some("Acme"));
@@ -2388,6 +2416,23 @@ mod tests {
         forget_slots();
         assert!(matches!(plan_source_sync(&scope_loading, now, true, false), Some(Source::LoadSources { .. })));
         assert!(matches!(plan_source_sync(&scope_saving, now, true, false), Some(Source::SaveSources { .. })));
+    }
+
+    #[test]
+    fn exit_includes_the_last_three_seconds_and_pending_saves() {
+        let _g = GEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_local_cache();
+        let root = temp_avatar_root("final-save");
+        let scope = account_scope("final");
+        let now = SystemTime::now();
+        SOURCES.with(|m| m.borrow_mut().insert(scope.clone(), ScopeSources { loaded: true, ..Default::default() }));
+        remember_source(&scope, "one@example.test", "fav", now_unix_secs(now));
+        assert!(plan_source_sync(&scope, Instant::now(), true, false).is_some());
+        remember_source(&scope, "two@example.test", "fav", now_unix_secs(now));
+        assert!(plan_source_sync(&scope, Instant::now(), true, false).is_none());
+        save_before_exit(&root);
+        assert_eq!(disk::load_sources(&root, &scope, now).len(), 2);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
