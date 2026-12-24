@@ -13,6 +13,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Composer: recipient search finds names without accents, including Turkish names. More attachments go out with their correct file type.
 - Photos: phone pictures appear upright in mail, file previews and contacts.
 - Settings and calendar: saving no longer overwrites a temporary file used by another save.
+- Mail: Moving the pointer and scrolling large folders no longer rebuilds every row key for each frame.
 
 ## 0.21.0 — 2026-12-21
 

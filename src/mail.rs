@@ -830,8 +830,15 @@ pub struct Mail {
     pub similar: Vec<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ROW_KEY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Mail {
     pub fn list_key(&self) -> String {
+        #[cfg(test)]
+        ROW_KEY_CALLS.with(|n| n.set(n.get() + 1));
         // a similar-emails group: its own kind of key (never a member's own row's), so a group that
         // splits, or one that a member joins or leaves at either end, is found again by its
         // members (`ui::list` rebuild), on the message the row opened first
