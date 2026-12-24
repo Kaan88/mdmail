@@ -213,9 +213,10 @@ pub fn registrable_labels(labels: &[&str]) -> usize {
     let host = labels.join(".").to_ascii_lowercase();
     let n = labels.len();
     let registered = psl::domain_str(&host).map_or(n, |d| d.split('.').count());
-    // Keep the old warning for different names below short country namespaces
-    // even if the PSL does not list that namespace (for instance co.fr).
-    if n >= 3 && labels[n - 1].len() == 2 && labels[n - 2].len() <= 3 {
+    // Keep the original warnings below country namespaces such as co.fr
+    // even where the PSL treats the second label as a registrant.
+    const SECOND_LEVEL: [&str; 12] = ["co", "com", "net", "org", "gov", "ac", "edu", "or", "ne", "go", "gob", "nic"];
+    if n >= 3 && labels[n - 1].len() == 2 && SECOND_LEVEL.contains(&labels[n - 2]) {
         registered.max(3)
     } else { registered }
 }
