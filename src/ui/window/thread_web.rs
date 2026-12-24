@@ -1787,7 +1787,8 @@ impl Shell {
                 // (at the width its card gives it: laid out at another width it would measure wrong)
                 (None, Some(o)) if on => {
                     let h = self.reader.cards.get(o).and_then(|b| b.page_h).unwrap_or(400.0).clamp(100.0, 4000.0);
-                    let wd = if self.reader.card_page_w > 40.0 { self.reader.card_page_w } else { 500.0 };
+                    let width = self.reader.card_page_width(o);
+                    let wd = if width > 40.0 { width } else { 500.0 };
                     w.web.place(cx, Rect::new(0.0, 0.0, wd, h), Place::Parked);
                     Place::Parked
                 }
