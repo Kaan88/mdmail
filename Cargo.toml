@@ -18,7 +18,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 chrono = "0.4"
 jiff = { version = "1.1", default-features = false, features = ["std"] }
 jiff-tzdb = "1"
-base64 = "0.22"
+base64 = "0.23"
 sha2 = "0.11"
 crc32fast = "1"
 getrandom = "0.4"
