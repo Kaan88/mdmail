@@ -2658,6 +2658,16 @@ pub fn email(id: &str) -> Option<Value> {
     LIST.with(|l| l.borrow().message(id).cloned())
 }
 
+/// The drag preview uses the release predicate on borrowed rows. Do not
+/// clone whole messages on each frame while the pointer rests over a folder.
+pub fn can_move_to_folder(ids: &[String], folder: &str) -> bool {
+    if ids.iter().any(|id| foreign(id)) { return false; }
+    LIST.with(|l| {
+        let l = l.borrow();
+        ids.iter().any(|id| l.message(id).is_some_and(|m| !crate::dnd::already_in(m, folder)))
+    })
+}
+
 pub fn has_email(id: &str) -> bool {
     LIST.with(|l| l.borrow().location(id).is_some())
 }

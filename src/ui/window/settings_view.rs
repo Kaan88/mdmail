@@ -2544,6 +2544,7 @@ impl Shell {
         }.into()).collect();
         let mut m = Menu::new_marked(items, at.0, at.1, false).min_width(160.0);
         m.set_high_contrast(cx.high_contrast());
+        self.edit_menu_pressed = false;
         self.menu = Some(m.into());
         cx.request_redraw_all();
     }

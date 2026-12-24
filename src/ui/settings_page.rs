@@ -2721,7 +2721,9 @@ impl Page {
     /// "rules/server.vacation.<key>" Out of office).
     pub fn open_id(&mut self, id: &str) -> bool {
         let (page, key) = id.split_once('/').unwrap_or((id, ""));
-        if let Some((destination, label)) = catalog::deep_link(if key.is_empty() { page } else { key }) {
+        let target = if key.is_empty() { page } else { key };
+        // Without a keystore there is no admin key row. Leave the page accessible.
+        if let Some((destination, label)) = catalog::deep_link(target).filter(|_| self.store || target != "admin") {
             let Some(i) = self.tabs.iter().position(|tab| tab.id == destination) else { return false };
             self.search("");
             if self.open(i) {

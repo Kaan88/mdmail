@@ -264,3 +264,12 @@ fn every_conversation_answer_uses_the_guarded_loader() {
     assert!(handler.contains("self.load_and_answer(cx, kind,"));
     assert!(!handler.contains("self.compose_answer("));
 }
+
+#[test]
+fn the_drop_caption_and_highlight_check_folder_membership() {
+    let code = include_str!("folder_menu.rs");
+    for method in ["fn folded_mail_drop_label(", "fn drop_lit("] {
+        let body = code.split_once(method).unwrap().1.split_once("\n    }").unwrap().0;
+        assert!(body.contains("can_move_to_folder("));
+    }
+}

@@ -33,14 +33,7 @@ partial, 55 deferred and 59 wont-do.
    - Re-reading Out of office replaces a typed, unsaved
      forwarding address with the stored one, by design
      (`a_typed_forward_address_gives_way_to_the_stored_one`) [#51].
-   - Page aliases such as "admin" and "retention" still open their whole page, not a row [#52].
-   - A Settings text field can still be holding a primary press when Shift+F10 opens its edit
-     context menu. Releasing over an enabled item can run it without a new menu press. Keep the
-     outstanding press with the field and preserve fresh clicks and keyboard selection [#70, R6-3].
-7. **Same-folder mail drag caption (S).** From a combined view, dragging mail onto the folder it
-   already occupies can show “Move to Inbox.” Releasing reports “Already in Inbox” and moves
-   nothing. The drag caption and highlight should use the same move eligibility as release
-   [PR65-12].
+7. **Same-folder mail drag caption (#176).** The caption and highlight use the release membership check.
 8. **Sender overlap with Star (accepted Low).** A quick click aimed at the sender can star the
    message when the hover-revealed Star button has already painted over the text. Star and the
    read toggle respond immediately for pointer triage [PR65-23, PR65-24].

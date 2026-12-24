@@ -341,6 +341,7 @@ pub struct Shell {
     /// The reader view behind the check summary, scoped to this visit to the list.
     checks_return: Option<CheckedReader>,
     menu: Option<winmenu::WinMenu>,
+    edit_menu_pressed: bool,
     /// The message body's own menu (`window/body_ctx.rs`).
     body: crate::ui::body_menu::BodyUi,
     /// Notices a popup opening (`popup`): the hover under it goes.
@@ -745,6 +746,7 @@ impl Shell {
             arrived: 0,
             checks_return: None,
             menu: None,
+            edit_menu_pressed: false,
             body: Default::default(),
             popup_watch: Default::default(),
             timers: Timers::new(),
@@ -3672,6 +3674,7 @@ impl Shell {
             }
             // a press outside only closes the menu
             Event::Press { x, y, button: Button::Left, .. } => {
+                self.edit_menu_pressed = m.contains(x, y) && m.root().items.first().is_some_and(|i| matches!(i.id, Pick::Edit(_)));
                 if !m.contains(x, y) { self.menu = None; cx.request_redraw_all(); }
             }
             // a right press outside closes it and goes on to what is under it (another row's,
@@ -3686,6 +3689,13 @@ impl Shell {
                 return false;
             }
             Event::Release { x, y, button: Button::Left } => {
+                let editing = m.root().items.first().is_some_and(|i| matches!(i.id, Pick::Edit(_)));
+                if !menu_owns_release(editing, &mut self.edit_menu_pressed) {
+                    // Shift+F10 may have opened the edit menu during a selection drag.
+                    // Let the field finish the gesture, leaving the menu open.
+                    self.settings_event(cx, event);
+                    return true;
+                }
                 if m.contains(x, y) {
                     if let Some((a, keep)) = m.release(x, y) {
                         if keep { self.menu_keep(cx, a); } else { self.menu_chose(cx, a); }
@@ -8889,4 +8899,20 @@ mod tests {
 fn window_hwnd(w: &winit::window::Window) -> Option<isize> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match w.window_handle().ok()?.as_raw() { RawWindowHandle::Win32(h) => Some(h.hwnd.get()), _ => None }
+}
+
+
+fn menu_owns_release(editing: bool, pressed: &mut bool) -> bool {
+    let fresh = std::mem::take(pressed);
+    !editing || fresh
+}
+
+#[test]
+fn edit_menu_needs_its_own_press_before_a_pointer_release() {
+    let mut pressed = false;
+    assert!(!menu_owns_release(true, &mut pressed));
+    pressed = true;
+    assert!(menu_owns_release(true, &mut pressed));
+    assert!(!menu_owns_release(true, &mut pressed));
+    assert!(menu_owns_release(false, &mut pressed));
 }
