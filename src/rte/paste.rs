@@ -3551,9 +3551,9 @@ second</code></p>
         let _rich = crate::compose::RichEditorScope::enabled();
         let sample = "<p>Gr&uuml;&szlig;e &alpha; &rarr; &infin;<b>bold <i>both</b> italic</i><p>Second unclosed";
 
-        // Old path fails on HTML5 named entities (&uuml;, &szlig;, &alpha;, &rarr;, &infin;)
-        let legacy = import_legacy(sample);
-        assert!(legacy[0].text().contains("&uuml;"), "legacy should leave &uuml; undecoded: {:?}", legacy[0].text());
+        // Direct import now shares the full entity decoder with the mail reader.
+        let direct = import_legacy(sample);
+        assert!(direct[0].text().starts_with("Grüße α → ∞"));
 
         let blocks = import_cleaned(sample);
         assert_eq!(blocks.len(), 2);
