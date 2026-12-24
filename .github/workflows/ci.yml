@@ -134,7 +134,7 @@ jobs:
           retention-days: 14
           overwrite: true
           compression-level: 0
-      - name: mdmail.exe carries a version resource (Hub reads it)
+      - name: mdmail.exe carries a version resource
         if: github.event_name != 'pull_request' && runner.os == 'Windows'
         shell: pwsh
         run: |

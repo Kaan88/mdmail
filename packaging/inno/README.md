@@ -1,7 +1,7 @@
 # Windows installer (Inno Setup)
 
-`mdmail.iss` builds `mdmail-Setup-<version>.exe`, the installer Hub and mdmail's own updater
-use. The MSI (`wix/`) is on hold: CI and the release build it only when the repository variable
+`mdmail.iss` builds `mdmail-Setup-<version>.exe`, the installer people download and mdmail's own updater
+uses. The MSI (`wix/`) is on hold: CI and the release build it only when the repository variable
 `BUILD_MSI` is `true`.
 
 ## Build it
@@ -52,7 +52,7 @@ workflow builds it from the tag and signs it when the Authenticode secrets are s
 - A silent install (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`) shows nothing, starts nothing and
   exits 0. Interactive installs offer "Start mdmail" at the end.
 - The license page shows the repository's `LICENSE` (AGPL-3.0-only), which is also installed next to
-  the program. A silent install, as Hub runs it, shows no page.
+  the program. A silent install shows no page.
 
 ## What it does not do
 
@@ -70,6 +70,5 @@ silently with `/CLOSEAPPLICATIONS`, and starts mdmail again. It never ends mdmai
 120 s the app is still there, the helper exits 1 and nothing is installed, so a draft being saved
 is not lost (same for the on-hold MSI helper).
 
-Hub (`Kaan88/mdhub`) reads `hub.txt` from the latest release: see
-`tools/write-hub-txt.ps1`, `tools/verify-hub-txt.ps1` and Hub's `docs/COMPLIANCE.md`. Release notes
-come from `CHANGELOG.md` (`tools/changelog-notes.ps1`).
+mdmail's updater reads `hub.txt` from the latest release: see `tools/write-hub-txt.ps1` and
+`tools/verify-hub-txt.ps1`. Release notes come from `CHANGELOG.md` (`tools/changelog-notes.ps1`).

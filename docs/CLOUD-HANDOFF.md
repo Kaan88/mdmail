@@ -93,7 +93,7 @@ review, in short:
   - a `## Changelog` section with one user-facing line.
   Don't edit `CHANGELOG.md` itself, so the branches don't conflict.
 - **Never merge, never tag, never push to `main`.** Don't touch the release workflow, the
-  installer, the exe's version resource or `tools/write-hub-txt.ps1` (Hub compliance).
+  installer, the exe's version resource or `tools/write-hub-txt.ps1` (installed copies update from what it writes).
 - Add a regression test for each fix where it doesn't need a window or a server.
 - If CI fails on your branch, fix it. If an item turns out to need a new subsystem or a toolkit
   change, stop. Write what you found in the PR description and go on to the next item.
