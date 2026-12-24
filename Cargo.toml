@@ -91,7 +91,7 @@ keyring = { version = "3", features = ["windows-native"] }
 # the same crate and features the keyring crate already builds: secrets.rs writes its own
 # credentials with CRED_PERSIST_LOCAL_MACHINE (keyring can only write ENTERPRISE)
 windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Storage_FileSystem"] }
-rfd = { version = "0.15", default-features = false, features = ["common-controls-v6"] }
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
 # The reader's HTML view (U5, src/ui/webview.rs): a WebView2 child in the reader pane's slot, the
 # version and features the toolkit's webview_child example runs (its default features are
 # Linux's WebKitGTK). webview2-com at the version wry brings in, for the controller's
@@ -112,7 +112,7 @@ winit = { version = "=0.30.13", default-features = false, features = ["rwh_06", 
 keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust"] }
 # Match Secret Service items by attributes without opening a secret session.
 zbus = "4.4"
-rfd = { version = "0.15", default-features = false }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
@@ -120,7 +120,7 @@ objc2 = "0.6.5"
 objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["WKWebViewConfiguration", "WKWebpagePreferences", "WKWebsiteDataStore"] }
 security-framework = "3"
 wry = { version = "=0.57.2", default-features = false }
-rfd = { version = "0.15", default-features = false }
+rfd = { version = "0.18", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 # Open dropped paths without following a link swapped in after the metadata check.
