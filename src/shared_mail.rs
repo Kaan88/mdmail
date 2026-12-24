@@ -73,6 +73,16 @@ pub fn fetch(c: &Client, rediscover: bool) -> Result<Vec<Account>, String> {
     Ok(accounts)
 }
 
+/// The sidebar belongs to just one login. Account ids are local to its server.
+pub fn owner_address(login: &str, account: &str) -> Option<String> {
+    SIDE.with(|side| {
+        let side = side.borrow();
+        if side.login != login { return None; }
+        let a = side.accounts.iter().find(|a| a.id == account)?;
+        a.email.clone().or_else(|| a.name.contains('@').then(|| a.name.trim().to_owned()))
+    })
+}
+
 pub fn names() -> Vec<Account> { SIDE.with(|s| s.borrow().accounts.clone()) }
 
 pub fn folder(id: &str) -> Option<Value> {

@@ -845,9 +845,8 @@ impl Shell {
 
     /// Prefer a resolved principal for a bare account name. Never query on the UI thread.
     pub(super) fn shared_mailbox_email(&self, id: &str) -> Option<String> {
-        let (_, account, _) = crate::shared_mail::folder_ref(id)?;
-        crate::shared_mail::names().into_iter().find(|a| a.id == account)
-            .and_then(|a| a.email.or_else(|| a.name.contains('@').then(|| a.name.trim().to_owned())))
+        let (login, account, _) = crate::shared_mail::folder_ref(id)?;
+        crate::shared_mail::owner_address(login, account)
             .or_else(|| {
                 let session = self.row_client(id)?.session_snapshot();
                 let name = session["accounts"][account]["name"].as_str()?.trim();
@@ -4923,6 +4922,22 @@ mod after_send_tests {
         crate::shared_mail::install(client.state_key(), login, accounts);
         shell.session = Session::Live { client: Arc::new(client) };
         assert!(shell.shared_mailbox_email(&row).as_deref() == Some("team@example.test"));
+        crate::shared_mail::clear();
+    }
+
+    #[test]
+    fn backlog_shared_owner_respects_the_rows_login() {
+        let client = jmap::Client::fake("https://here.test", "me", &[], |_| panic!("unexpected request"));
+        let mut session = client.session_snapshot();
+        session["accounts"] = json!({"team":{"name":"here@example.test"}});
+        client.set_live_session(session);
+        let mut shell = Shell::new(true);
+        let row = crate::unified::row_id(client.login_key(), Some("team"), "m");
+        shell.session = Session::Live { client: Arc::new(client) };
+        crate::shared_mail::install("elsewhere".into(), "other-login".into(), vec![crate::shared_mail::Account {
+            id:"team".into(), name:"other@example.test".into(), boxes:vec![], error:None, email:None,
+        }]);
+        assert!(shell.shared_mailbox_email(&row).as_deref() == Some("here@example.test"));
         crate::shared_mail::clear();
     }
 
