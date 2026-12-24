@@ -196,23 +196,6 @@ fn work() -> std::sync::MutexGuard<'static, (VecDeque<Job>, usize)> {
     WORK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Known multi-part TLDs (Bulwark avatar.tsx MULTI_PART_TLDS).
-const MULTI_PART_TLDS: &[&str] = &[
-    "co.uk", "org.uk", "me.uk", "ac.uk", "gov.uk", "net.uk", "co.jp", "or.jp", "ne.jp", "ac.jp", "go.jp",
-    "co.kr", "or.kr", "go.kr", "ac.kr", "co.in", "net.in", "org.in", "ac.in", "gov.in",
-    "co.nz", "org.nz", "net.nz", "govt.nz", "ac.nz", "co.za", "org.za", "net.za", "gov.za", "ac.za",
-    "com.au", "net.au", "org.au", "edu.au", "gov.au", "com.br", "net.br", "org.br", "edu.br", "gov.br",
-    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "com.mx", "net.mx", "org.mx", "gob.mx", "edu.mx",
-    "com.ar", "net.ar", "org.ar", "gob.ar", "edu.ar", "com.tw", "net.tw", "org.tw", "edu.tw", "gov.tw",
-    "com.hk", "net.hk", "org.hk", "edu.hk", "gov.hk", "com.sg", "net.sg", "org.sg", "edu.sg", "gov.sg",
-    "com.my", "net.my", "org.my", "edu.my", "gov.my", "com.ph", "net.ph", "org.ph", "edu.ph", "gov.ph",
-    "com.pk", "net.pk", "org.pk", "edu.pk", "gov.pk", "com.ng", "net.ng", "org.ng", "edu.ng", "gov.ng",
-    "co.il", "org.il", "net.il", "ac.il", "gov.il", "co.th", "or.th", "ac.th", "go.th", "in.th",
-    "co.id", "or.id", "ac.id", "go.id", "web.id", "com.tr", "net.tr", "org.tr", "edu.tr", "gov.tr",
-    "com.ua", "net.ua", "org.ua", "edu.ua", "gov.ua", "com.eg", "net.eg", "org.eg", "edu.eg", "gov.eg",
-    "com.sa", "net.sa", "org.sa", "edu.sa", "gov.sa", "co.ke", "or.ke", "ac.ke", "go.ke", "ne.ke",
-];
-
 /// Mail providers whose favicon is the provider's logo, not the sender's (Bulwark PERSONAL_DOMAINS).
 const PERSONAL_DOMAINS: &[&str] = &[
     "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "yahoo.com", "yahoo.fr",
@@ -221,13 +204,10 @@ const PERSONAL_DOMAINS: &[&str] = &[
     "gmx.net", "fastmail.com", "hey.com", "posteo.de", "mailbox.org", "example.com", "example.org",
 ];
 
-/// "newsletter.example.co.uk" -> "example.co.uk" (Bulwark getRootDomain).
+/// The registered domain, keeping bare suffixes and single-label names whole.
 pub fn root_domain(domain: &str) -> String {
     let d = domain.trim().trim_end_matches('.').to_lowercase();
-    let parts: Vec<&str> = d.split('.').collect();
-    if parts.len() <= 2 { return d; }
-    let last_two = parts[parts.len() - 2..].join(".");
-    if MULTI_PART_TLDS.contains(&last_two.as_str()) { parts[parts.len() - 3..].join(".") } else { last_two }
+    psl::domain_str(&d).unwrap_or(&d).to_owned()
 }
 
 /// A domain an icon may be asked for (Bulwark's favicon route isValidDomain: no SSRF to local names).
@@ -1404,6 +1384,14 @@ pub fn host_of(base: &str) -> String { reqwest::Url::parse(base).ok().and_then(|
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn roots_follow_public_and_private_suffixes() {
+        assert_eq!(root_domain("mx.firm.com.pl"), "firm.com.pl");
+        assert_eq!(root_domain("www.x.bel.tr"), "x.bel.tr");
+        assert_eq!(root_domain("a.gov.vn"), "a.gov.vn");
+        assert_eq!(root_domain("mail.me.duckdns.org"), "me.duckdns.org");
+    }
 
     #[test]
     fn root_domains_and_validity() {

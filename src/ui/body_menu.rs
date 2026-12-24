@@ -208,15 +208,16 @@ pub fn link_host(u: &str) -> Option<String> {
     reqwest::Url::parse(u).ok()?.host_str().map(|h| h.trim_matches(['[', ']']).to_string())
 }
 
-/// Second-level labels under which a country's names are registered (`example.co.uk`).
-const SECOND_LEVEL: [&str; 12] = ["co", "com", "net", "org", "gov", "ac", "edu", "or", "ne", "go", "gob", "nic"];
-
-/// How many labels at a host's right end make the name someone registered: two
-/// (`example.ru`), or three under a country's second level (`example.co.uk`, `example.com.au`).
-/// Without the public suffix list this is the common case, never fewer than two labels.
+/// Keep the full registered name, including tenants of private suffixes.
 pub fn registrable_labels(labels: &[&str]) -> usize {
+    let host = labels.join(".").to_ascii_lowercase();
     let n = labels.len();
-    if n >= 3 && labels[n - 1].len() == 2 && SECOND_LEVEL.contains(&labels[n - 2]) { 3 } else { n.min(2) }
+    let registered = psl::domain_str(&host).map_or(n, |d| d.split('.').count());
+    // Keep the old warning for different names below short country namespaces
+    // even if the PSL does not list that namespace (for instance co.fr).
+    if n >= 3 && labels[n - 1].len() == 2 && labels[n - 2].len() <= 3 {
+        registered.max(3)
+    } else { registered }
 }
 
 /// A host for a row's hint: its right end, where the name that was registered is (the left end
@@ -852,6 +853,12 @@ mod tests {
 
     /// The host hint keeps the registered name at the right end; an international name shows in
     /// its ASCII form.
+    #[test]
+    fn hint_keeps_the_tenant_of_a_shared_host() {
+        assert_eq!(host_hint("mail.me.duckdns.org", 10), "…me.duckdns.org");
+        assert_eq!(host_hint("www.x.bel.tr", 6), "…x.bel.tr");
+    }
+
     #[test]
     fn the_host_hint_shows_the_registered_name() {
         let h = host_hint("www.paypal.com.secure-login-verify.example.ru", 32);

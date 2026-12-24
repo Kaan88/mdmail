@@ -35,6 +35,7 @@ iana-time-zone = "0.1"
 resvg = { version = "0.48", default-features = false }
 parley = "=0.12.0"
 idna = "1.1"
+psl = "2.1.283"
 # the BIMI verified badge (src/bimi.rs): the mark certificate chain, against pinned roots; the
 # same versions reqwest's rustls already builds
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["ring", "std"] }

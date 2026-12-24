@@ -8,6 +8,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 ## Unreleased
 
 - Calendar: meetings in Vancouver, Edmonton and Winnipeg show the right winter time after the 2026 clock changes.
+- Mail: sender icons and link warnings distinguish sites on shared domains. An unrelated site on the same service can no longer vouch for a sender.
 
 ## 0.21.0 — 2026-12-21
 

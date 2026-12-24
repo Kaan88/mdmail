@@ -260,6 +260,8 @@ fn deceptive_links_are_asked_about() {
     // the same registered name (another subdomain) is fine
     assert_eq!(w("https://click.mail.paypal.com/x?y", "www.paypal.com"), None);
     assert_eq!(w("https://shop.example.co.uk/", "example.co.uk"), None);
+    assert!(w("https://one.co.fr/", "two.co.fr").is_some());
+    assert!(w("https://one.duckdns.org/", "two.duckdns.org").is_some());
     // a user name, look-alike letters
     assert_eq!(w("https://www.paypal.com@evil.example/", "Sign in"), Some("evil.example".into()));
     assert_eq!(w("https://xn--pypal-4ve.com/", "PayPal"), Some("xn--pypal-4ve.com".into()));
