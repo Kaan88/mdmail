@@ -1310,13 +1310,11 @@ pub fn raster(bytes: &[u8]) -> Option<Raster> {
     let reader = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok();
     let (w, h) = reader()?.into_dimensions().ok()?;
     if w <= 2 || h <= 2 || w > 2048 || h > 2048 { return None; }
-    let mut reader = reader()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(2048);
     limits.max_image_height = Some(2048);
     limits.max_alloc = Some(32 * 1024 * 1024);
-    reader.limits(limits);
-    let img = reader.decode().ok()?;
+    let img = crate::picture::decode(bytes, limits).ok()?;
     let t = img.resize_to_fill(EDGE, EDGE, image::imageops::FilterType::Triangle).to_rgba8();
     Some(Raster::new(t))
 }

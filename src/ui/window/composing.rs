@@ -39,13 +39,11 @@ use std::rc::Rc;
 use std::time::Instant;
 
 fn inline_thumbnail(bytes: &[u8]) -> Option<crate::ui_types::Raster> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(64 * 1024 * 1024);
-    reader.limits(limits);
-    let bitmap = reader.decode().ok()?.thumbnail(256, 160).to_rgba8();
+    let bitmap = crate::picture::decode(bytes, limits).ok()?.thumbnail(256, 160).to_rgba8();
     Some(Arc::new(bitmap))
 }
 

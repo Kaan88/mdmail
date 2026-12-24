@@ -293,7 +293,7 @@ fn cache_image(img: &ImageData, decoded: DecodedImage) {
 }
 
 fn decode_image(bytes: &[u8]) -> Option<(Raster, u32, u32)> {
-    let im = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let im = crate::picture::decode(bytes, image::Limits::default()).ok()?.to_rgba8();
     let (w, h) = im.dimensions();
     Some((Arc::new(im), w, h))
 }

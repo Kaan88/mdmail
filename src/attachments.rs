@@ -167,7 +167,7 @@ pub fn summary(atts: &[Value]) -> String {
 
 /// Decode an image and scale it to fill a square thumbnail (cropping the overflow).
 pub fn thumbnail(bytes: &[u8]) -> Option<Raster> {
-    let img = image::load_from_memory(bytes).ok()?;
+    let img = crate::picture::decode(bytes, image::Limits::default()).ok()?;
     let t = img.resize_to_fill(THUMB, THUMB, image::imageops::FilterType::Triangle).to_rgba8();
     Some(Raster::new(t))
 }

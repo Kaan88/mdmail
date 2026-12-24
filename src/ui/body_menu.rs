@@ -607,14 +607,12 @@ pub fn decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let reader = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string());
     let (w, h) = reader()?.into_dimensions().map_err(|e| e.to_string())?;
     if !pixels_ok(w, h) { return Err(format!("the picture is too large to copy ({w} x {h})")); }
-    let mut r = reader()?;
     let mut lim = image::Limits::default();
     lim.max_image_width = Some(w);
     lim.max_image_height = Some(h);
     // the decoded picture (up to 16 bytes a pixel) and slack; the RGBA copy is made after
     lim.max_alloc = Some((w as u64) * (h as u64) * 16 + 16 * 1024 * 1024);
-    r.limits(lim);
-    let img = r.decode().map_err(|e| e.to_string())?;
+    let img = crate::picture::decode(bytes, lim).map_err(|e| e.to_string())?;
     let img = img.into_rgba8();
     Ok((img.width(), img.height(), img.into_raw()))
 }
@@ -776,6 +774,28 @@ mod tests {
     }
 
     /// A huge picture is refused by its header, before anything is decoded.
+    #[test]
+    fn phone_jpegs_are_upright() {
+        // Red on the left, blue on the right. Compare the first pixel as well
+        // as the dimensions to tell opposite rotations apart.
+        let image = image::RgbImage::from_fn(32, 16, |x, _| {
+            image::Rgb(if x < 16 { [255, 0, 0] } else { [0, 0, 255] })
+        });
+        let mut jpeg = vec![];
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&image).unwrap();
+        for (tag, size, red) in [(1, (32, 16), true), (3, (32, 16), false),
+                                 (6, (16, 32), true), (8, (16, 32), false)] {
+            // APP1, little-endian TIFF with a single orientation SHORT.
+            let mut bytes = jpeg[..2].to_vec();
+            bytes.extend_from_slice(b"\xff\xe1\x00\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0");
+            bytes.extend([tag, 0, 0, 0, 0, 0, 0, 0]);
+            bytes.extend_from_slice(&jpeg[2..]);
+            let (w, h, rgba) = decode_rgba(&bytes).unwrap();
+            assert_eq!((w, h), size, "orientation {tag}");
+            assert_eq!(rgba[0] > rgba[2], red, "orientation {tag}");
+        }
+    }
+
     #[test]
     fn a_picture_too_large_to_copy_is_refused_before_decoding() {
         assert!(pixels_ok(4000, 4000) && !pixels_ok(4001, 4000) && !pixels_ok(12_000, 12_000) && !pixels_ok(0, 10));

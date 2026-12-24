@@ -520,13 +520,11 @@ pub fn decode_image(bytes: &[u8], edge: u32) -> Result<Raster, String> {
     let (w, h) = reader.into_dimensions().map_err(|e| e.to_string())?;
     if w == 0 || h == 0 { return Err("The picture is empty.".into()); }
     if (icon && (w > 256 || h > 256)) || (w as u64) * (h as u64) > MAX_PIXELS { return Err("The picture is too large to preview.".into()); }
-    let mut r = open()?;
     let mut lim = image::Limits::default();
     lim.max_image_width = Some(w);
     lim.max_image_height = Some(h);
     lim.max_alloc = Some(256 * 1024 * 1024);
-    r.limits(lim);
-    let img = r.decode().map_err(|e| e.to_string())?;
+    let img = crate::picture::decode(bytes, lim).map_err(|e| e.to_string())?;
     let img = if w > edge || h > edge { img.thumbnail(edge, edge) } else { img };
     let t = img.into_rgba8();
     Ok(Raster::new(t))

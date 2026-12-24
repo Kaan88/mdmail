@@ -56,6 +56,7 @@ mod copymsg;
 mod files;
 mod files_x;
 mod files_view;
+mod picture;
 mod dlnames;
 mod glance;
 mod identities;
