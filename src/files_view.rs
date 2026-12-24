@@ -474,7 +474,8 @@ pub(crate) fn decoded_bytes(bytes: &[u8], declared: Option<&str>, cut: bool) -> 
             _ => {}
         }
     }
-    let charset = charset.unwrap_or_else(|| {
+    // Reaching this point with a UTF-8 label means validation failed.
+    let charset = charset.filter(|c| !matches!(c, Charset::Utf8)).unwrap_or_else(|| {
         let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
         detector.feed(bytes, true);
         let encoding = detector.guess(None, Utf8Detection::Deny);
@@ -1402,6 +1403,15 @@ Attachments: a.pdf (1 KB)
         assert_eq!(neighbours(&order, "b"), (Some("a".into()), Some("c".into())));
         assert_eq!(neighbours(&order, "c"), (Some("b".into()), None));
         assert_eq!(neighbours(&order, "zz"), (None, None));
+    }
+
+    #[test]
+    fn review_invalid_declared_utf8_uses_the_detector() {
+        let bytes = b"The price is \x8010 \x96 that\x92s all.";
+        let expected = "The price is €10 – that’s all.";
+        assert!(decode_text(bytes, "text/plain", 100).0 == expected);
+        assert!(decode_text(bytes, "text/plain; charset=utf-8", 100).0 == expected);
+        assert!(decode_text("café".as_bytes(), "text/plain; charset=UTF-8", 4) == ("caf".into(), true));
     }
 
     #[test]
