@@ -341,6 +341,7 @@ pub struct Shell {
     /// The reader view behind the check summary, scoped to this visit to the list.
     checks_return: Option<CheckedReader>,
     menu: Option<winmenu::WinMenu>,
+    edit_menu_pressed: bool,
     /// The message body's own menu (`window/body_ctx.rs`).
     body: crate::ui::body_menu::BodyUi,
     /// Notices a popup opening (`popup`): the hover under it goes.
@@ -745,6 +746,7 @@ impl Shell {
             arrived: 0,
             checks_return: None,
             menu: None,
+            edit_menu_pressed: false,
             body: Default::default(),
             popup_watch: Default::default(),
             timers: Timers::new(),
@@ -1446,6 +1448,7 @@ impl Shell {
         self.undo_stack.clear();
         self.clear_send_restore();
         self.comp.rcpt = None;
+        self.comp.known_domains = None;
         self.reset_masked_addresses();
         self.comp.ids_pending = None;
         self.comp.quitting = false;
@@ -2845,6 +2848,19 @@ impl Shell {
         }
     }
 
+    /// Apply the row and count changes together for reader opens and sent replies.
+    fn mark_read_row(&mut self, id: &str, earlier: Option<&serde_json::Value>) -> (Vec<(String, i64, i64)>, mail::Revert) {
+        // Prefer the current list state if a sync already delivered this mark.
+        // Another account's folders can have the same ids as ours.
+        let local = mail::email(id).or_else(|| if earlier.is_none() { mail::conv_message(id) } else { None });
+        let deltas = local.as_ref().or(earlier).filter(|m| !mail::foreign(id) && m["keywords"]["$seen"] != true)
+            .map(|m| mail::count_deltas(std::slice::from_ref(m), "read", None, false, false)).unwrap_or_default();
+        mail::adjust_counts(&deltas);
+        let revert = mail::revert_for(&[id.to_string()], "read");
+        mail::mark_read_local(&mut self.mlist.rows, id);
+        (deltas, revert)
+    }
+
     /// Marks message `id` read: the row at once, the server on a worker (the demo keeps it in
     /// the list state only). The row goes back to unread when the server does not take it.
     fn mark_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
@@ -2854,14 +2870,8 @@ impl Shell {
             if revision.is_some() { self.status = error.as_warning(); cx.request_redraw_all(); }
             return;
         }
-        // the folder counts follow at once (they did not before U5)
-        // (not for another account's row: its folders are not the ones counted here)
-        let deltas = mail::email(id).or_else(|| mail::conv_message(id)).filter(|m| !mail::foreign(id) && m["keywords"]["$seen"].as_bool() != Some(true))
-            .map(|m| mail::count_deltas(&[m], "read", None, false, false)).unwrap_or_default();
-        mail::adjust_counts(&deltas);
+        let (deltas, revert) = self.mark_read_row(id, None);
         if !deltas.is_empty() { self.folders_changed(cx); }
-        let revert = mail::revert_for(&[id.to_string()], "read");
-        mail::mark_read_local(&mut self.mlist.rows, id);
         if let Session::Live { client, .. } = &self.session {
             // in the account's write lane: a Mark unread pressed right after goes after it; the
             // row's own login and account (`row_client`), never the same id in the active one
@@ -3076,6 +3086,9 @@ impl Shell {
             self.pim_reconnect_pending.insert(view);
             return;
         }
+        if view == Contacts {
+            crate::trustbook::refresh(settings_view::trustbook_done(), client.clone(), true);
+        }
         let contacts_refresh = (view == Contacts).then(crate::contacts::begin_refresh);
         let calendar_revision = self.cal.task_revision();
         std::thread::spawn(move || {
@@ -3226,7 +3239,7 @@ impl Shell {
             // has drawn in the new ones (R3); a conversation's cards take the window's card fill,
             // so they follow the window as before
             let live = self.rx.place == Some(crate::ui::webview::Place::Shown) && !self.rx.covered && self.reader.conv.is_none() && self.reader_shown();
-            match crate::current_page(&settings::snapshot()).filter(|_| self.reader.html && self.rx.msg.is_some()) {
+            match crate::current_page(&settings::snapshot(), self.reader.flip_light).filter(|_| self.reader.html && self.rx.msg.is_some()) {
                 Some((html, script, page_bg)) => if self.web.is_some() {
                     // the pages kept in the old colours can never show again
                     self.rx.kept.drop_kept();
@@ -3668,6 +3681,7 @@ impl Shell {
             }
             // a press outside only closes the menu
             Event::Press { x, y, button: Button::Left, .. } => {
+                self.edit_menu_pressed = m.contains(x, y) && m.root().items.first().is_some_and(|i| matches!(i.id, Pick::Edit(_)));
                 if !m.contains(x, y) { self.menu = None; cx.request_redraw_all(); }
             }
             // a right press outside closes it and goes on to what is under it (another row's,
@@ -3682,6 +3696,13 @@ impl Shell {
                 return false;
             }
             Event::Release { x, y, button: Button::Left } => {
+                let editing = m.root().items.first().is_some_and(|i| matches!(i.id, Pick::Edit(_)));
+                if !menu_owns_release(editing, &mut self.edit_menu_pressed) {
+                    // Shift+F10 may have opened the edit menu during a selection drag.
+                    // Let the field finish the gesture, leaving the menu open.
+                    self.settings_event(cx, event);
+                    return true;
+                }
                 if m.contains(x, y) {
                     if let Some((a, keep)) = m.release(x, y) {
                         if keep { self.menu_keep(cx, a); } else { self.menu_chose(cx, a); }
@@ -4067,6 +4088,26 @@ impl Shell {
         let focused = self.focus.focused();
         if name == KeyName::Escape && focused != Some(Fid::Search) && self.reader_shown()
             && self.close_reader_source(cx) { return; }
+        if matches!(focused, Some(Fid::Reader | Fid::ReaderDetails)) && self.reader_shown()
+            && matches!(name, KeyName::Char('r' | 'R')) && k.mods.alt && !k.mods.ctrl && !k.mods.shift {
+            if let Some(i) = self.reader.banners.iter().position(|b| b.key == "replied") {
+                if !k.repeat { self.banner_action(cx, i, 0); }
+                return;
+            }
+        }
+        if matches!(focused, Some(Fid::Reader | Fid::ReaderDetails)) && self.reader_shown()
+            && matches!(name, KeyName::Char('l' | 'L')) && k.mods.alt && !k.mods.ctrl && !k.mods.shift {
+            let card = match &self.reader.conv {
+                Some(c) => match c.focus_entry() {
+                    crate::ui::thread_view::Entry::Card(i) => (i != c.main).then_some(i as u16),
+                    _ => return,
+                },
+                None => None,
+            };
+            let part = rp::Part::Lighting(card);
+            if !k.repeat && self.reader.part_rect(part).is_some() { self.reader_part(cx, part); }
+            return;
+        }
         // Enter or Space on the keyboard's Actions button: that row's own menu
         if focused == Some(Fid::RowActions) && !k.repeat && matches!(name, KeyName::Enter | KeyName::Space) {
             if let Some(i) = self.mlist.sel.cursor() { self.row_action(cx, i, mlist::RowAction::More); }
@@ -8865,4 +8906,20 @@ mod tests {
 fn window_hwnd(w: &winit::window::Window) -> Option<isize> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match w.window_handle().ok()?.as_raw() { RawWindowHandle::Win32(h) => Some(h.hwnd.get()), _ => None }
+}
+
+
+fn menu_owns_release(editing: bool, pressed: &mut bool) -> bool {
+    let fresh = std::mem::take(pressed);
+    !editing || fresh
+}
+
+#[test]
+fn edit_menu_needs_its_own_press_before_a_pointer_release() {
+    let mut pressed = false;
+    assert!(!menu_owns_release(true, &mut pressed));
+    pressed = true;
+    assert!(menu_owns_release(true, &mut pressed));
+    assert!(!menu_owns_release(true, &mut pressed));
+    assert!(menu_owns_release(false, &mut pressed));
 }

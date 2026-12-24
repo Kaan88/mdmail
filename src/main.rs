@@ -38,6 +38,7 @@ mod cal_extra;
 mod cal_fmt;
 mod feed_guard;
 mod recurrence;
+mod zone;
 mod reminders;
 mod compose;
 mod classification;
@@ -55,6 +56,7 @@ mod copymsg;
 mod files;
 mod files_x;
 mod files_view;
+mod picture;
 mod dlnames;
 mod glance;
 mod identities;
@@ -455,7 +457,7 @@ mod reader_page_tests {
             let m = html_msg(h);
             let prepared = prepare_message_body(&m);
             let (html, _) = body_text(&m);
-            assert_eq!(prepared.sanitized, mailview::sanitize_mail_html_opts(&html, false), "{h}");
+            assert_eq!(prepared.sanitized.as_ref(), mailview::sanitize_mail_html_opts(&html, false), "{h}");
             assert!(prepared.html.is_some());
             assert!(!prepared.sanitized.to_ascii_lowercase().contains("<base") && !prepared.sanitized.to_ascii_lowercase().contains("http-equiv"), "{h}");
         }
@@ -511,9 +513,9 @@ mod reader_page_tests {
         let m = json!({"textBody": [{"partId": "2", "type": "text/plain"}], "bodyValues": {"2": {"value": "just text"}}, "keywords": {}});
         let prepared = prepare_message_body(&m);
         assert_eq!(prepared.html, None);
-        assert_eq!(prepared.text, "just text");
+        assert_eq!(prepared.text.as_ref(), "just text");
         assert!(!prepared.remote);
-        assert_eq!(prepared.sanitized, "");
+        assert_eq!(prepared.sanitized.as_ref(), "");
     }
 
     #[test]
@@ -528,7 +530,19 @@ mod reader_page_tests {
     }
 
     fn prepared(body: &str) -> Prepared {
-        Prepared { html: Some(body.into()), text: "x".into(), remote: false, sanitized: mailview::sanitize_mail_html_opts(body, false) }
+        Prepared { html: Some(body.into()), text: "x".into(), remote: false, sanitized: mailview::sanitize_mail_html_opts(body, false).into() }
+    }
+
+    #[test]
+    fn cached_open_reuses_the_body_buffers() {
+        let cached = prepared("<p>cached</p>");
+        let cur = current_for(cached.clone(), false, false);
+        assert!(std::ptr::eq(cached.html.as_deref().unwrap(), cur.html.as_deref().unwrap()));
+        let shown = shown_body(&cur, false);
+        assert_eq!(cached.sanitized.as_ptr(), shown.as_ptr());
+        assert_eq!(cached.text.as_ptr(), cur.text.as_ptr());
+        let blocked = current_for(cached.clone(), false, true);
+        assert!(blocked.sanitized.is_none());
     }
 
     #[test]
@@ -545,7 +559,7 @@ mod reader_page_tests {
         assert!(on.sanitized.as_deref().is_some_and(|s| s.contains("http://example.com/")));
         assert!(shown_body(&on, false).contains("http://example.com/"));
         // a text-only message has no HTML to sanitise either way
-        let text = current_for(Prepared { html: None, text: "just text".into(), remote: false, sanitized: String::new() }, false, false);
+        let text = current_for(Prepared { html: None, text: "just text".into(), remote: false, sanitized: "".into() }, false, false);
         assert_eq!(shown_body(&text, false), "<pre>just text</pre>");
     }
 
@@ -571,7 +585,7 @@ mod reader_page_tests {
         set_current(Some(current_for(prepared(link), false, true)), None);
         assert!(mailview::links_off());
         // the next message is text only and not reported: no page is built, the switch must still drop
-        set_current(Some(current_for(Prepared { html: None, text: "t".into(), remote: false, sanitized: String::new() }, false, false)), None);
+        set_current(Some(current_for(Prepared { html: None, text: "t".into(), remote: false, sanitized: "".into() }, false, false)), None);
         assert!(!mailview::links_off());
         set_current(Some(current_for(prepared(link), false, true)), None);
         set_current(None, None);
@@ -585,7 +599,7 @@ mod reader_page_tests {
         // not that source
         let raw = "<p>Hi <b>there</b></p>";
         let gave_up = format!("<pre>{}</pre>", esc(raw));
-        let cur = Current { html: Some(raw.into()), text: String::new(), remote: false, allow: false, links_off: false, sanitized: Some(gave_up) };
+        let cur = Current { html: Some(raw.into()), text: "".into(), remote: false, allow: false, links_off: false, sanitized: Some(gave_up.into()) };
         assert_eq!(shown_body(&cur, true), "<pre>Hi there</pre>");
         // with a text part, that is what plain view shows
         let cur = Current { text: "Hi there".into(), ..cur };
@@ -596,15 +610,15 @@ mod reader_page_tests {
 /// The open message's body, kept so it can be re-rendered (mode change, resize, "Load images").
 struct Current {
     /// The raw (cid-inlined) HTML, or `None` for a text-only message.
-    html: Option<String>,
-    text: String,
+    html: Option<Arc<str>>,
+    text: Arc<str>,
     remote: bool,
     allow: bool,
     /// Reported as phishing (`$phishing`): its links are turned off.
     links_off: bool,
     /// `html` sanitised (links on), built on the fetch thread; `None` when it must be sanitised
     /// again now (the message is reported as phishing).
-    sanitized: Option<String>,
+    sanitized: Option<Arc<str>>,
 }
 
 thread_local! {
@@ -644,16 +658,19 @@ pub(crate) fn restore_stashed(stash: Option<Current>, links_off: bool) -> Option
 /// can arrive after it opened). In plain text view: the message's text part, else the text of
 /// the raw HTML — never of the sanitised copy, which for a body the sanitiser gives up on is
 /// that body's escaped source (`mailview::sanitize_mail_html_opts`).
-pub(crate) fn shown_body(cur: &Current, plain_view: bool) -> String {
-    // a text-only message shows its text in either view
-    let Some(raw) = cur.html.as_deref() else { return format!("<pre>{}</pre>", esc(&cur.text)); };
+pub(crate) fn shown_body(cur: &Current, plain_view: bool) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let Some(raw) = cur.html.as_deref() else { return Cow::Owned(format!("<pre>{}</pre>", esc(&cur.text))); };
     if !plain_view {
-        let body = cur.sanitized.clone().unwrap_or_else(|| mailview::sanitize_mail_html_opts(raw, cur.links_off));
-        // the quoted history of a reply folds behind a "•••" toggle (reader_pane::fold_html)
-        return ui::reader_pane::fold_html(&body);
+        if let Some(body) = cur.sanitized.as_deref() {
+            return ui::reader_pane::fold_html(body);
+        }
+        // A phishing report discarded the cached links-on copy.
+        let body = mailview::sanitize_mail_html_opts(raw, cur.links_off);
+        return Cow::Owned(ui::reader_pane::fold_html(&body).into_owned());
     }
-    let text = if cur.text.trim().is_empty() { html_to_text(raw) } else { cur.text.clone() };
-    format!("<pre>{}</pre>", esc(&text))
+    let text = if cur.text.trim().is_empty() { Cow::Owned(html_to_text(raw)) } else { Cow::Borrowed(cur.text.as_ref()) };
+    Cow::Owned(format!("<pre>{}</pre>", esc(&text)))
 }
 
 /// A message body prepared once, on the fetch thread: the HTML and text parts joined once and
@@ -662,10 +679,10 @@ pub(crate) fn shown_body(cur: &Current, plain_view: bool) -> String {
 /// the open path.
 #[derive(Clone)]
 pub(crate) struct Prepared {
-    pub html: Option<String>,
-    pub text: String,
+    pub html: Option<Arc<str>>,
+    pub text: Arc<str>,
     pub remote: bool,
-    pub sanitized: String,
+    pub sanitized: Arc<str>,
 }
 
 /// Extract and sanitise a message's body once. Pure of any UI state (theme, settings, the
@@ -689,7 +706,7 @@ pub(crate) fn prepare_message_body(m: &Value) -> Prepared {
     let sanitized = html.as_deref().map(|h| mailview::sanitize_mail_html_opts(h, false)).unwrap_or_default();
     // decided on what the page will show: the sanitiser has taken the preconnect/prefetch links out
     let remote = html.is_some() && has_remote_images(&sanitized);
-    Prepared { html, text, remote, sanitized }
+    Prepared { html: html.map(Arc::from), text: text.into(), remote, sanitized: sanitized.into() }
 }
 
 /// Whether a sanitised body refers to the web: an image, a poster, a remote stylesheet `<link>`
@@ -783,13 +800,13 @@ pub(crate) fn current_state() -> Option<(bool, bool, bool, bool)> {
 }
 
 /// The open message's reader page: the document, whether it carries our script, and its colour.
-pub(crate) fn current_page(prefs: &settings::Snapshot) -> Option<(String, bool, String)> {
+pub(crate) fn current_page(prefs: &settings::Snapshot, flip: bool) -> Option<(String, bool, String)> {
     let a = a11y::A11y::from(prefs, a11y::System::detect());
     CUR.with(|c| {
         let c = c.borrow();
         let cur = c.as_ref()?;
         mailview::set_links_off(cur.links_off);
-        Some(page(&shown_body(cur, a.plain_view), cur.allow, true, prefs, &a))
+        Some(message_page(&shown_body(cur, a.plain_view), cur.allow, true, prefs, &a, flip))
     })
 }
 
@@ -797,7 +814,7 @@ pub(crate) fn current_page(prefs: &settings::Snapshot) -> Option<(String, bool, 
 /// it the open message. Its remote content loads by the policy and the sender (or `images`), its
 /// links are off when it was reported as phishing. The document, whether it carries our script,
 /// its colour, and whether remote content was there and blocked.
-pub(crate) fn page_for(m: &Value, prepared: Prepared, images: bool, prefs: &settings::Snapshot) -> (String, bool, String, bool) {
+pub(crate) fn page_for(m: &Value, prepared: Prepared, images: bool, prefs: &settings::Snapshot, flip: bool) -> (String, bool, String, bool) {
     let a = a11y::A11y::from(prefs, a11y::System::detect());
     let links_off = ui::actions::links_off_at_open(m, false);
     let cur = current_for(prepared, images || allow_remote(m), links_off);
@@ -805,7 +822,7 @@ pub(crate) fn page_for(m: &Value, prepared: Prepared, images: bool, prefs: &sett
     // `page` reads the click-time link switch, which is the open message's: set for this page, put back
     let was = mailview::links_off();
     mailview::set_links_off(links_off);
-    let (html, script, bg) = page(&shown_body(&cur, a.plain_view), cur.allow, true, prefs, &a);
+    let (html, script, bg) = message_page(&shown_body(&cur, a.plain_view), cur.allow, true, prefs, &a, flip);
     mailview::set_links_off(was);
     (html, script, bg, blocked)
 }
@@ -1180,6 +1197,41 @@ pub fn set_dark(dark: bool) -> bool { DARK.with(|d| d.replace(dark)) != dark }
 /// when `recolor` (dark_mail.rs, email_dark.js) and the accessibility colour override is off;
 /// anything else is on white.
 fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Snapshot, a: &a11y::A11y) -> (String, bool, String) {
+    message_page(sanitized_body, images, recolor, prefs, a, false)
+}
+
+fn message_dark(dark: bool, always: bool, flip: bool) -> bool {
+    dark && (always == flip)
+}
+
+#[test]
+fn a_message_can_invert_either_reading_preference_only_in_dark_mode() {
+    for always in [false, true] {
+        assert_eq!(message_dark(true, always, false), !always);
+        assert_eq!(message_dark(true, always, true), always);
+        assert!(!message_dark(false, always, true));
+        assert!(!message_dark(false, always, false));
+    }
+}
+
+#[test]
+fn temporary_message_colours_switch_the_scheme_and_script() {
+    let was = is_dark();
+    set_dark(true);
+    for always in [false, true] {
+        let prefs = Arc::new(serde_json::Map::from_iter([("emailAlwaysLightMode".into(), Value::Bool(always))]));
+        let a = a11y::A11y::from(&prefs, a11y::System::default());
+        for flip in [false, true] {
+            let (html, script, _) = message_page("<p style='color:red'>x</p>", false, true, &prefs, &a, flip);
+            assert_eq!(html.contains("data-scheme=\"dark\""), always == flip);
+            assert_eq!(script, always == flip);
+        }
+        assert_eq!(settings::get_bool(&prefs, "emailAlwaysLightMode", false), always);
+    }
+    set_dark(was);
+}
+
+fn message_page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Snapshot, a: &a11y::A11y, flip: bool) -> (String, bool, String) {
     // no <base>, no meta refresh, no names that shadow `document` (mailview::sanitize_mail_html,
     // already applied on the fetch thread); in a message reported as phishing also no link
     // address (mailview::links_off), applied at render since that state can arrive later
@@ -1187,7 +1239,7 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
     // remote pictures that are blocked draw as quiet boxes, not the engine's broken-image glyph
     let placed = (!images).then(|| mailview::blocked_images(sanitized_body));
     let body: &str = placed.as_deref().unwrap_or(sanitized_body);
-    let dark = DARK.with(|d| d.get()) && !settings::get_bool(prefs, "emailAlwaysLightMode", false);
+    let dark = message_dark(is_dark(), settings::get_bool(prefs, "emailAlwaysLightMode", false), flip);
     let plain = body.starts_with("<pre>");
     let themed = dark && (plain || html_uncolored(body));
     let recolor = recolor && dark && !themed && !a.override_active();
@@ -1270,7 +1322,11 @@ pub fn html_to_text(h: &str) -> String {
     let starts = |i: usize, pat: &str| b.get(i..i + pat.len()).is_some_and(|s| s.eq_ignore_ascii_case(pat.as_bytes()));
     while i < b.len() {
         if b[i] == b'<' {
-            for (open, close) in [("<style", "</style>"), ("<script", "</script>"), ("<head", "</head>")] {
+            if starts(i, "<head") && b.get(i + 5).is_some_and(|c| *c == b'>' || c.is_ascii_whitespace()) {
+                i = rte::html::past_head(h, rte::html::past_tag(h, i));
+                continue;
+            }
+            for (open, close) in [("<style", "</style>"), ("<script", "</script>")] {
                 if starts(i, open) {
                     if let Some(e) = (i..b.len()).find(|&j| starts(j, close)) { i = e; }
                 }
@@ -1283,7 +1339,7 @@ pub fn html_to_text(h: &str) -> String {
             i = next;
         }
     }
-    let out = out.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&");
+    let out = rte::html::decode_entities(&out).replace('\u{a0}', " ");
     let mut res = String::new();
     let mut blank = 0;
     for l in out.lines().map(str::trim) {

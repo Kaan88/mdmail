@@ -1087,3 +1087,15 @@ fn the_delivery_notification_default_is_in_read_receipts_and_stays_on_this_devic
     // it makes this computer ask other servers for reports: like the read-receipt default, never synced
     assert!(!crate::settings_sync::is_synced("requestDsnDefault"));
 }
+
+#[test]
+fn trust_book_changes_refresh_current_permissions_only() {
+    let reading = include_str!("ui/window/reading.rs");
+    let trust = reading.split_once("(\"images\", \"trust\") =>").unwrap().1.split_once("(\"spam\",").unwrap().0;
+    assert!(trust.contains("trustbook_done()"), "re-evaluate the open page after adding the sender");
+    let view = include_str!("ui/window/settings_view.rs");
+    let done = view.split_once("fn trustbook_done()").unwrap().1.split_once("\n}").unwrap().0;
+    assert!(done.contains("trustbook::generation() !="), "drop old callbacks at UI delivery");
+    let sync = include_str!("ui/window.rs").split_once("fn catch_up_pim(").unwrap().1.split_once("\n    }").unwrap().0;
+    assert!(sync.contains("trustbook::refresh("), "contact changes refresh the book");
+}

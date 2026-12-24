@@ -349,10 +349,13 @@ pub fn is_signature_refusal(err: &Value) -> bool {
         props.iter().any(|p| matches!(p.as_str(), Some("htmlSignature" | "textSignature"))))
 }
 
-fn signature_refusal_message(bytes: Option<usize>) -> String {
+fn signature_refusal_message(err: &Value, bytes: Option<usize>) -> String {
+    if let Some(reason) = err["description"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("The server refused the signature. {reason}");
+    }
     match bytes.filter(|&n| n > 0) {
-        Some(n) => format!("The server did not accept a signature this long ({n} bytes). Make it shorter."),
-        None => "The server did not accept this signature (it may be too long). Make it shorter.".into(),
+        Some(n) => format!("The server did not accept this signature ({n} bytes). If there is a size limit, try a shorter signature."),
+        None => "The server did not accept this signature.".into(),
     }
 }
 
@@ -364,7 +367,7 @@ fn sent_signature_bytes(obj: &Value) -> Option<usize> {
 
 /// What a SetError means here (client.ts createIdentity / updateIdentity / deleteIdentity).
 pub fn set_failure(err: &Value, what: &str) -> String {
-    if is_signature_refusal(err) { return signature_refusal_message(None); }
+    if is_signature_refusal(err) { return signature_refusal_message(err, None); }
     match (err["type"].as_str().unwrap_or(""), what) {
         ("forbidden", "create") | ("forbiddenFrom", "create") => "You are not authorized to send from this email address.".into(),
         ("forbidden", "update") => "You are not authorized to change this address.".into(),
@@ -388,7 +391,7 @@ fn set_outcome_sized(resp: &[Value], what: &str, key: &str, sig_bytes: Option<us
     if r[0] != "Identity/set" { return Err("The server sent an unexpected answer.".into()); }
     let (bad, good) = match what { "create" => ("notCreated", "created"), "update" => ("notUpdated", "updated"), _ => ("notDestroyed", "destroyed") };
     if let Some(e) = r[1][bad].get(key) {
-        if is_signature_refusal(e) { return Err(signature_refusal_message(sig_bytes)); }
+        if is_signature_refusal(e) { return Err(signature_refusal_message(e, sig_bytes)); }
         return Err(set_failure(e, what));
     }
     match what {
@@ -718,6 +721,15 @@ mod tests {
         assert_eq!((f.signature.as_str(), f.html), ("T", false));
         assert!(switch_format("Line one\nLine two", true).contains("Line two"));
         assert_eq!(switch_format("<p>Hi <b>there</b></p>", false), "Hi there");
+    }
+
+    #[test]
+    fn backlog_signature_policy_is_not_a_size_limit() {
+        let err = json!({"type":"invalidProperties","properties":["htmlSignature"],"description":"Inline images disabled"});
+        let response = json!(["Identity/set", {"notUpdated":{"i":err}}, "0"]);
+        for msg in [set_failure(&err, "update"), set_outcome_sized(&[response], "update", "i", Some(4096)).unwrap_err()] {
+            assert!(msg.contains("Inline images disabled") && !msg.contains("shorter"));
+        }
     }
 
     #[test]

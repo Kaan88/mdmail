@@ -20,19 +20,18 @@ normal feature-sized pull request.
 | # | Change | Crate | What gets better | Size |
 |---|---|---|---|---|
 | 1 | **Upkeep** | `url` 2.5.9 (lockfile only); `cargo-deny` weekly in CI for both lockfiles | Closes RUSTSEC-2026-0592 (a crafted address can crash the app; source). mdmail has no advisory check today | S |
-| 2 | **Time zones** | `jiff`, zone conversion only | `chrono-tz` is unmaintained and its rules are from March 2025 (source): Vancouver, Alberta and Manitoba dropped the clock change in 2026, so our winter times there are an hour off (run, against IANA 2026f) | M |
-| 3 | **Domain list** | `psl` | `avatars::root_domain`, `body_menu::registrable_labels` and `auth::aligned` use the full public list. Today `firm.com.pl` becomes `com.pl`, and two servers on `duckdns.org` count as the same one (`auth::same_server`) (run) | S |
-| 4 | **Text decoding** | `mail-parser` (ours already), `chardetng` | One entity decoder and one charset decoder. `&uuml;` and the like no longer show raw (run). Turkish (1254) text files read right, also when the file names its charset, which we ignore today (run); `winmail.dat` names too (code). Also fix a missing `</head>`, which empties the quote and the text view (our code; run) | S-M |
-| 5 | **Search without accents, file types** | `icu_normalizer` (ours already), `mime_guess` | "sumeyye" finds "Sümeyye", "istanbul" finds "İstanbul" (add a rule for `ı`); .odt, .heic, .7z, .mov, .json, .md are sent with their real type (all run) | S |
-| 6 | **Upright photos** | `image` (ours already) | Phone photos follow their rotation tag (code: nothing reads it). One shared decode function instead of four | S |
+| 2 | Done (#176) **Time zones** | `jiff`, zone conversion only | `chrono-tz` is unmaintained and its rules are from March 2025 (source): Vancouver, Alberta and Manitoba dropped the clock change in 2026, so our winter times there are an hour off (run, against IANA 2026f) | M |
+| 3 | Done (#176) **Domain list** | `psl` | `avatars::root_domain`, `body_menu::registrable_labels` and `auth::aligned` use the full public list. Today `firm.com.pl` becomes `com.pl`, and two servers on `duckdns.org` count as the same one (`auth::same_server`) (run) | S |
+| 4 | Done (#176) **Text decoding** | `mail-parser` (ours already), `chardetng` | One entity decoder and one charset decoder. `&uuml;` and the like no longer show raw (run). Turkish (1254) text files read right, also when the file names its charset, which we ignore today (run); `winmail.dat` names too (code). Also fix a missing `</head>`, which empties the quote and the text view (our code; run) | S-M |
+| 5 | Done (#176) **Search without accents, file types** | `icu_normalizer` (ours already), `mime_guess` | "sumeyye" finds "Sümeyye", "istanbul" finds "İstanbul" (add a rule for `ı`); .odt, .heic, .7z, .mov, .json, .md are sent with their real type (all run) | S |
+| 6 | Done (#176) **Upright photos** | `image` (ours already) | Phone photos follow their rotation tag (code: nothing reads it). One shared decode function instead of four | S |
 | 7 | **Excel tables** | `clipboard-win` (in the tree), `css-inline`, `color` | The owner todo in `GAPS.md`: read the whole clipboard, turn Excel's classes into cell styles, parse the colours (`gold`, `lightblue` and `rgb(0 0 0)` are dropped today; run). Widths and merged cells stay our own work | M |
 | 8 | **Assistant Markdown** | the toolkit's `mdshared-md-core` (ours already) | Drops about 1,150 lines of a second Markdown parser; keep the `email` draft block and the link rules | M |
-| 9 | **Small duplicates** | `percent-encoding` and `ring` (both in the tree) | Four URL encoders become one; `sha1` goes. Seven file savers use `settings::write_text` (syncs, unique name, retries), the settings-sync and calendar journals first | S |
+| 9 | Done (#176) **Small duplicates** | `percent-encoding` and `ring` (both in the tree) | Four URL encoders become one; `sha1` goes. Seven file savers use `settings::write_text` (syncs, unique name, retries), the settings-sync and calendar journals first | S |
 | 10 | **Flaky tests** | `cargo-nextest` | Retries only the three tests named as flaky in `GAPS.md`, and reports them. Trial first: it runs one process per test. Never retry layout tests | S-M |
 
-Found on the way, no crate needed: cap the size of one push event (`jmap::SseParser`; the assistant's reader
-stops at 16 MiB), connect or delete `crashguard.rs`, remove the unused part of `src/rte/layout.rs`, and tag a
-release only after `main` is green on macOS.
+Done (#176): capped push events and removed unused navigation and hit testing from `src/rte/layout.rs`.
+Still open: connect or delete `crashguard.rs`, and tag a release only after `main` is green on macOS.
 
 ### Test inputs behind the "run" marks
 

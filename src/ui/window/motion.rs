@@ -253,8 +253,6 @@ impl Shell {
         let (empty, loading) = self.list_flags();
         let due = self.fx.list_skel.is_some();
         let list = if loading { if due { 1 } else { 0 } } else if empty { 3 } else { 2 };
-        let mut h = DefaultHasher::new();
-        for r in &self.mlist.rows { r.list_key().hash(&mut h); }
         let mut s = DefaultHasher::new();
         self.mlist.scroll().to_bits().hash(&mut s);
         self.tree_scroll.to_bits().hash(&mut s);
@@ -265,7 +263,7 @@ impl Shell {
             cal_view: (self.view == RailItem::Calendar).then(|| self.cal.page.as_ref().map(|c| c.view as u8)).flatten(),
             admin_page: (self.view == RailItem::Admin).then(|| self.admin.page.as_ref().map(|p| p.motion_key())).flatten(),
             list,
-            ids: h.finish(),
+            ids: self.mlist.motion_ids(),
             scroll: s.finish(),
             reader: (match self.reader.shown { rp::Shown::Empty => 0, rp::Shown::Loading => 1, rp::Shown::Ready => 2, rp::Shown::Failed(_) => 3, rp::Shown::Many(_) => 4 }, self.reader.guard.current().map(String::from)),
             overlay: (self.slot_modal() || self.cal_modal(), pops.field_menu, pops.menu.is_some() && self.menu.is_none()),
@@ -566,6 +564,22 @@ mod tests {
     use super::*;
 
     fn ids(s: &str) -> Vec<String> { s.split_whitespace().map(String::from).collect() }
+
+    #[test]
+    fn unchanged_frames_do_not_rebuild_row_keys() {
+        let mut shell = Shell::new(true);
+        let row = |i: usize| crate::mail::Mail { id: i.to_string(), ..Default::default() };
+        shell.mlist.replace((0..1000).map(row).collect());
+        let first = shell.motion_keys().ids;
+        crate::mail::ROW_KEY_CALLS.set(0);
+        for _ in 0..5 { assert_eq!(shell.motion_keys().ids, first); }
+        assert_eq!(crate::mail::ROW_KEY_CALLS.get(), 0);
+        shell.mlist.rebuild((0..1000).rev().map(row).collect());
+        let reversed = shell.motion_keys().ids;
+        assert_ne!(first, reversed);
+        assert!(shell.mlist.append_with(|rows| { rows.push(row(1000)); true }));
+        assert_ne!(reversed, shell.motion_keys().ids);
+    }
 
     #[test]
     fn the_reader_skeleton_waits_from_the_open_of_its_own_message() {

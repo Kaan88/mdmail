@@ -164,6 +164,7 @@ impl Projection {
         while i < doc.blocks.len() {
             let Some(range) = doc.table_range(i) else { i += 1; continue; };
             let (_, cols) = doc.table_dims(&range);
+            let owners = doc.merge_owners(&range, cols);
             let cols_n = cols.max(1) as usize;
             let mut widths = vec![0u16; cols_n];
             for j in range.clone() {
@@ -188,10 +189,14 @@ impl Projection {
                     while last + 1 < range.end && row(last + 1) == row(j) { last += 1; }
                 }
                 let (col, header) = match doc.blocks[j].kind { Kind::Cell { col, header, .. } => (col, header), _ => (0, false) };
-                out.cells[j] = Some(CellSpan { table_idx, col, cols: cols.max(1), first, last, header });
+                let owner = owners.get(&j).copied().unwrap_or(j);
+                let (wide, high) = owners.get(&j).and_then(|_| doc.blocks[owner].merge).unwrap_or((1, 1));
+                let width = if owner == j { wide } else { 1 };
+                let bottom = owner + (high as usize - 1) * cols_n;
+                out.cells[j] = Some(CellSpan { table_idx, col, cols: cols.max(1), first, last, header, owner, width, bottom });
                 // a cell's width follows its table's column count and column widths
                 let mut hash = DefaultHasher::new();
-                (out.revisions[j], cols, widths_hash).hash(&mut hash);
+                (out.revisions[j], cols, widths_hash, width, owner == j).hash(&mut hash);
                 out.revisions[j] = hash.finish();
             }
             i = range.end;
@@ -222,7 +227,7 @@ impl Projection {
 
 /// A table cell's place: its table index, column `col` of `cols`, in the row made of blocks `first..=last`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct CellSpan { table_idx: u32, col: u32, cols: u32, first: usize, last: usize, header: bool }
+struct CellSpan { table_idx: u32, col: u32, cols: u32, first: usize, last: usize, header: bool, owner: usize, width: u8, bottom: usize }
 
 /// Minimum width of a sized table column in px, so no column becomes unreadably narrow.
 const MIN_COL_W: f32 = 32.0;
@@ -884,7 +889,7 @@ impl RichBody {
         let ti = cell.table_idx as usize;
         if self.projected.table_widths.get(ti).and_then(Option::as_ref).is_none() {
             let width = (style.area.rect.w - 8.0).min(CONTENT_MAX).max(1.0) / cell.cols as f32;
-            return (cell.col as f32 * width, width);
+            return (cell.col as f32 * width, width * f32::from(cell.width));
         }
         let room = (style.area.rect.w - 8.0).max(1.0);
         let mut cache = self.projected.table_cols.borrow_mut();
@@ -895,16 +900,21 @@ impl RichBody {
                 None => Vec::new(),
             }).collect();
         }
-        cache.1.get(ti).and_then(|cols| cols.get(cell.col as usize)).copied().unwrap_or((0.0, room / cell.cols as f32))
+        let col = cell.col as usize;
+        if let Some(span) = cache.1.get(ti).and_then(|cols| cols.get(col..col + cell.width as usize)) {
+            return (span[0].0, span.iter().map(|&(_, w)| w).sum());
+        }
+        (0.0, room / cell.cols as f32)
     }
 
     /// The table cell in `index`'s row whose column holds `x` (from the body's left edge).
     fn cell_at_x(&self, style: Style, index: usize, x: f32) -> usize {
         let Some(cell) = self.cell(index) else { return index; };
-        (cell.first..=cell.last).find(|&j| {
+        let hit = (cell.first..=cell.last).find(|&j| {
             let (left, width) = self.cell(j).map_or((0.0, 0.0), |c| self.column(style, c));
             x < left + width
-        }).unwrap_or(cell.last)
+        }).unwrap_or(cell.last);
+        self.cell(hit).map_or(hit, |c| c.owner)
     }
 
     fn row_left(&self, style: Style, index: usize, layout: &RichBlock) -> f32 {
@@ -1238,15 +1248,20 @@ impl RichBody {
         let (selection_pal, hc) = super::selection::palette(palette, hc);
         let colors = BlockColors::from_palette(palette).high_contrast(&selection_pal, hc);
         let hidden = self.composition_rows();
-        for i in self.row_at(self.scroll)..self.heights.len() {
+        // A vertical merge can start above the visible row.
+        let first = self.row_at(self.scroll);
+        let start = self.cell(first).and_then(|row| (row.first..=row.last)
+            .filter_map(|j| self.cell(j).map(|c| c.owner)).min()).unwrap_or(first);
+        for i in start..self.heights.len() {
             let y = view.y + self.tops[i] - self.scroll;
             if y >= view.bottom() {
                 break;
             }
             // every cell keeps its borders, also one whose text an input method is composing over
             if let Some(cell) = self.cell(i) {
+                if cell.owner != i || self.row_bottom(cell.bottom) <= self.scroll { continue; }
                 let (left, width) = self.column(style, cell);
-                let row_h = self.row_bottom(i) - self.tops[i];
+                let row_h = self.row_bottom(cell.bottom) - self.tops[i];
                 let rx = view.x + left;
                 let look = self.editor.doc.blocks[i].kind.cell_look();
                 let cell_bg = look.and_then(|l| l.bg);
@@ -1272,7 +1287,7 @@ impl RichBody {
             // a cell's text, its find and spelling marks stay inside the cell
             let cell_rect = self.cell(i).map(|cell| {
                 let (left, width) = self.column(style, cell);
-                Rect::new(view.x + left + 1.0, y, (width - 1.0).max(0.0), self.row_bottom(i) - self.tops[i])
+                Rect::new(view.x + left + 1.0, y, (width - 1.0).max(0.0), self.row_bottom(cell.bottom) - self.tops[i])
             });
             let cell_clip = cell_rect.map(|rect| p.clip(rect));
             let y = y + self.row_pad_y(i);
@@ -1632,7 +1647,11 @@ impl RichBody {
         }).collect();
         let (doc, cells) = copied_cells(Doc { blocks });
         let plain = if cells { tab_text(&doc) } else if atomic { crate::rte::html::to_text(&doc) } else { self.text()[range].to_string() };
-        Some(ClipboardSelection { html: crate::rte::html::export(&doc), plain, image })
+        // A clipboard-only marker distinguishes our narrow grids from layout
+        // tables on web pages. It never enters a saved or sent message.
+        let mut html = crate::rte::html::export(&doc);
+        if cells { html = html.replace("<table ", "<table data-mdmail-grid=1 "); }
+        Some(ClipboardSelection { html, plain, image })
     }
 
     pub(super) fn paste_clipboard(&mut self, plain: bool) -> Outcome {
@@ -1688,7 +1707,7 @@ impl RichBody {
             self.oversized_paste = true;
             return false;
         }
-        if !has_image && blocks.iter().all(Block::is_empty) { return false; }
+        if !has_image && blocks.iter().all(|b| b.is_empty() && !b.kind.is_cell()) { return false; }
         if !has_image && self.editor.focus_block().kind == Kind::Code {
             let text = blocks.iter().map(Block::text).collect::<Vec<_>>().join("\n");
             return self.paste_plain(&text) == Outcome::Edited;
@@ -1993,7 +2012,8 @@ fn editing_shortcut(key: &KeyPress) -> Option<MenuAction> {
 /// column): a single cell, or a web page's one-column layout table, comes as paragraphs.
 fn clipboard_blocks(html: &str) -> (Vec<Block>, bool) {
     let (fragment, excel) = crate::rte::paste::clean_or_fallback(html);
-    finalize_clipboard_blocks(crate::rte::html::import(&fragment), excel)
+    let grid = excel || html.contains("<table data-mdmail-grid=1 ") || html.contains("<table data-mdmail-grid=\"1\" ");
+    finalize_clipboard_blocks(crate::rte::html::import(&fragment), grid)
 }
 
 fn finalize_clipboard_blocks(mut blocks: Vec<Block>, excel: bool) -> (Vec<Block>, bool) {
@@ -2009,7 +2029,7 @@ fn finalize_clipboard_blocks(mut blocks: Vec<Block>, excel: bool) -> (Vec<Block>
             i += 1;
         }
         let filled = blocks[start..i].iter().filter(|b| !b.is_empty()).count();
-        if (rows < 2 || cols < 2) && !(excel && filled > 1) {
+        if (rows < 2 || cols < 2) && !(excel && filled != 1) {
             // one merged cell: its value without the empty places it covers
             if excel && filled == 1 {
                 let value = blocks[start..i].iter().find(|b| !b.is_empty()).cloned();
@@ -2022,6 +2042,7 @@ fn finalize_clipboard_blocks(mut blocks: Vec<Block>, excel: bool) -> (Vec<Block>
             for block in &mut blocks[start..i] {
                 drop_dark_cell_ink(block);
                 block.kind = Kind::Para;
+                block.merge = None;
                 if single { block.align = Align::Left; }
             }
         }
@@ -2802,6 +2823,31 @@ mod tests {
     }
 
     #[test]
+    fn backlog_internal_single_axis_tables_survive_copy_and_reopen() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        for html in ["<tr><td>A</td><td>B</td></tr>", "<tr><td>A</td></tr><tr><td>B</td></tr>"] {
+            let mut body = RichBody::new(Doc::from_text(""));
+            assert!(body.paste_html(html));
+            let a = body.editor.doc.blocks.iter().position(|b| b.text() == "A").unwrap();
+            let b = body.editor.doc.blocks.iter().position(|b| b.text() == "B").unwrap();
+            body.editor.select(Pos::new(a, 0), Pos::new(b, 1));
+            let copied = body.clipboard_selection().unwrap();
+            let (blocks, _) = clipboard_blocks(&copied.html);
+            assert_eq!(blocks.iter().filter(|b| b.kind.is_cell()).count(), 2);
+            let reopened = crate::rte::html::import(&crate::rte::html::export(&Doc { blocks }));
+            assert_eq!(reopened.iter().filter(|b| b.kind.is_cell()).count(), 2);
+        }
+    }
+
+    #[test]
+    fn backlog_empty_excel_grid_beats_a_clipboard_picture() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let mut body = RichBody::new(Doc::from_text(""));
+        assert!(body.paste_html("<tr><td></td><td></td></tr><tr><td></td><td></td></tr>"));
+        assert_eq!(body.editor.doc.blocks.iter().filter(|b| b.kind.is_cell()).count(), 4);
+    }
+
+    #[test]
     fn one_row_or_column_copied_in_excel_is_a_table_and_one_value_is_text() {
         let _rich = crate::compose::RichEditorScope::enabled();
         let paste = |html: &str| {
@@ -3177,6 +3223,23 @@ mod tests {
         assert!(contrast(b_dark, dark.page) >= 3.0 && b_dark != black, "{b_dark:?}");
         assert_eq!(shown_border(black, Some(yellow), dark.page), black);
         assert_eq!(shown_border(black, None, light.page), black);
+    }
+
+    #[test]
+    fn merged_cells_share_width_and_hit_target_until_a_covered_slot_is_edited() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let mut body = RichBody::new(Doc::default());
+        assert!(body.paste_html("<table><tr><td colspan=2>Title</td><td rowspan=2>Side</td></tr><tr><td>A</td><td>B</td></tr></table>"));
+        let start = body.editor.doc.blocks.iter().position(|b| b.kind.is_cell()).unwrap();
+        let style = style();
+        let (_, width) = body.column(style, body.cell(start).unwrap());
+        let (_, single) = body.column(style, body.cell(start + 3).unwrap());
+        assert!((width - 2.0 * single).abs() < 0.1);
+        assert_eq!(body.cell_at_x(style, start, 1.5 * single), start);
+        assert_eq!(body.cell_at_x(style, start + 3, 2.5 * single), start + 2);
+        body.editor.doc.blocks[start + 1].insert(0, "Added", &Default::default());
+        let sent = crate::rte::html::export(&body.editor.doc);
+        assert!(sent.contains("Added") && !sent.contains("colspan") && sent.contains("rowspan"));
     }
 
     #[test]

@@ -451,17 +451,37 @@ pub fn can_thumb(name: &str, mime: &str, size: u64, has_blob: bool, on: bool) ->
 
 // ---------------------------------------------------------------- decoding (pure)
 
-/// Windows-1252 at 0x80..0x9F (the rest is Latin-1).
-const CP1252: [u16; 32] = [0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x017D, 0x8F,
-    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178];
-
-fn cp1252(b: &[u8]) -> String {
-    b.iter().map(|&x| if (0x80..0xA0).contains(&x) { char::from_u32(CP1252[(x - 0x80) as usize] as u32).unwrap_or('\u{FFFD}') } else { x as char }).collect()
-}
-
-fn utf16(b: &[u8], le: bool) -> String {
-    let units: Vec<u16> = b.chunks_exact(2).map(|p| if le { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) }).collect();
-    char::decode_utf16(units).map(|r| r.unwrap_or('\u{FFFD}')).collect()
+/// Decode a text part or a legacy TNEF string. A BOM takes precedence over
+/// the declared charset. Guess only when the input isn't already UTF-8.
+pub(crate) fn decoded_bytes(bytes: &[u8], declared: Option<&str>, cut: bool) -> String {
+    use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
+    use mail_parser::decoders::charsets::Charset;
+    let (bytes, charset) = if let Some(b) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        (b, Some(Charset::Utf8))
+    } else if let Some(b) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        (b, Some(Charset::Utf16Le))
+    } else if let Some(b) = bytes.strip_prefix(&[0xfe, 0xff]) {
+        (b, Some(Charset::Utf16Be))
+    } else {
+        (bytes, declared.and_then(|s| Charset::from_label(s.as_bytes())))
+    };
+    if matches!(charset, None | Some(Charset::Utf8)) {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => return text.to_owned(),
+            Err(e) if cut && e.error_len().is_none() => {
+                return String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned();
+            }
+            _ => {}
+        }
+    }
+    // Reaching this point with a UTF-8 label means validation failed.
+    let charset = charset.filter(|c| !matches!(c, Charset::Utf8)).unwrap_or_else(|| {
+        let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
+        detector.feed(bytes, true);
+        let encoding = detector.guess(None, Utf8Detection::Deny);
+        Charset::from_label(encoding.name().as_bytes()).unwrap_or(Charset::Windows1252)
+    });
+    charset.decode(bytes).into_owned()
 }
 
 /// The charset a type names, lower case.
@@ -473,32 +493,13 @@ fn charset(mime: &str) -> Option<String> {
 }
 
 /// A text file's text, at most `cap` bytes of it: a byte order mark first, then the type's
-/// charset, then UTF-8 when the bytes are UTF-8, else Windows-1252. Line ends become `\n`;
+/// charset, then UTF-8 or a detected legacy encoding. Line ends become `\n`;
 /// control characters other than tab and line ends are shown as U+FFFD. Returns the text and
 /// whether it was cut.
 pub fn decode_text(bytes: &[u8], mime: &str, cap: usize) -> (String, bool) {
     let cut = bytes.len() > cap;
     let b = &bytes[..bytes.len().min(cap)];
-    let cs = charset(mime);
-    let text = if let Some(r) = b.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        utf8_prefix(r)
-    } else if let Some(r) = b.strip_prefix(&[0xFF, 0xFE]) {
-        utf16(r, true)
-    } else if let Some(r) = b.strip_prefix(&[0xFE, 0xFF]) {
-        utf16(r, false)
-    } else {
-        match cs.as_deref() {
-            Some("utf-16le" | "utf-16") => utf16(b, true),
-            Some("utf-16be") => utf16(b, false),
-            Some("windows-1252" | "iso-8859-1" | "latin1" | "us-ascii" | "ascii" | "cp1252") => cp1252(b),
-            _ => match std::str::from_utf8(b) {
-                Ok(s) => s.to_string(),
-                // cut in the middle of a character: the whole characters before it
-                Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&b[..e.valid_up_to()]).into_owned(),
-                Err(_) => cp1252(b),
-            },
-        }
-    };
+    let text = decoded_bytes(b, charset(mime).as_deref(), cut);
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -512,14 +513,6 @@ pub fn decode_text(bytes: &[u8], mime: &str, cap: usize) -> (String, bool) {
     (out, cut)
 }
 
-fn utf8_prefix(b: &[u8]) -> String {
-    match std::str::from_utf8(b) {
-        Ok(s) => s.to_string(),
-        Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&b[..e.valid_up_to()]).into_owned(),
-        Err(_) => String::from_utf8_lossy(b).into_owned(),
-    }
-}
-
 /// Decode a raster image within the limits and scale it to fit `edge` (never up).
 pub fn decode_image(bytes: &[u8], edge: u32) -> Result<Raster, String> {
     let open = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string());
@@ -528,13 +521,11 @@ pub fn decode_image(bytes: &[u8], edge: u32) -> Result<Raster, String> {
     let (w, h) = reader.into_dimensions().map_err(|e| e.to_string())?;
     if w == 0 || h == 0 { return Err("The picture is empty.".into()); }
     if (icon && (w > 256 || h > 256)) || (w as u64) * (h as u64) > MAX_PIXELS { return Err("The picture is too large to preview.".into()); }
-    let mut r = open()?;
     let mut lim = image::Limits::default();
     lim.max_image_width = Some(w);
     lim.max_image_height = Some(h);
     lim.max_alloc = Some(256 * 1024 * 1024);
-    r.limits(lim);
-    let img = r.decode().map_err(|e| e.to_string())?;
+    let img = crate::picture::decode(bytes, lim).map_err(|e| e.to_string())?;
     let img = if w > edge || h > edge { img.thumbnail(edge, edge) } else { img };
     let t = img.into_rgba8();
     Ok(Raster::new(t))
@@ -1412,6 +1403,24 @@ Attachments: a.pdf (1 KB)
         assert_eq!(neighbours(&order, "b"), (Some("a".into()), Some("c".into())));
         assert_eq!(neighbours(&order, "c"), (Some("b".into()), None));
         assert_eq!(neighbours(&order, "zz"), (None, None));
+    }
+
+    #[test]
+    fn review_invalid_declared_utf8_uses_the_detector() {
+        let bytes = b"The price is \x8010 \x96 that\x92s all.";
+        let expected = "The price is €10 – that’s all.";
+        assert!(decode_text(bytes, "text/plain", 100).0 == expected);
+        assert!(decode_text(bytes, "text/plain; charset=utf-8", 100).0 == expected);
+        assert!(decode_text("café".as_bytes(), "text/plain; charset=UTF-8", 4) == ("caf".into(), true));
+    }
+
+    #[test]
+    fn turkish_file_charset() {
+        let bytes = b"Sipari\xfe \xddstanbul";
+        for mime in ["text/plain; charset=windows-1254", "text/plain"] {
+            assert_eq!(decode_text(bytes, mime, 100).0, "Sipariş İstanbul");
+        }
+        assert_eq!(decode_text(bytes, "text/plain; charset=windows-1252", 100).0, "Sipariþ Ýstanbul");
     }
 
     #[test]

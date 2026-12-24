@@ -1287,18 +1287,12 @@ fn reject_file_keys(file: &Value, redactor: &super::redact::Redactor) -> Result<
 
 /// Writes `settings.json` through a temporary file, so a crash never leaves half a file.
 pub(crate) fn write_file(v: &Value) -> Result<(), String> {
-    let p = path();
-    let _ = std::fs::create_dir_all(crate::config_dir());
-    let tmp = p.with_extension("json.tmp");
     let keys = configured_keys();
     let mut safe = v.clone();
     let redactor = super::redact::Redactor::new(keys.iter().map(String::as_str));
     scrub_file_models(&mut safe, &redactor);
     reject_file_keys(&safe, &redactor)?;
-    std::fs::write(&tmp, safe.to_string()).and_then(|_| std::fs::rename(&tmp, &p)).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("The settings could not be saved: {e}")
-    })
+    crate::settings::write_text(&path(), &safe.to_string()).map_err(|e| format!("The settings could not be saved: {e}"))
 }
 
 /// The earlier OpenAI-compatible default address, which the earlier settings filled in for

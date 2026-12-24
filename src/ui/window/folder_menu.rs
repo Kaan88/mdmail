@@ -2009,7 +2009,7 @@ impl Shell {
         if self.fm.reorder.target().is_some_and(|t| t.zone == "inside" && matches!(key, Key::Folder(id) if *id == t.id)) { return true; }
         match (self.fm.drag.target(), key) {
             // another account's messages are not dropped into this account's folders: none lights
-            (Some(MailDrop::Folder(f)), Key::Folder(k) | Key::Favourite(k)) => f == k && !self.fm.drag.source().is_some_and(|ids| ids.iter().any(|i| mail::foreign(i))),
+            (Some(MailDrop::Folder(f)), Key::Folder(k) | Key::Favourite(k)) => f == k && self.fm.drag.source().is_some_and(|ids| mail::can_move_to_folder(ids, f)),
             (Some(MailDrop::Tag(t)), Key::Tag(k)) => t == k,
             _ => false,
         }
@@ -2019,7 +2019,7 @@ impl Shell {
     fn folded_mail_drop_label(&self, ids: &[String]) -> Option<String> {
         if !self.folded() { return None; }
         match self.fm.drag.target()? {
-            MailDrop::Folder(id) if !ids.iter().any(|source| mail::foreign(source)) => {
+            MailDrop::Folder(id) if mail::can_move_to_folder(ids, id) => {
                 Some(format!("Move to {}", self.tree.label(&Key::Folder(id.clone()))))
             }
             target @ MailDrop::Tag(id) => {

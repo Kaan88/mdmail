@@ -280,8 +280,6 @@ pub struct Pool {
     main: MainPage,
     /// Card pictures asked for a screenshot, keyed by (tag, request).
     shots: HashMap<(u32, u64), CardPreview>,
-    /// What answering a card waits for: (message, kind) once its body lands.
-    then: Option<(String, Kind)>,
     /// A draft card's body on its way (it opens the composer when it lands).
     draft: Option<String>,
     /// Card bodies waiting to be fetched, and those on their way.
@@ -470,7 +468,6 @@ impl Shell {
         self.release_card_pages();
         self.rx.cards.prepared.clear();
         self.rx.cards.images.clear();
-        self.rx.cards.then = None;
         self.reader.conv = Some(conv);
         self.reader.open_scroll = true;
         self.reader.anchor = None;
@@ -761,21 +758,12 @@ impl Shell {
 
     /// The same for message `id` (a menu keeps the id: the cards' places can change while it is up).
     pub(super) fn card_answer_id(&mut self, cx: &mut Cx<'_, Msg>, kind: Kind, id: &str) {
-        let id = id.to_string();
-        let loaded = (self.reader.guard.current() == Some(id.as_str()) && self.rx.msg.is_some())
-            || self.reader.cards.get(&id).is_some_and(|b| b.msg.is_some());
-        if kind == Kind::Forward {
-            let cached = loaded.then(|| self.card_message(&id)).flatten();
-            return self.load_and_answer(cx, kind, &id, cached);
-        }
-        match (loaded, self.card_message(&id)) {
-            (true, Some(m)) => self.compose_answer(cx, kind, &id, &m),
-            _ => {
-                self.rx.cards.then = Some((id.clone(), kind));
-                self.load_card(cx, &id);
-                cx.request_redraw_all();
-            }
-        }
+        // All answers share the request, focus, selection and draft generation
+        // checks in load_and_answer. A header-only card is not a complete reply.
+        let loaded = (self.reader.guard.current() == Some(id) && self.rx.msg.is_some())
+            || self.reader.cards.get(id).is_some_and(|b| b.msg.is_some());
+        let cached = loaded.then(|| self.card_message(id)).flatten();
+        self.load_and_answer(cx, kind, id, cached);
     }
 
     /// The reply bar: Reply all to the newest message.
@@ -1151,6 +1139,13 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    pub(super) fn toggle_card_light(&mut self, i: usize) {
+        let Some(id) = self.reader.conv.as_ref().and_then(|c| c.cards.get(i)).map(|k| &k.id) else { return };
+        if !self.reader.cards.get(id).is_some_and(|b| b.html) { return; }
+        if !self.reader.flipped_cards.remove(id) { self.reader.flipped_cards.insert(id.clone()); }
+        if let Some(w) = self.rx.cards.webs.iter_mut().find(|w| w.owner.as_ref() == Some(id)) { w.bg.clear(); }
+    }
+
     /// A card's "Show images": its page again, its remote content on (this message, this visit).
     pub(super) fn card_images(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
         let Some(id) = self.reader.conv.as_ref().and_then(|c| c.cards.get(i)).map(|k| k.id.clone()) else { return };
@@ -1201,10 +1196,10 @@ impl Shell {
             }
             Session::Live { .. } => {
                 // at most LOADS_MAX fetches at once (Expand all on a long conversation queues the
-                // rest); what the user asked for (an answer, a draft) goes first
-                // already on its way: what waits for it (an answer, a draft) is served when it lands
+                // rest); a requested draft goes first
+                // already on its way: a pending draft is served when it lands
                 if self.rx.cards.flying.contains(id) { return; }
-                let asked = self.rx.cards.then.as_ref().is_some_and(|(t, _)| t == id) || self.rx.cards.draft.as_deref() == Some(id);
+                let asked = self.rx.cards.draft.as_deref() == Some(id);
                 self.rx.cards.queue.retain(|q| q != id);
                 if asked { self.rx.cards.queue.insert(0, id.to_string()); } else { self.rx.cards.queue.push(id.to_string()); }
                 self.pump_loads();
@@ -1222,7 +1217,7 @@ impl Shell {
             let id = self.rx.cards.queue.remove(0);
             if self.rx.cards.flying.contains(&id) { continue; }
             let wanted = self.reader.conv.as_ref().and_then(|c| c.index_of(&id)).is_some_and(|i| self.reader.conv.as_ref().is_some_and(|c| c.is_open(i)))
-                || self.rx.cards.then.as_ref().is_some_and(|(t, _)| *t == id) || self.rx.cards.draft.as_deref() == Some(id.as_str());
+                || self.rx.cards.draft.as_deref() == Some(id.as_str());
             if !wanted {
                 // the card closed before its turn: its waiting body goes (it is asked for again
                 // when the card opens)
@@ -1276,16 +1271,10 @@ impl Shell {
                     if self.composer.is_none() && self.draft_is_ours(id) { self.compose_draft_from(cx, Some(id), &m); }
                     else { self.status = "This draft opens from the Drafts folder.".as_warning(); }
                 }
-                if let Some((_, kind)) = self.rx.cards.then.take_if(|(t, _)| t == id) {
-                    self.compose_answer(cx, kind, id, &m);
-                }
                 self.refresh_quick_who();
             }
             Err(e) => {
                 if let Some(b) = self.reader.cards.get_mut(id) { b.failed(e.clone()); }
-                if self.rx.cards.then.take_if(|(t, _)| t == id).is_some() {
-                    self.status = format!("Could not load the message: {e}").as_error();
-                }
                 if self.rx.cards.draft.as_deref() == Some(id) { self.rx.cards.draft = None; }
             }
         }
@@ -1596,7 +1585,7 @@ impl Shell {
             if wanted && w.bg != bg {
                 let id = w.owner.clone().unwrap_or_default();
                 if let (Some(m), Some(prep)) = (self.reader.cards.get(&id).and_then(|b| b.msg.clone()), self.rx.cards.prepared.get(&id).cloned()) {
-                    let (html, script, page_bg, blocked) = crate::page_for(&m, prep, self.rx.cards.images.contains(&id), &prefs);
+                    let (html, script, page_bg, blocked) = crate::page_for(&m, prep, self.rx.cards.images.contains(&id), &prefs, self.reader.flipped_cards.contains(&id));
                     w.web.set_background(&bg);
                     w.seq = w.web.reshow(&html, script, &page_bg);
                     w.bg = bg.clone();
@@ -1640,7 +1629,7 @@ impl Shell {
             };
             let (Some(m), Some(prep)) = (self.reader.cards.get(&id).and_then(|b| b.msg.clone()), self.rx.cards.prepared.get(&id).cloned()) else { continue };
             let images = self.rx.cards.images.contains(&id);
-            let (html, script, page_bg, blocked) = crate::page_for(&m, prep, images, &prefs);
+            let (html, script, page_bg, blocked) = crate::page_for(&m, prep, images, &prefs, self.reader.flipped_cards.contains(&id));
             let links_off = crate::ui::actions::links_off_at_open(&m, false);
             let w = &mut self.rx.cards.webs[at];
             w.web.set_links_off(links_off);
@@ -1798,7 +1787,8 @@ impl Shell {
                 // (at the width its card gives it: laid out at another width it would measure wrong)
                 (None, Some(o)) if on => {
                     let h = self.reader.cards.get(o).and_then(|b| b.page_h).unwrap_or(400.0).clamp(100.0, 4000.0);
-                    let wd = if self.reader.card_page_w > 40.0 { self.reader.card_page_w } else { 500.0 };
+                    let width = self.reader.card_page_width(o);
+                    let wd = if width > 40.0 { width } else { 500.0 };
                     w.web.place(cx, Rect::new(0.0, 0.0, wd, h), Place::Parked);
                     Place::Parked
                 }
@@ -2330,7 +2320,7 @@ mod tests {
             body.landed(Arc::new(json!({"id": id, "textBody": [{"partId": "1"}], "bodyValues": {"1": {"value": "common term here"}}})), &[], true);
             shell.reader.cards.insert(id.clone(), body);
             shell.rx.cards.prepared.insert(id, crate::Prepared {
-                html: Some("<p>common term here</p>".into()), text: "common term here".into(), remote: false, sanitized: String::new(),
+                html: Some("<p>common term here</p>".into()), text: "common term here".into(), remote: false, sanitized: "".into(),
             });
         }
         let ready: Vec<String> = (1..15).map(|i| format!("c{i}")).collect();
@@ -2366,7 +2356,7 @@ mod tests {
             body.landed(Arc::new(json!({"id": id, "preview": "Fallback text"})), &[], true);
             shell.reader.cards.insert(id.clone(), body);
             shell.rx.cards.prepared.insert(id.clone(), crate::Prepared {
-                html: Some("<p>HTML</p>".into()), text: "Fallback text".into(), remote: false, sanitized: String::new(),
+                html: Some("<p>HTML</p>".into()), text: "Fallback text".into(), remote: false, sanitized: "".into(),
             });
         }
         shell.reader.sel_card = Some("a".into());
@@ -2450,7 +2440,7 @@ mod tests {
             assert!(body.page_suspended);
             shell.reader.cards.insert(id.clone(), body);
             shell.rx.cards.prepared.insert(id, crate::Prepared {
-                html: Some("<p>HTML</p>".into()), text: "Fallback text".into(), remote: false, sanitized: String::new(),
+                html: Some("<p>HTML</p>".into()), text: "Fallback text".into(), remote: false, sanitized: "".into(),
             });
         }
         // In test builds without Servo active, update_card_page_intents runs the WebView2 fallback
@@ -2539,7 +2529,7 @@ mod tests {
         body.landed(Arc::new(json!({"id": "card", "preview": "Fallback"})), &[], true);
         shell.reader.cards.insert("card".into(), body);
         shell.rx.cards.prepared.insert("card".into(), crate::Prepared {
-            html: Some("<p>Page</p>".into()), text: "Fallback".into(), remote: false, sanitized: String::new(),
+            html: Some("<p>Page</p>".into()), text: "Fallback".into(), remote: false, sanitized: "".into(),
         });
 
         shell.update_card_page_intents(true);

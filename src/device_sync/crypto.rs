@@ -27,15 +27,29 @@ fn decode<const N: usize>(text: &str) -> Result<[u8; N], String> {
         .ok_or_else(|| "The encrypted keys have an invalid header.".into())
 }
 
-fn derive(passphrase: &str, salt: &[u8; 16]) -> Result<LessSafeKey, String> {
+fn key_bytes(passphrase: &str, salt: &[u8; 16]) -> Result<Zeroizing<[u8; 32]>, String> {
     let params = Params::new(64 * 1024, 3, 1, Some(32)).expect("fixed Argon2 parameters");
     let mut key = Zeroizing::new([0u8; 32]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(passphrase.as_bytes(), salt, key.as_mut())
         .map_err(|_| "Could not derive the sync encryption key.")?;
+    Ok(key)
+}
+
+fn derive(passphrase: &str, salt: &[u8; 16]) -> Result<LessSafeKey, String> {
+    let key = key_bytes(passphrase, salt)?;
     UnboundKey::new(&AES_256_GCM, key.as_ref())
         .map(LessSafeKey::new)
         .map_err(|_| "Could not initialize sync encryption.".into())
+}
+
+#[test]
+fn sync_key_stays_compatible_with_argon2_0_5_3() {
+    // Argon2id v19, 64 MiB, three passes, one lane. Keep this vector independent
+    // of sealing and opening: both could change together and still round-trip.
+    let expected: [u8; 32] = [174, 13, 17, 233, 201, 131, 74, 55, 36, 140, 95, 247, 220, 6, 6, 167, 69, 204, 79, 12, 111, 72, 71, 247, 219, 191, 103, 138, 19, 134, 65, 73];
+    let key = key_bytes("mdmail interoperability fixture", b"0123456789abcdef").unwrap();
+    assert!(*key == expected, "sync key derivation changed");
 }
 
 impl Envelope {

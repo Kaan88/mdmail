@@ -166,6 +166,8 @@ impl Align {
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Block {
     pub kind: Kind,
+    /// Imported merge anchor (columns, rows). Covered grid slots stay editable.
+    pub(crate) merge: Option<(u8, u8)>,
     /// This block was inserted as part of the sender's signature.
     pub signature: bool,
     pub align: Align,
@@ -186,7 +188,7 @@ impl Block {
         !matches!(self.kind, Kind::Para | Kind::Quoted { .. } | Kind::Image(_))
             || self.align != Align::Left || self.runs.iter().any(|run| !run.marks.is_plain())
     }
-    pub fn new(kind: Kind) -> Self { Block { kind, signature: false, align: Align::Left, indent: 0, runs: vec![], quote_origins: None } }
+    pub fn new(kind: Kind) -> Self { Block { kind, signature: false, align: Align::Left, indent: 0, runs: vec![], quote_origins: None, merge: None } }
     pub fn para(text: &str) -> Self { Self::with_text(Kind::Para, text, Marks::default()) }
     pub fn with_text(kind: Kind, text: &str, marks: Marks) -> Self {
         let mut b = Block::new(kind);
@@ -554,7 +556,7 @@ impl Doc {
         let signature = blk.signature;
         // Splitting at the signature's start inserts a new ordinary paragraph above it.
         if p.o == 0 && !tail.is_empty() { blk.signature = false; }
-        let mut nb = Block { kind, signature, align: blk.align, indent: blk.indent, runs: tail, quote_origins: None };
+        let mut nb = Block { kind, signature, align: blk.align, indent: blk.indent, runs: tail, quote_origins: None, merge: None };
         nb.normalize();
         self.blocks.insert(p.b + 1, nb);
         Pos::new(p.b + 1, 0)
@@ -685,6 +687,29 @@ impl Doc {
         (rows, cols)
     }
 
+    /// Map the slots of intact merges to their anchor. A partial selection or
+    /// an edit in a covered slot must never hide text on screen or in outgoing HTML.
+    pub(crate) fn merge_owners(&self, range: &std::ops::Range<usize>, cols: u32) -> std::collections::HashMap<usize, usize> {
+        let mut owners = std::collections::HashMap::new();
+        let stride = cols as usize;
+        if stride == 0 || !self.blocks[range.clone()].iter().any(|b| b.merge.is_some()) { return owners; }
+        for (offset, b) in self.blocks[range.clone()].iter().enumerate() {
+            if !matches!(b.kind, Kind::Cell { row, col, .. } if row as usize == offset / stride && col as usize == offset % stride) {
+                return owners;
+            }
+        }
+        for i in range.clone() {
+            let Some((w, h)) = self.blocks[i].merge else { continue };
+            if (i - range.start) % stride + w as usize > stride { continue; }
+            let slots = (0..h as usize).flat_map(|y| (0..w as usize).map(move |x| i + y * stride + x));
+            if slots.clone().all(|j| j < range.end && !owners.contains_key(&j)
+                && (i == j || (self.blocks[j].is_empty() && self.blocks[j].merge.is_none()))) {
+                owners.extend(slots.map(|j| (j, i)));
+            }
+        }
+        owners
+    }
+
     pub fn new_table_id(&self) -> u32 {
         self.blocks.iter().filter_map(|b| b.kind.table()).max().map(|t| t + 1).unwrap_or(0)
     }
@@ -693,12 +718,14 @@ impl Doc {
     pub fn set_table(&mut self, r: std::ops::Range<usize>, grid: Vec<Vec<Block>>) -> usize {
         let t = self.blocks[r.start].kind.table().unwrap_or(0);
         let mut cells = vec![];
+        let resized = self.table_dims(&r) != (grid.len() as u32, grid.first().map_or(0, |row| row.len()) as u32);
         for (ri, row) in grid.into_iter().enumerate() {
             for (ci, mut c) in row.into_iter().enumerate() {
                 let (header, width, look) = match c.kind {
                     Kind::Cell { header, width, look, .. } => (header, width, look),
                     _ => (false, 0, None),
                 };
+                if resized { c.merge = None; }
                 c.kind = Kind::Cell { table: t, row: ri as u32, col: ci as u32, header, width, look };
                 cells.push(c);
             }
@@ -712,6 +739,10 @@ impl Doc {
 
     pub fn table_grid(&self, r: &std::ops::Range<usize>) -> Vec<Vec<Block>> {
         let (rows, cols) = self.table_dims(r);
+        self.grid_with_dims(r, rows, cols)
+    }
+
+    pub(super) fn grid_with_dims(&self, r: &std::ops::Range<usize>, rows: u32, cols: u32) -> Vec<Vec<Block>> {
         let mut col_widths = vec![0u16; cols as usize];
         for b in &self.blocks[r.clone()] {
             if let Kind::Cell { col, width, .. } = b.kind {

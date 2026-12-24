@@ -72,7 +72,14 @@ pub fn parse(script: &str) -> Parsed {
     let locked = parsed.as_ref().is_none_or(|m| !metadata_ok(m));
     let metadata = parsed.unwrap_or(json!({"version": 1, "rules": []}));
     let (rest_clean, region) = extract_server_rules(rest);
-    let external = with_server_region(&region, external_blocks(&rest_clean, &metadata, true, !region.is_empty()));
+    // A plugin can put requirements before the metadata. Keep just those
+    // statements, without reclassifying unrelated leading comments as rules.
+    let mut source = String::new();
+    for block in scan_top_level(&script[..b]) {
+        if block.kind == "require" { source.push_str(&block.statement); source.push('\n'); }
+    }
+    source.push_str(&rest_clean);
+    let external = with_server_region(&region, external_blocks(&source, &metadata, true, !region.is_empty()));
     let (include_name, audience_idle) = if metadata["includeVacation"] == true {
         vacation_include_of(&rest_clean, metadata.get("vacationAudience").is_some())
     } else { (None, false) };
@@ -86,8 +93,22 @@ fn vacation_include_of(rest: &str, has_audience: bool) -> (Option<String>, bool)
     for b in scan_top_level(rest) {
         let raw = b.raw.as_str();
         if !has_vacation_comment(raw) { continue; }
+        // Only consider command lines. An include in a quoted string, a block
+        // comment or the text of an auto-reply cannot name a script.
+        let bytes = raw.as_bytes();
+        let mut scan = 0;
         let mut offset = 0;
         for line in raw.split_inclusive('\n') {
+            while scan < offset {
+                scan = match bytes[scan] {
+                    b'"' => skip_string(bytes, scan),
+                    b'#' => skip_hash(bytes, scan),
+                    b'/' if bytes.get(scan + 1) == Some(&b'*') => skip_block_comment(bytes, scan),
+                    b't' | b'T' => skip_text(bytes, scan).unwrap_or(scan + 1),
+                    _ => scan + 1,
+                };
+            }
+            if scan > offset { offset += line.len(); continue; }
             let t = line.trim();
             let is_include = t.strip_prefix("include").is_some_and(|r| r.starts_with([' ', '\t', ':', '"'])) && t.ends_with(';');
             if let Some((q, name)) = quoted(t).first().filter(|_| is_include) {
@@ -119,12 +140,17 @@ fn external_blocks(rest: &str, meta: &Value, after_meta: bool, has_region: bool)
     let forward_on = meta["vacationForward"]["enabled"] == true;
     let mut requires: Vec<String> = vec![];
     let mut kept: Vec<String> = vec![];
-    for b in scan_top_level(&rest) {
+    let blocks = scan_top_level(&rest);
+    let mut consumed = 0;
+    for b in blocks {
+        consumed += b.raw.len();
         if b.kind == "require" {
             for t in require_tokens(&b.statement) { if !requires.contains(&t) { requires.push(t); } }
             continue;
         }
-        let raw = b.raw.as_str();
+        // A closing marker belongs to the preceding command, even when
+        // the following command is regenerated from metadata.
+        let raw = keep_plugin_end(&b.raw, &mut kept);
         let comments = comment_lines(raw);
         let rule_name = comments.iter().find_map(|(_, l)| {
             let t = l.trim_start().strip_prefix('#')?.trim_start();
@@ -137,6 +163,7 @@ fn external_blocks(rest: &str, meta: &Value, after_meta: bool, has_region: bool)
         }
         kept.push(raw.trim().to_string());
     }
+    keep_plugin_end(&rest[consumed..], &mut kept);
     if after_meta && !kept.iter().any(|k| has_word(k, "include")) { requires.retain(|r| r != "include"); }
     let mut out = String::new();
     // the host's region has no require of its own: its tokens stay even with no block left
@@ -145,6 +172,15 @@ fn external_blocks(rest: &str, meta: &Value, after_meta: bool, has_region: bool)
     }
     out.push_str(&kept.join("\n\n"));
     out.trim().to_string()
+}
+
+fn keep_plugin_end<'a>(raw: &'a str, kept: &mut [String]) -> &'a str {
+    let Some(last) = kept.last_mut() else { return raw };
+    let Some((at, line)) = comment_lines(raw).into_iter().next() else { return raw };
+    if !raw[..at].trim().is_empty() || !line.trim().starts_with("# END ") { return raw; }
+    last.push('\n');
+    last.push_str(line.trim());
+    &raw[at + line.len()..]
 }
 
 /// The lines that hold nothing but a `#` comment at the top level of `content`, with their start:
@@ -247,6 +283,7 @@ fn skip_if(s: &[u8], mut i: usize) -> usize {
             b'(' => { i = skip_balanced(s, i, b'(', b')'); continue; }
             b'#' => { i = skip_hash(s, i); continue; }
             b'/' if s.get(i + 1) == Some(&b'*') => { i = skip_block_comment(s, i); continue; }
+            b't' | b'T' => i = skip_text(s, i).unwrap_or(i + 1),
             _ => i += 1,
         }
     }
@@ -889,6 +926,36 @@ pub fn day_boundary(day: &str, end: bool) -> Result<Option<String>, String> {
 mod tests {
     use super::{action_offered, server_has, unsupported_actions};
     use serde_json::json;
+
+    #[test]
+    fn plugin_and_leading_require_survive_filter_edits() {
+        let plugin = "# BEGIN filing (managed by plugin)\nif true { fileinto \"Filed\"; }\n# END filing";
+        let mut script = format!("require \"fileinto\";\n{}\n{plugin}", super::generate(&[], ""));
+        for _ in 0..2 {
+            let p = super::parse(&script);
+            script = super::generate_meta(&p.metadata, &p.external, &[]);
+            assert!(script.contains("require [\"fileinto\"];"));
+            assert!(script.contains(plugin));
+        }
+    }
+
+    #[test]
+    fn braces_in_multiline_tests_leave_the_rule_intact() {
+        let rule = "if header :contains \"subject\" text:\n{ }\n.\n{ keep; } else { discard; }";
+        let p = super::parse(rule);
+        let saved = super::generate_meta(&p.metadata, &p.external, &[]);
+        assert!(saved.contains(rule));
+        assert!(super::parse(&saved).external == rule);
+    }
+
+    #[test]
+    fn vacation_text_is_never_an_include() {
+        let script = "/* @metadata:begin\n{\"version\":1,\"rules\":[],\"includeVacation\":true}\n@metadata:end */\n# Vacation auto-reply\nvacation text:\ninclude \"bogus\";\n.\n;";
+        let p = super::parse(script);
+        assert!(p.include_name.is_none());
+        let saved = super::generate_meta(&p.metadata, &p.external, &[]);
+        assert!(!saved.contains("bogus"));
+    }
 
     const FROM_T: &str = r#"anyof(currentdate :zone "+0000" :value "gt" "date" "2026-10-05", allof(currentdate :zone "+0000" :is "date" "2026-10-05", currentdate :zone "+0000" :value "ge" "time" "06:00:00"))"#;
     const UNTIL_T: &str = r#"anyof(currentdate :zone "+0000" :value "lt" "date" "2026-10-16", allof(currentdate :zone "+0000" :is "date" "2026-10-16", currentdate :zone "+0000" :value "le" "time" "16:00:00"))"#;

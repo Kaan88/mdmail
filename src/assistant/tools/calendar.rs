@@ -3,7 +3,7 @@ use super::mail::{check_set, str_arg, Target};
 use super::{bool_, json as pretty, obj, records, str_, Ctx, Outcome, Risk, Tool};
 use crate::{calendar as cal, recurrence as recur};
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
-use chrono_tz::Tz;
+use crate::zone::Tz;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 

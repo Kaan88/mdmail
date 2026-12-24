@@ -291,7 +291,7 @@ fn recurrence_id_in_zone_of(a: &Value, b: &Value) -> Option<String> {
 /// moveLocalDateTime); unusable input or zones leave it as it is.
 fn move_local(value: &str, from: &str, to: &str) -> String {
     use chrono::{NaiveDateTime, TimeZone};
-    use chrono_tz::Tz;
+    use crate::zone::Tz;
     if from == to { return value.to_string(); }
     let (Ok(f), Ok(t)) = (from.parse::<Tz>(), to.parse::<Tz>()) else { return value.to_string() };
     let Ok(n) = NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S") else { return value.to_string() };
@@ -668,7 +668,7 @@ fn apply_override(view: &mut Value, entry: &serde_json::Map<String, Value>) {
 /// occurrence's zone with it; a proposal without a zone is read in the occurrence's. All-day
 /// occurrences and zones that cannot be read are left as they are.
 fn in_occurrence_zone(view: &Value, counter: &Value) -> Value {
-    use chrono_tz::Tz;
+    use crate::zone::Tz;
     let mut c = counter.clone();
     if view["showWithoutTime"] == true || c["showWithoutTime"] == true { return c; }
     let Some(vz) = view["timeZone"].as_str().filter(|z| !z.is_empty()) else { return c };

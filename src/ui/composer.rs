@@ -255,6 +255,7 @@ pub enum Part {
     AttRemove(u16),
     /// A recipient chip, and its remove button.
     Chip(Fld, u16),
+    FixDomain(Fld, u16, &'static str),
     ChipX(Fld, u16),
     /// A row of the suggestion list.
     Sugg(u16),
@@ -506,6 +507,9 @@ pub struct Composer {
     pub last_focus: Option<Part>,
     /// The own domains, for the external-recipient mark.
     pub own_domains: Vec<String>,
+    pub(super) known_domains: Option<std::sync::Arc<std::collections::HashSet<String>>>,
+    original_participants: std::sync::Arc<std::collections::HashSet<String>>,
+    domain_matches: std::collections::HashMap<String, Option<&'static str>>,
     /// The bin was pressed once on a draft with something in it: a second press within
     /// [`DISCARD_ARM`] discards (the note asks for it).
     pub discard_armed: Option<(std::time::Instant, u64)>,
@@ -682,6 +686,7 @@ impl Composer {
             // closing, parking or quitting it untouched writes nothing over that draft
             keep_draft: compose::reopened() && compose::assistant_replaces().is_none(),
             last_focus: None,
+            known_domains: None, original_participants: compose::original_participants(), domain_matches: Default::default(),
             own_domains: crate::trust::own_domains(&crate::identity_addresses()),
             discard_armed: None,
             compact: false,
@@ -943,6 +948,28 @@ impl Composer {
             _ => return false,
         }
         true
+    }
+
+    fn domain_hint(&mut self, email: &str) -> Option<&'static str> {
+        // This exclusion belongs to the address, even on a domain cache hit.
+        if !self.original_participants.is_empty() && self.original_participants.contains(&email.trim().to_ascii_lowercase()) { return None; }
+        let domain = email.rsplit_once('@')?.1.to_ascii_lowercase();
+        if self.known_domains.as_ref()?.contains(&domain) || self.own_domains.contains(&domain) { return None; }
+        if let Some(hit) = self.domain_matches.get(&domain) { return *hit; }
+        let hit = crate::recipients::domains::suggest_domain(&domain, self.known_domains.as_ref()?);
+        if self.domain_matches.len() < 256 { self.domain_matches.insert(domain, hit); }
+        hit
+    }
+
+    pub(super) fn fix_domain(&mut self, f: Fld, i: usize, domain: &str) {
+        let mut list = crate::recipients::parse_list(&self.recip[f as usize]);
+        let Some(chip) = list.get_mut(i) else { return };
+        if chip.group.is_some() || self.domain_hint(&chip.email) != Some(domain) { return; }
+        let Some((user, _)) = chip.email.rsplit_once('@') else { return };
+        chip.email = format!("{user}@{domain}");
+        self.set_recipient_chips(f, crate::recipients::format_list(&list));
+        self.armed = None;
+        self.chip_address = None;
     }
 
     pub fn remove_chip(&mut self, f: Fld, i: usize) {
@@ -2968,6 +2995,7 @@ impl Composer {
         }
         else { v.extend([Part::From, Part::Override]); }
         v.push(Part::Field(Fld::To));
+        v.extend(self.parts.iter().filter_map(|(part, _)| matches!(part, Part::FixDomain(..)).then_some(*part)));
         if !self.field_shown(Fld::Cc) { v.push(Part::CcBcc); }
         if !self.field_shown(Fld::Bcc) { v.push(Part::BccLink); }
         v.extend(self.shown_fields().into_iter().filter(|f| *f != Fld::To).map(Part::Field));
@@ -3020,7 +3048,7 @@ impl Composer {
     fn head_part(part: Part) -> bool {
         matches!(part, Part::Field(_) | Part::From | Part::Override | Part::OverName | Part::OverAddr |
             Part::OverDone | Part::OverCancel | Part::CcBcc | Part::BccLink |
-            Part::Chip(..) | Part::ChipX(..) | Part::Find | Part::FindClose | Part::FindPrev | Part::FindNext)
+            Part::Chip(..) | Part::ChipX(..) | Part::FixDomain(..) | Part::Find | Part::FindClose | Part::FindPrev | Part::FindNext)
     }
 
     pub(super) fn field_event_rect(&self, part: Part, event: &mdshared_ui::host::Event) -> Option<Rect> {
@@ -4472,6 +4500,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             let mut ly = top + 4.0;
             let mut cx = cl;
             let mut placed = Vec::new();
+            let mut hints = Vec::new();
             if fld != Fld::Subject {
                 for (i, chip) in recipient_chips[fld as usize].iter().enumerate() {
                     let names = chip_names.get(&chip.label.to_lowercase()).into_iter().flatten().copied()
@@ -4484,6 +4513,15 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
                     if cx + cw > cr && cx > cl { cx = cl; ly += line_h; }
                     placed.push((i, Rect::new(cx, ly + (line_h - chip_h) / 2.0, cw, chip_h), label, open));
                     cx += cw + 4.0;
+                    if chip.kind != 0 { continue; }
+                    let (_, email) = crate::recipients::split_mailbox(&chip.full);
+                    if let Some(domain) = c.domain_hint(&email) {
+                        let text = format!("Did you mean {domain}?");
+                        let width = (p.measure(Face::Ui, m.text_small, &text).ceil() + 12.0).min(cr - cl);
+                        if cx + width > cr { cx = cl; ly += line_h; }
+                        hints.push((Part::FixDomain(fld, i as u16, domain), Rect::new(cx, ly + (line_h - chip_h) / 2.0, width, chip_h), text));
+                        cx += width + 4.0;
+                    }
                 }
                 if cx + INPUT_MIN > cr && cx > cl { cx = cl; ly += line_h; }
             }
@@ -4497,6 +4535,11 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             // or beside them is the input's (`part_at` takes the last that holds the point)
             c.parts.push((Part::Field(fld), r));
             c.parts.push((Part::Field(fld), rowr));
+            for (part, r, text) in hints {
+                if hot(part) { p.rbox(r, m.radius, pal.hover); }
+                p.text_center(Face::Ui, m.text_small, r, &text, pal.accent);
+                c.parts.push((part, r));
+            }
             for (i, r, label, open) in placed {
                 let chip = &recipient_chips[fld as usize][i];
                 let ext = c.external(chip);
@@ -5880,6 +5923,44 @@ mod tests {
         let c = Composer::new("Draft", "", &opening);
         assert!(c.format_editor().is_none());
         assert!(compose::outgoing(&c.form()).html.is_none());
+    }
+
+    #[test]
+    fn review_original_participants_get_no_domain_hint() {
+        let msg = serde_json::json!({"id":"original",
+            "from":[{"email":"sender@gmial.com"}], "replyTo":[{"email":"reply@gmail.co"}],
+            "to":[{"email":"to@hotnail.com"}], "cc":[{"email":"cc@outllok.con"}]});
+        for kind in [compose::ComposeKind::Reply, compose::ComposeKind::ReplyAll, compose::ComposeKind::Forward] {
+            let o = compose::start(kind, Some(&msg), "", &[]);
+            let mut c = Composer::new("", "original", &o);
+            c.known_domains = Some(Default::default());
+            assert_eq!(c.domain_hint("other@gmial.com"), Some("gmail.com"));
+            for original in ["Sender@GMIAL.com", "reply@gmail.co", "to@hotnail.com", "cc@outllok.con"] {
+                assert!(c.domain_hint(original).is_none());
+            }
+        }
+        let o = compose::start(compose::ComposeKind::New, None, "", &[]);
+        let mut c = Composer::new("", "", &o);
+        c.known_domains = Some(Default::default());
+        assert_eq!(c.domain_hint("sender@gmial.com"), Some("gmail.com"));
+    }
+
+    #[test]
+    fn domain_hint_corrects_only_its_chip_and_never_a_known_domain() {
+        compose::reset();
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        let mut src = Sources::default();
+        src.contacts.push((String::new(), "a@gnail.com".into()));
+        src.recent.push((String::new(), "b@hotnail.com".into()));
+        c.known_domains = Some(src.known_domains(&["c@gmali.com".into()]));
+        for known in ["x@gnail.com", "x@hotnail.com", "x@gmali.com"] { assert!(c.domain_hint(known).is_none()); }
+        c.set_text(Fld::To, "One <one@gmial.com>, two@gnail.com");
+        let part = Part::FixDomain(Fld::To, 0, "gmail.com");
+        draw_review_composer(&mut c, &review_look(Part::Field(Fld::To)));
+        assert!(c.rect(part).is_some() && c.stops_for(false).contains(&part));
+        assert!(c.text(Fld::To).contains("gmial.com"));
+        c.fix_domain(Fld::To, 0, "gmail.com");
+        assert!(c.text(Fld::To).contains("One <one@gmail.com>") && c.text(Fld::To).contains("two@gnail.com"));
     }
 
     #[test]

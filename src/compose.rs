@@ -23,6 +23,8 @@ struct State {
     draft_id: Option<String>,
     draft_account: Option<String>,
     answering: Option<String>,
+    // Per draft, including when parked or restored after Undo send.
+    original_participants: std::sync::Arc<std::collections::HashSet<String>>,
     forwarding: bool,
     assistant_origins: Vec<crate::assistant::tools::mail::MessageId>,
     in_reply_to: Vec<String>,
@@ -1269,6 +1271,18 @@ fn start_with_other_addresses(kind: ComposeKind, m: Option<&Value>, me: &str, mi
     start_with_context(kind, m, me, mine, other_addresses, None)
 }
 
+fn remember_participants(m: &Value) {
+    let addresses = ["from", "replyTo", "to", "cc"].into_iter()
+        .flat_map(|key| m[key].as_array().into_iter().flatten())
+        .filter_map(|a| a["email"].as_str())
+        .map(|email| email.trim().to_ascii_lowercase()).collect();
+    ST.with(|s| s.borrow_mut().original_participants = std::sync::Arc::new(addresses));
+}
+
+pub(crate) fn original_participants() -> std::sync::Arc<std::collections::HashSet<String>> {
+    ST.with(|s| s.borrow().original_participants.clone())
+}
+
 fn start_with_context(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String], other_addresses: Vec<String>, shared_mailbox: Option<&str>) -> Opening {
     let only = QUOTE_NEXT.with(|q| q.borrow_mut().take()).filter(|t| !t.trim().is_empty());
     reset();
@@ -1279,6 +1293,7 @@ fn start_with_context(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[St
     // replies and forwards come from the identity the message reached (Bulwark)
     o.reply = match (&kind, m) {
         (ComposeKind::Reply | ComposeKind::ReplyAll | ComposeKind::Forward, Some(m)) => {
+            remember_participants(m);
             let sender = m["from"][0]["email"].as_str().unwrap_or("").to_string();
             let all: Vec<Value> = ["to", "cc", "bcc"].iter().flat_map(|k| m[*k].as_array().cloned().unwrap_or_default()).collect();
             let delim = crate::settings::str_pref("subAddressDelimiter", "+");
@@ -1659,6 +1674,8 @@ pub fn draft_priority(m: &Value) -> i8 {
 /// (`rte::set_image_bytes`).
 pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
     reset();
+    // A saved reply may only carry the addresses retained in the draft.
+    if m["inReplyTo"][0].is_string() { remember_participants(m); }
     let rich_attachments = crate::jmap::rich_draft_attachments(m);
     pin_editor_mode(rich_attachments.is_some() || configured_editor_mode());
     let _mode = rich_attachments.as_ref().map(|_| RichEditorScope::for_mode(true));
@@ -2244,16 +2261,7 @@ pub fn raster_mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 pub fn mime_for(name: &str) -> &'static str {
-    match name.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
-        "pdf" => "application/pdf", "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif",
-        "webp" => "image/webp", "svg" => "image/svg+xml", "txt" => "text/plain", "csv" => "text/csv", "html" | "htm" => "text/html",
-        "zip" => "application/zip", "doc" => "application/msword",
-        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "xls" => "application/vnd.ms-excel", "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "ppt" => "application/vnd.ms-powerpoint", "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        "ics" => "text/calendar", "eml" => "message/rfc822", "mp3" => "audio/mpeg", "mp4" => "video/mp4",
-        _ => "application/octet-stream",
-    }
+    mime_guess::from_path(name).first_raw().unwrap_or("application/octet-stream")
 }
 
 /// Bulwark lib/placeholder-check findUnfilledPlaceholders (English words): template fields
@@ -2801,6 +2809,18 @@ line two"), "{t:?}");
         assert_eq!(with_tag("Ann <ann@example.test>", "shop", "+"), "Ann <ann+shop@example.test>");
         assert_eq!(with_tag("ann@example.test", "shop", "-"), "ann-shop@example.test");
         assert_eq!(with_tag("Ann <ann@example.test>", "", "+"), "Ann <ann@example.test>");
+    }
+
+    #[test]
+    fn common_attachment_content_types() {
+        for (extension, mime) in [
+            ("odt", "application/vnd.oasis.opendocument.text"), ("HEIC", "image/heic"),
+            ("7z", "application/x-7z-compressed"), ("mov", "video/quicktime"),
+            ("json", "application/json"), ("md", "text/markdown"),
+            ("mp4", "video/mp4"), ("mp3", "audio/mpeg"),
+        ] {
+            assert_eq!(mime_for(&format!("file.{extension}")), mime);
+        }
     }
 
     #[test]

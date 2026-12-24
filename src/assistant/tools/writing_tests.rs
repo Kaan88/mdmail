@@ -480,7 +480,7 @@ fn send_times_take_offsets_without_seconds_and_refuse_a_daylight_saving_gap() {
     for text in ["2030-01-02T03:04Z", "2030-01-02 03:04Z", "2030-01-02T06:04+03:00", "2030-01-02T06:04+0300", "2030-01-02 06:04:00+03:00"] {
         assert_eq!(super::parse_when(text).unwrap(), utc, "{text}");
     }
-    let berlin = chrono_tz::Europe::Berlin;
+    let berlin = "Europe/Berlin".parse::<crate::zone::Tz>().unwrap();
     assert!(super::parse_when_in("2030-03-31T02:30", &berlin).unwrap_err().contains("daylight-saving"));
     assert!(super::parse_when_in("2030-03-31T03:30", &berlin).is_ok());
 }

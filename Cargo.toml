@@ -16,7 +16,8 @@ hyper = { version = "1", default-features = false, features = ["http1"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 chrono = "0.4"
-chrono-tz = "0.10"
+jiff = { version = "1.1", default-features = false, features = ["std"] }
+jiff-tzdb = "1"
 base64 = "0.22"
 sha2 = "0.11"
 crc32fast = "1"
@@ -24,8 +25,7 @@ getrandom = "0.4"
 argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 ring = "0.17"
 zeroize = "1"
-# the TOTP code of the account security page (src/security.rs); already in the tree through other crates
-sha1 = "0.10"
+percent-encoding = "2.3"
 png = "0.18"
 # the two-step sign-in setup QR code (src/security.rs, Settings): modules only, no image output
 qrcode = { version = "0.14", default-features = false }
@@ -34,6 +34,7 @@ iana-time-zone = "0.1"
 resvg = { version = "0.48", default-features = false }
 parley = "=0.12.0"
 idna = "1.1"
+psl = "2.1.283"
 # the BIMI verified badge (src/bimi.rs): the mark certificate chain, against pinned roots; the
 # same versions reqwest's rustls already builds
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["ring", "std"] }
@@ -72,6 +73,8 @@ mdshared-md-render = { git = "https://github.com/Kaan88/markdown-shared-rs", rev
 # features the toolkit already builds, so nothing new is compiled.
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
 mail-parser = { version = "1.0.4", features = ["full_encoding"] }
+chardetng = "1"
+mime_guess = "2"
 # loads a library at run time: the AppImage engine (Linux) and the Servo engine (servo-reader)
 libloading = { version = "=0.8.9", optional = true }
 
@@ -88,7 +91,7 @@ keyring = { version = "3", features = ["windows-native"] }
 # the same crate and features the keyring crate already builds: secrets.rs writes its own
 # credentials with CRED_PERSIST_LOCAL_MACHINE (keyring can only write ENTERPRISE)
 windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Storage_FileSystem"] }
-rfd = { version = "0.15", default-features = false, features = ["common-controls-v6"] }
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
 # The reader's HTML view (U5, src/ui/webview.rs): a WebView2 child in the reader pane's slot, the
 # version and features the toolkit's webview_child example runs (its default features are
 # Linux's WebKitGTK). webview2-com at the version wry brings in, for the controller's
@@ -108,8 +111,8 @@ wry = { version = "=0.57.2", default-features = false, features = ["os-webview",
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06", "x11"] }
 keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust"] }
 # Match Secret Service items by attributes without opening a secret session.
-zbus = "4.4"
-rfd = { version = "0.15", default-features = false }
+zbus = "6"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
@@ -117,7 +120,7 @@ objc2 = "0.6.5"
 objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["WKWebViewConfiguration", "WKWebpagePreferences", "WKWebsiteDataStore"] }
 security-framework = "3"
 wry = { version = "=0.57.2", default-features = false }
-rfd = { version = "0.15", default-features = false }
+rfd = { version = "0.18", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 # Open dropped paths without following a link swapped in after the metadata check.

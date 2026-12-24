@@ -25,29 +25,15 @@ partial, 55 deferred and 59 wont-do.
 5. **Missing Bulwark and Stalwart features (for later).** 68 numbered candidates from the settings
    audit, none picked yet: [docs/MISSING-FEATURES-2026-12.md](docs/MISSING-FEATURES-2026-12.md).
 6. **Settings fixes leftovers (S).** Rare cases left after the Fable reviews of #47–#52:
-   - Trusted senders: under the Block policy, "Always from this sender" can be blocked again if the
-     address book read lands first. A failed book read of the previous account can show its warning
-     in the new session. Nothing re-reads the book when contacts change on the server [#47].
-   - "Tell accounts apart": a Bulwark `true` shows as "Coloured dot" in the select, while the list
-     draws a tint. A selection still under a legacy alias key isn't seen by Inbox sync until
-     `migrate_all_folders` runs [#48].
+   - Inbox sync reads login-qualified aliases (#176). An old server-only alias still needs local
+     migration because the account id alone cannot identify a login on that host.
    - "Use defaults" for All mail folders doesn't travel through Inbox sync; another device's next push
      brings the old selection back, as with the other per-account lists. It needs an explicit reset
      marker on the wire. Pinned in a test [#48].
-   - No test that every key whose "This device only" switch changed is covered by the one-time
-     upgrade (`deviceSync.switchesByPage`) [#49].
-   - After a refused forwarding change, typing the stored address back hides an unsent Keep in inbox
-     change from the unsaved-changes warning. Re-reading Out of office replaces a typed, unsaved
+   - Re-reading Out of office replaces a typed, unsaved
      forwarding address with the stored one, by design
      (`a_typed_forward_address_gives_way_to_the_stored_one`) [#51].
-   - Page aliases such as "admin" and "retention" still open their whole page, not a row [#52].
-   - A Settings text field can still be holding a primary press when Shift+F10 opens its edit
-     context menu. Releasing over an enabled item can run it without a new menu press. Keep the
-     outstanding press with the field and preserve fresh clicks and keyboard selection [#70, R6-3].
-7. **Same-folder mail drag caption (S).** From a combined view, dragging mail onto the folder it
-   already occupies can show “Move to Inbox.” Releasing reports “Already in Inbox” and moves
-   nothing. The drag caption and highlight should use the same move eligibility as release
-   [PR65-12].
+7. **Same-folder mail drag caption (#176).** The caption and highlight use the release membership check.
 8. **Sender overlap with Star (accepted Low).** A quick click aimed at the sender can star the
    message when the hover-revealed Star button has already painted over the text. Star and the
    read toggle respond immediately for pointer triage [PR65-23, PR65-24].
@@ -113,37 +99,48 @@ planned, or delete it:
   geometry with a real Windows IME.
 - **Font pass (S) [G-092].** Compare font sizes and weights with Bulwark by view on the hidden desktop.
 
+## Later (PR #176 review, 2026-12-24)
+
+- TNEF attachment names should use `attOemCodepage` instead of guessing the encoding.
+- A crash between write and rename can leave a uniquely named `.tmp` file that nothing removes for callers without stale-file cleanup.
+- Rotating a picture for EXIF orientation can briefly double memory use outside the decode limits.
+- `zone_to_local` mixes bundled rules with the OS rules, which can be stale for Vancouver, Edmonton and Winnipeg.
+- Linux now links three versions of zbus.
+- M2 can show “You replied” for a scheduled reply or one still in Undo, only shows it on the open message, may match a forward with In-Reply-To and repeats the query after a miss.
+- E2 lets the caret enter a covered slot of a merged cell.
+- M1 puts Cc and Bcc hints after the To field in Tab order.
+- M3 also marks earlier unread messages in Trash or Junk as read.
+- The B5 test checks only the source text.
+- Alt+L and Alt+R are untested on macOS, where Option can change the character.
+- B2 refuses the whole save when the calendar owner can't be identified.
+- B4 drops the length hint when the server gives a reason.
+- B8 keeps every X- property, including large X-MS-CARDPICTURE blobs.
+- B6 rescues only `require` lines above the metadata.
+- B7 returns an empty body when the first line alone is too long. No workflow runs `tools/test_upstream_watch.py`.
+
 ## Flaky test: Servo drag selection on macOS (2026-12-21)
 
 - `ui::webview::servo::tests::the_shell_runs_in_servo` sometimes fails on the macOS runner at "a drag selects
   the text", with nothing selected after 30 seconds of repeated drags (Servo runs 50682293896, 50680094729 and
   50684758465, whose re-run passed). Run 50606348070 failed in the same test at another assertion. The retry
-  added in 8388f2b3 is not enough. The cause is unknown: a slow runner, or a drag that is really lost. The
-  release runs this test too; there, re-run the failed job on the same tag.
+  added in 8388f2b3 was not enough. #176 waits for the message to receive the press and each held move
+  of a single drag, and uses the paragraph for the hit area. Watch the next hosted runs for recurrence.
+  The release runs this test too; there, re-run the failed job on the same tag.
 
 ## Owner todos (2026-12-21)
 
-- **Light mode for one message, from the message window.** In the dark theme, a button in the reader (and
-  in a message opened in its own window) shows the open message in light mode, without mdmail's dark
-  conversion, and back. Settings › Reading already has "Always show emails in light mode"
-  (`emailAlwaysLightMode`, `page()` in `src/main.rs`); the owner wants both, so keep that setting and make
-  sure it is easy to find. Suggested: the button works on the open message only and is not saved, as Outlook's
-  "turn the lights on" does; with the setting on, the button shows the dark version instead. Ask before
-  building whether it should be remembered (per message or per sender).
+- **Light mode for one message (#176).** The palette button (Alt+L) in the dark reader and on HTML
+  conversation cards reverses the Reading preference until the next open. The full-width reader uses
+  the same controls. There is no separate received-message window in this build.
 
 ## Owner todos (2026-12-20)
 
 - **Pasted Excel tables: what is left.** Column widths and cell looks are kept since 0.21.0. Still to do:
-  - Merged cells that really span. The places a merge covers get no look, so Excel's "Merge & Center" title
-    row shows one coloured cell and then blank ones with mdmail's own frame.
-  - Clear formatting leaves a cell's look; there is no way to remove one. Plain text in a dark cell reads well in
-    the dark editor but is sent black on dark.
+  - Done (#176): the rich editor and sent HTML span merged cells. Clear formatting removes the cell look.
   - Not yet tried with real copies: a hidden Excel column (widths may move one column over), and whether
     Outlook takes a cell's style width (20 px narrower) over its `width` attribute.
-- **Avatars: what is left** (kept pictures and remembered sources since 0.21.0, #166). Not tried in the
-  running app with a live account. Records changed in the last 3 s before quitting are not saved (a final save
-  on close would do). A brand logo's certificate end is an `Instant`, which does not advance while Linux is
-  suspended (store a `SystemTime`).
+- **Avatars (#176).** Quit saves the latest records, and brand certificates expire by wall time even
+  after suspend. Still to try in the running app with a live account.
 
 ## Owner todos (2026-12-18)
 
@@ -479,10 +476,8 @@ Reviewers' notes left for later under the owner's bar (realistic problems were f
 
 Low or unlikely findings from the Neon and Opus reviews of #157 and #158 that did not block a merge.
 
-- **Tables from Excel (#157):** a one-row or one-column table copied inside mdmail pastes back as lines; one
-  row from Google Sheets pastes as lines; a partial table row copied in Firefox becomes a table; a range of two
-  rows and two columns or more with one filled cell stays a mostly empty table; an all-empty Excel range pastes
-  a picture. No test for one filled cell of many, or for reopening a one-row draft.
+- **Tables from Excel (#157, #176):** one row from Google Sheets may still paste as lines and a
+  partial table row copied in Firefox becomes a table. A sparse grid with one filled cell stays a grid.
 - **Servo scrollbars (#158):** a box inside a message that scrolls by itself (`overflow:auto`) shows no bar,
   and can move by up to 12 px when the page is fitted again; holding the button on the track moves one page
   only; the wheel in a conversation on a scaled display uses device pixels; a message opened after one with a
@@ -498,25 +493,12 @@ Low or unlikely findings from the Neon and Opus reviews of #157 and #158 that di
 The 13 bugs found by that comparison are fixed (branch `fx-upstream-bugs`). An `.ics` time ending in `Z` was never
 one: Stalwart 1.2.4 and 1.3.1 read it as UTC (`live_ics_utc_z_import`). What is left:
 
-- **Left over from the reviews of those fixes (S each):** a shared mailbox whose account name is not an address
-  still counts as nobody's, so a reply there can go to the mailbox (`shared_mailbox_email`,
-  `src/ui/window/composing.rs`; the calendar asks `Principal/get`). Forward of mail that came in from one of the
-  user's own addresses goes out from that address (Reply no longer does). When `Principal/get` fails, a meeting in
-  a shared calendar is organised by the user without a word, and guests may get no invitation. Two servers with the
-  same short account id could give the wrong shared address. Any refusal of a signature field reads "too long".
-- **An answer from a conversation card that is still loading** (`rx.cards.then`, `src/ui/window/thread_web.rs`)
-  opens even when the user has started something else meanwhile; `load_and_answer` has the checks it lacks.
-- **Bulwark 1.24 plugin sections (found in the review of #162, S):** a filter save in mdmail drops a `require`
-  above the metadata and the section's `# END` line, so Bulwark no longer knows the section and the server may
-  refuse the script (`parse`, `external_blocks`, `src/sieve.rs`). Traced on our side only.
-- **Small leftovers from the Neon review of #162 (traced only, S each):** `skip_if` (`src/sieve.rs`) does not skip
-  a `text:` string in an `if` test, so a hand-written rule with a brace inside one is cut in two on a save
-  (Bulwark 1.24 has the same); `vacation_include_of` reads an `include` line inside the auto-reply's own text
-  where no include block comes first; `post()` in `tools/upstream_watch.py` can cut a long issue inside a code
-  block, which then shows the hidden marker.
-- **Ideas from the same releases, picked by the owner (2026-12-20):** "Did you mean gmail.com?" for a misspelt
-  mail domain; "You replied on ..." above an answered message; drag a message out as `.eml` (may need `winit`
-  0.31, see `docs/CRATES-PLAN.md`); a reply marks the conversation's earlier unread mail read.
+- **Left over from the reviews of those fixes (S each):** Shared reply address resolved via Principal/get (#176).
+  Forward of mail that came in from one of the
+  user's own addresses goes out from that address (Reply no longer does).
+- **Ideas from the same releases, picked by the owner (2026-12-20):** Done (#176): a suggestion for a misspelt
+  mail domain, a link to the reply and marking earlier unread mail read on reply. Still open: drag a message out as `.eml` (may need `winit`
+  0.31, see `docs/CRATES-PLAN.md`).
 - **Calendar ideas, for later with the other Bulwark items (owner, 2026-12-20):** show and edit event categories;
   a mark on private events; "this event is in the past, guests are not notified"; new task from a right-click on
   a day. The 68 others are in [docs/MISSING-FEATURES-2026-12.md](docs/MISSING-FEATURES-2026-12.md).
@@ -531,13 +513,10 @@ rounds changed nearby code, so recheck before fixing.
   and `a_waiting_open_never_opens_unwanted_or_half_made` fail now and then on Windows.
 - **CI:** the shared local CI queue can hand one worktree another's results when two sessions submit the
   identical command; add a unique flag (such as `--no-fail-fast`) until the launcher keys jobs by worktree.
-- **vCard:** the app's vCard import and export drop custom `X-` properties (`src/vcard.rs`). A partial
-  birthday is lost on edit (#140).
 - **Reader (#139, #140):** Space on the quoted-text button scrolls the page in conversation mode (the shell's
   key handler should leave SUMMARY/BUTTON alone); the quote-fold CSS is on every page (harmless). Files-area
   HTML risky-link text; F6/Delete guard over the preview; CSV "0 rows" note.
-- **Composer tables (#143):** in the text editor a table with merged cells now sends filler cells; `pad_tables`
-  builds rows × columns with colspan up to 64; a caption or ragged row can make `pad_tables` skip a grid. In
+- **Composer tables (#143, #176):** a caption before a ragged grid passes the import test. In
   the plain text editor a reopened draft's HTML signature never swaps on a From change (predates #143).
 - **Colour emoji (#146):** a COLRv1 glyph with a huge transform may make vello flatten slowly (unverified);
   colour fonts add glyph cache entries per text colour and alpha; emoji above about 445 px fall back to one

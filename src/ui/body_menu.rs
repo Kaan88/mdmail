@@ -208,15 +208,17 @@ pub fn link_host(u: &str) -> Option<String> {
     reqwest::Url::parse(u).ok()?.host_str().map(|h| h.trim_matches(['[', ']']).to_string())
 }
 
-/// Second-level labels under which a country's names are registered (`example.co.uk`).
-const SECOND_LEVEL: [&str; 12] = ["co", "com", "net", "org", "gov", "ac", "edu", "or", "ne", "go", "gob", "nic"];
-
-/// How many labels at a host's right end make the name someone registered: two
-/// (`example.ru`), or three under a country's second level (`example.co.uk`, `example.com.au`).
-/// Without the public suffix list this is the common case, never fewer than two labels.
+/// Keep the full registered name, including tenants of private suffixes.
 pub fn registrable_labels(labels: &[&str]) -> usize {
+    let host = labels.join(".").to_ascii_lowercase();
     let n = labels.len();
-    if n >= 3 && labels[n - 1].len() == 2 && SECOND_LEVEL.contains(&labels[n - 2]) { 3 } else { n.min(2) }
+    let registered = psl::domain_str(&host).map_or(n, |d| d.split('.').count());
+    // Keep the original warnings below country namespaces such as co.fr
+    // even where the PSL treats the second label as a registrant.
+    const SECOND_LEVEL: [&str; 12] = ["co", "com", "net", "org", "gov", "ac", "edu", "or", "ne", "go", "gob", "nic"];
+    if n >= 3 && labels[n - 1].len() == 2 && SECOND_LEVEL.contains(&labels[n - 2]) {
+        registered.max(3)
+    } else { registered }
 }
 
 /// A host for a row's hint: its right end, where the name that was registered is (the left end
@@ -606,14 +608,12 @@ pub fn decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let reader = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string());
     let (w, h) = reader()?.into_dimensions().map_err(|e| e.to_string())?;
     if !pixels_ok(w, h) { return Err(format!("the picture is too large to copy ({w} x {h})")); }
-    let mut r = reader()?;
     let mut lim = image::Limits::default();
     lim.max_image_width = Some(w);
     lim.max_image_height = Some(h);
     // the decoded picture (up to 16 bytes a pixel) and slack; the RGBA copy is made after
     lim.max_alloc = Some((w as u64) * (h as u64) * 16 + 16 * 1024 * 1024);
-    r.limits(lim);
-    let img = r.decode().map_err(|e| e.to_string())?;
+    let img = crate::picture::decode(bytes, lim).map_err(|e| e.to_string())?;
     let img = img.into_rgba8();
     Ok((img.width(), img.height(), img.into_raw()))
 }
@@ -776,6 +776,28 @@ mod tests {
 
     /// A huge picture is refused by its header, before anything is decoded.
     #[test]
+    fn phone_jpegs_are_upright() {
+        // Red on the left, blue on the right. Compare the first pixel as well
+        // as the dimensions to tell opposite rotations apart.
+        let image = image::RgbImage::from_fn(32, 16, |x, _| {
+            image::Rgb(if x < 16 { [u8::MAX, 0, 0] } else { [0, 0, u8::MAX] })
+        });
+        let mut jpeg = vec![];
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&image).unwrap();
+        for (tag, size, red) in [(1, (32, 16), true), (3, (32, 16), false),
+                                 (6, (16, 32), true), (8, (16, 32), false)] {
+            // APP1, little-endian TIFF with a single orientation SHORT.
+            let mut bytes = jpeg[..2].to_vec();
+            bytes.extend_from_slice(b"\xff\xe1\x00\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0");
+            bytes.extend([tag, 0, 0, 0, 0, 0, 0, 0]);
+            bytes.extend_from_slice(&jpeg[2..]);
+            let (w, h, rgba) = decode_rgba(&bytes).unwrap();
+            assert_eq!((w, h), size, "orientation {tag}");
+            assert_eq!(rgba[0] > rgba[2], red, "orientation {tag}");
+        }
+    }
+
+    #[test]
     fn a_picture_too_large_to_copy_is_refused_before_decoding() {
         assert!(pixels_ok(4000, 4000) && !pixels_ok(4001, 4000) && !pixels_ok(12_000, 12_000) && !pixels_ok(0, 10));
         // a PNG header claiming 12000 x 12000 grey (a few bytes of file)
@@ -852,6 +874,12 @@ mod tests {
 
     /// The host hint keeps the registered name at the right end; an international name shows in
     /// its ASCII form.
+    #[test]
+    fn hint_keeps_the_tenant_of_a_shared_host() {
+        assert_eq!(host_hint("mail.me.duckdns.org", 10), "…me.duckdns.org");
+        assert_eq!(host_hint("www.x.bel.tr", 6), "…x.bel.tr");
+    }
+
     #[test]
     fn the_host_hint_shows_the_registered_name() {
         let h = host_hint("www.paypal.com.secure-login-verify.example.ru", 32);

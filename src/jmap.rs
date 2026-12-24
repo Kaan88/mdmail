@@ -1712,12 +1712,35 @@ impl Client {
         Ok(m["mailboxIds"].as_object().map(|o| o.iter().filter(|(_, v)| **v == true).map(|(k, _)| k.clone()).collect()))
     }
 
+    /// Do not issue a Mailbox/get just to decorate the reader.
+    pub(crate) fn cached_sent_folder(&self) -> Option<String> {
+        self.roles.lock().ok()?.as_ref()?.1.get("sent").cloned()
+    }
+
+    /// One bounded request, no message bodies. Header filters match substrings,
+    /// so the reader verifies the parsed ids before offering a link.
+    pub(crate) fn possible_replies(&self, sent: &str, original: &str) -> R<Vec<Value>> {
+        let result = self.call(json!([
+            ["Email/query", {"accountId": self.account, "limit": 10, "filter": {
+                "operator": "AND", "conditions": [{"inMailbox":sent,"notKeyword":"$draft"},
+                {"operator":"OR","conditions":[{"header":["In-Reply-To", original]}, {"header":["References", original]}]}]
+            }}, "query"],
+            ["Email/get", {"accountId": self.account, "#ids":{"resultOf":"query","name":"Email/query","path":"/ids"},
+                "properties":["id","mailboxIds","keywords","sentAt","inReplyTo","references"]}, "replies"]
+        ]))?;
+        Ok(result.get(1).and_then(|r| r[1]["list"].as_array()).cloned().unwrap_or_default())
+    }
+
     pub fn thread_emails(&self, email_id: &str) -> R<Vec<Value>> {
+        let mut properties = email_list_properties();
+        if let Some(fields) = properties.as_array_mut() {
+            fields.extend([json!("inReplyTo"), json!("references")]);
+        }
         let r = self.call(json!([
             ["Email/get", {"accountId": self.account, "ids": [email_id], "properties": ["threadId"]}, "a"],
             ["Thread/get", {"accountId": self.account, "#ids": {"resultOf": "a", "name": "Email/get", "path": "/list/*/threadId"}}, "b"],
             ["Email/get", {"accountId": self.account, "#ids": {"resultOf": "b", "name": "Thread/get", "path": "/list/*/emailIds"},
-                "properties": email_list_properties()}, "c"]
+                "properties": properties}, "c"]
         ]))?;
         let mut emails = r[2][1]["list"].as_array().cloned().unwrap_or_default();
         for m in &mut emails { self.annotate_sender(m, false); }
@@ -3365,11 +3388,13 @@ impl Client {
         if resp.status() == 401 { return Err(self.reject()); }
         if !resp.status().is_success() { return Err(format!("Push failed ({})", resp.status())); }
         if !on_event(PushEvent::Open) { return Ok(()); }
-        let reader = std::io::BufReader::new(resp);
+        let mut reader = std::io::BufReader::new(resp);
         let mut parser = SseParser::default();
-        for line in std::io::BufRead::lines(reader) {
-            let line = line.map_err(e)?;
-            if let Some(ev) = parser.line(&line) {
+        let mut line = String::new();
+        while read_push_line(&mut reader, &mut line).map_err(e)? {
+            let event = parser.line(&line);
+            if parser.oversized { return Err("Push event too large.".into()); }
+            if let Some(ev) = event {
                 if let Ok(path) = std::env::var("MDMAIL_JMAP_TRACE") {
                     let what = match &ev { PushEvent::State(v) => format!("state {}", v["changed"]), PushEvent::Ping => "ping".into(), e => format!("{e:?}") };
                     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -3965,6 +3990,37 @@ pub(crate) const MARK_READ_ON_REPLY: &str = "markReadOnReply";
 
 pub(crate) fn mark_read_on_reply() -> bool { crate::settings::bool_pref(MARK_READ_ON_REPLY, true) }
 
+fn earlier_unread(mail: &[Value], parent: &str, boxes: Option<&[Value]>) -> Vec<String> {
+    let received = |m: &Value| chrono::DateTime::parse_from_rfc3339(m["receivedAt"].as_str()?).ok();
+    let Some(original) = mail.iter().find(|m| m["id"] == parent) else { return vec![] };
+    let Some(thread) = original["threadId"].as_str().filter(|s| !s.is_empty()) else { return vec![] };
+    let Some(end) = received(original) else { return vec![] };
+    mail.iter().filter_map(|m| {
+        let id = m["id"].as_str()?;
+        let flags = m["keywords"].as_object()?;
+        if id.is_empty() || id == parent || m["threadId"] != thread || received(m)? >= end
+            || flags.contains_key("$draft") || flags.contains_key("$seen") { return None; }
+        if let Some(boxes) = boxes {
+            let folders = m["mailboxIds"].as_object()?;
+            if folders.is_empty() || !folders.iter().all(|(id, present)| present == true && boxes.iter()
+                .any(|b| b["id"] == id.as_str() && b["myRights"]["maySetSeen"] == true)) { return None; }
+        }
+        Some(id.to_owned())
+    }).collect()
+}
+
+impl Client {
+    /// Keep the mailbox membership for unread counts, even for thread
+    /// members outside the loaded list. Never reflect a refused write.
+    pub(crate) fn read_earlier(&self, parent: &str, boxes: Option<&[Value]>) -> R<Vec<Value>> {
+        let mail = self.thread_emails(parent)?;
+        let mut accepted: std::collections::HashSet<_> = earlier_unread(&mail, parent, boxes).into_iter().collect();
+        let updates: Vec<_> = accepted.iter().map(|id| (id.clone(), json!({"keywords/$seen":true}))).collect();
+        for (id, _) in self.email_set_report(&updates, &[]) { accepted.remove(&id); }
+        Ok(mail.into_iter().filter(|m| m["id"].as_str().is_some_and(|id| accepted.remove(id))).collect())
+    }
+}
+
 /// The patch a sent reply or forward makes on the message it answers: `$answered` or
 /// `$forwarded`, and `$seen` with `read` (Bulwark markEmailKeyword: one Email/set).
 pub(crate) fn answered_patch(forwarding: bool, read: bool) -> Value {
@@ -4381,14 +4437,31 @@ pub enum PushEvent {
     Other(String, Value),
 }
 
+// JMAP sends state tokens and alerts, not mail bodies. One MiB leaves ample
+// room for many accounts, even when a peer never terminates a line or event.
+const PUSH_LIMIT: usize = 1024 * 1024;
+
+fn read_push_line(reader: &mut impl std::io::BufRead, line: &mut String) -> std::io::Result<bool> {
+    use std::io::{BufRead, Read};
+    line.clear();
+    let n = reader.take(PUSH_LIMIT as u64 + 1).read_line(line)?;
+    if n > PUSH_LIMIT {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Push line too large."));
+    }
+    if line.ends_with('\n') { line.pop(); }
+    Ok(n != 0)
+}
+
 /// Line-by-line text/event-stream parser (WHATWG server-sent events; RFC 8620 §7.3).
 #[derive(Default)]
-pub struct SseParser { event: String, data: String }
+pub struct SseParser { event: String, data: String, bytes: usize, oversized: bool }
 
 impl SseParser {
     pub fn line(&mut self, line: &str) -> Option<PushEvent> {
         let line = line.strip_suffix('\r').unwrap_or(line);
         if line.is_empty() {
+            self.bytes = 0;
+            if std::mem::take(&mut self.oversized) { return None; }
             let (event, data) = (std::mem::take(&mut self.event), std::mem::take(&mut self.data));
             if event.is_empty() && data.is_empty() { return None; }
             let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
@@ -4398,6 +4471,13 @@ impl SseParser {
                 "" if v["@type"] == "StateChange" => PushEvent::State(v),
                 _ => PushEvent::Other(if event.is_empty() { "message".into() } else { event }, v),
             });
+        }
+        self.bytes = self.bytes.saturating_add(line.len()).saturating_add(1);
+        if self.bytes > PUSH_LIMIT {
+            self.oversized = true;
+            self.data.clear();
+            self.event.clear();
+            return None;
         }
         if line.starts_with(':') { return None; }
         let (field, value) = match line.split_once(':') {
@@ -4478,10 +4558,9 @@ fn list_query_and_changes_use_the_same_collapse_sort_and_filter() {
 
 /// Percent-encode a URI template value (RFC 6570 level 1, as RFC 8620 §6.2 asks).
 pub fn pct(s: &str) -> String {
-    s.bytes().map(|b| match b {
-        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
-        _ => format!("%{b:02X}"),
-    }).collect()
+    const ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-').remove(b'_').remove(b'.').remove(b'~');
+    percent_encoding::utf8_percent_encode(s, ESCAPE).to_string()
 }
 
 /// A keyword as RFC 8621 §4.1.1 allows it: 1-255 of %x21-7E without `( ) { ] % * " \`.
@@ -4537,6 +4616,27 @@ pub const BODY_PROPERTIES: [&str; 9] = ["partId", "blobId", "size", "name", "typ
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+
+    #[test]
+    fn reply_reads_only_earlier_unread_in_the_same_thread() {
+        let row = |id: &str, time: &str| json!({"threadId":"t","id":id,"receivedAt":time,"keywords":{}});
+        let old = |id| row(id, "2026-12-01T01:00:00Z");
+        let mut mail = vec![old("early"), row("parent","2026-12-01T02:00:00Z"), old("draft"),
+            old("seen"), old("other"), row("later","2026-12-01T02:00:01Z"),
+            row("tie","2026-12-01T02:00:00Z"), row("unknown","")];
+        mail[2]["keywords"]["$draft"] = json!(true);
+        mail[3]["keywords"]["$seen"] = json!(true);
+        mail[4]["threadId"] = json!("other");
+        assert_eq!(earlier_unread(&mail, "parent", None), ["early"]);
+        assert!(earlier_unread(&mail, "missing", None).is_empty());
+        let boxes = [json!({"id":"a","myRights":{"maySetSeen":true}})];
+        assert!(earlier_unread(&mail, "parent", Some(&boxes)).is_empty());
+        mail[0]["mailboxIds"] = json!({"a":true});
+        assert_eq!(earlier_unread(&mail, "parent", Some(&boxes)), ["early"]);
+        mail[0]["mailboxIds"]["b"] = json!(true);
+        assert!(earlier_unread(&mail, "parent", Some(&boxes)).is_empty());
+    }
 
     fn composition_reply(method: &str, tag: &Value) -> Option<Value> {
         if tag == "state" && matches!(method, "Email/get" | "EmailSubmission/get") {
@@ -6568,6 +6668,28 @@ mod tests {
     }
 
     #[test]
+    fn push_refuses_oversized_events_and_recovers_at_blank_line() {
+        let mut p = SseParser::default();
+        p.line("event: state");
+        let chunk = format!("data: {}", "a".repeat(64 * 1024));
+        for _ in 0..64 {
+            assert!(p.line(&chunk).is_none());
+            assert!(p.data.len() <= 1024 * 1024);
+        }
+        assert!(p.line("").is_none());
+        p.line("event: ping");
+        assert_eq!(p.line(""), Some(PushEvent::Ping));
+    }
+
+    #[test]
+    fn push_bounds_an_unterminated_line_before_buffering_it() {
+        let mut input = std::io::BufReader::new(std::io::repeat(b'x'));
+        let mut line = String::new();
+        assert!(read_push_line(&mut input, &mut line).is_err());
+        assert_eq!(line.len(), PUSH_LIMIT + 1);
+    }
+
+    #[test]
     fn sse_parser_events() {
         let mut p = SseParser::default();
         let mut out = vec![];
@@ -6771,4 +6893,17 @@ fn a_reply_marks_its_original_answered_and_read_unless_turned_off() {
     assert!(crate::settings::default_bool(MARK_READ_ON_REPLY));
     crate::settings::set_pref(MARK_READ_ON_REPLY, json!(false));
     assert!(!mark_read_on_reply());
+}
+
+#[test]
+fn reply_lookup_combines_a_bounded_sent_query_and_header_projection() {
+    let client = Client::fake("https://reply.test", "account", &[], |calls| {
+        assert_eq!(calls.as_array().unwrap().len(), 2);
+        assert_eq!(calls[0][1]["filter"]["conditions"][0]["inMailbox"], "sent");
+        assert_eq!(calls[0][1]["limit"], 10);
+        assert_eq!(calls[1][1]["#ids"]["resultOf"], "query");
+        assert!(!calls[1][1]["properties"].as_array().unwrap().iter().any(|v| v == "bodyValues"));
+        Ok(vec![json!(["Email/query",{"ids":["r"]},"query"]), json!(["Email/get",{"list":[{"id":"r"}]},"replies"])])
+    });
+    assert_eq!(client.possible_replies("sent", "source").unwrap()[0]["id"], "r");
 }

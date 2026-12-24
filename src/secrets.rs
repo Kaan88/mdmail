@@ -318,21 +318,25 @@ mod os {
 mod os {
     use super::ReadError;
     use std::collections::HashMap;
-    use zbus::{blocking::{Connection, Proxy}, zvariant::OwnedObjectPath};
+    use zbus::{Connection, Proxy, OwnedObjectPath};
 
     fn listed(service: &str, user: &str) -> zbus::Result<bool> {
-        let conn = Connection::session()?;
+        zbus::block_on(lookup(service, user))
+    }
+
+    async fn lookup(service: &str, user: &str) -> zbus::Result<bool> {
+        let conn = Connection::session().await?;
         let dest = "org.freedesktop.secrets";
-        let proxy = Proxy::new(&conn, dest, "/org/freedesktop/secrets", "org.freedesktop.Secret.Service")?;
+        let proxy = Proxy::new(&conn, dest, "/org/freedesktop/secrets", "org.freedesktop.Secret.Service").await?;
         let mut attributes = HashMap::from([("service", service), ("username", user), ("target", "default")]);
-        let (unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) = proxy.call("SearchItems", &(attributes.clone(),))?;
+        let (unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) = proxy.call("SearchItems", &(attributes.clone(),)).await?;
         if !unlocked.is_empty() || !locked.is_empty() { return Ok(true); }
         // Older keyring entries lacked the target attribute and were stored in the default collection.
-        let collection: OwnedObjectPath = proxy.call("ReadAlias", &("default",))?;
+        let collection: OwnedObjectPath = proxy.call("ReadAlias", &("default",)).await?;
         if collection.as_str() == "/" { return Ok(false); }
-        let collection = Proxy::new(&conn, dest, collection, "org.freedesktop.Secret.Collection")?;
+        let collection = Proxy::new(&conn, dest, collection, "org.freedesktop.Secret.Collection").await?;
         attributes.remove("target");
-        let items: Vec<OwnedObjectPath> = collection.call("SearchItems", &(attributes,))?;
+        let items: Vec<OwnedObjectPath> = collection.call("SearchItems", &(attributes,)).await?;
         Ok(!items.is_empty())
     }
 

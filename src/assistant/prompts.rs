@@ -385,7 +385,7 @@ When you write an email or a reply for the user, put only the email text (no sub
 
     #[test]
     fn the_now_line() {
-        let istanbul: chrono_tz::Tz = "Europe/Istanbul".parse().unwrap();
+        let istanbul: crate::zone::Tz = "Europe/Istanbul".parse().unwrap();
         let t = istanbul.with_ymd_and_hms(2026, 11, 25, 14, 5, 0).unwrap();
         assert_eq!(now_line_at(&t, "Europe/Istanbul"), "Now: Wednesday 25 November 2026 at 14:05 (Europe/Istanbul).");
         let t = chrono::Utc.with_ymd_and_hms(2027, 3, 1, 9, 0, 0).unwrap();

@@ -1007,6 +1007,7 @@ impl Shell {
                 if let Some(CPart::Field(f)) = k.last_focus { k.blur(f); }
                 k.last_focus = comp_focus;
             }
+            k.known_domains = self.comp.known_domains.clone();
             composer::draw(p, &self.col, &m, body_rect, k, &look)
         } else {
             None

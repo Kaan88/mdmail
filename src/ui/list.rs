@@ -63,6 +63,8 @@ pub const HEAD: &str = "\u{0}head:";
 
 pub struct MessageList {
     pub rows: Vec<Mail>,
+    // Row identities change at layout, never on hover, scrolling or a read flag.
+    motion_ids: u64,
     sections: Sections,
     groups: Vec<Group>,
     /// Each row's index in `sections`.
@@ -123,6 +125,7 @@ impl MessageList {
     pub fn new(row_h: f32, head_h: f32) -> MessageList {
         MessageList {
             rows: Vec::new(),
+            motion_ids: Self::identity(&[]),
             sections: Sections::new(0.0, row_h),
             groups: Vec::new(),
             entry_of_row: Vec::new(),
@@ -370,6 +373,15 @@ impl MessageList {
 
     pub fn set_row_scale(&mut self, scale: f32) { self.row_scale = scale.max(1.0); }
 
+    fn identity(rows: &[Mail]) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        for r in rows { r.list_key().hash(&mut h); }
+        h.finish()
+    }
+
+    pub(super) fn motion_ids(&self) -> u64 { self.motion_ids }
+
     /// Groups `rows` under their headings and lays them out (the scroll is kept as a number).
     fn layout(&mut self, rows: Vec<Mail>) {
         let scroll = self.sections.scroll;
@@ -385,6 +397,7 @@ impl MessageList {
         }
         // every row is one height (the density's): measured as such, so nothing moves later
         for &e in &self.entry_of_row { self.sections.set_height(e, self.row_h); }
+        self.motion_ids = Self::identity(&rows);
         self.rows = rows;
         self.gap_px.clear();
         self.apply_gaps();

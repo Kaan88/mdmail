@@ -182,12 +182,7 @@ fn discover_checked(base: &str, account: &str, local: bool, check: &dyn Fn() -> 
     own_doc.as_ref().and_then(|d| meta_from(d, base, true)).ok_or_else(|| "This server does not offer OAuth sign-in.".into())
 }
 
-fn urlencode(s: &str) -> String {
-    s.bytes().map(|b| match b {
-        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
-        _ => format!("%{b:02X}"),
-    }).collect()
-}
+use crate::jmap::pct as urlencode;
 
 fn random(n: usize) -> String {
     let mut buf = vec![0u8; n];

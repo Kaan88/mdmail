@@ -140,11 +140,7 @@ fn read_file(p: &Path) -> Option<Saved> { parse(&std::fs::read_to_string(p).ok()
 
 /// Written next to the file and renamed over it, so a crash never leaves half a file.
 fn write_file(p: &Path, s: &Saved) {
-    if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
-    let tmp = p.with_extension("json.tmp");
-    if std::fs::write(&tmp, to_json(s)).is_ok() && std::fs::rename(&tmp, p).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let _ = crate::settings::write_text(p, &to_json(s));
 }
 
 #[cfg(test)]
@@ -284,9 +280,10 @@ mod tests {
         let s = saved(30, 40, 1200.0, 800.0);
         write_file(&p, &s);
         assert_eq!(read_file(&p), Some(s.clone()));
-        assert!(!dir.join("window.json.tmp").exists());
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
         write_file(&p, &Saved { maximized: true, ..s });
         assert!(read_file(&p).unwrap().maximized);
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
         std::fs::write(&p, "{ truncated").unwrap();
         assert_eq!(read_file(&p), None); // corrupt
         let _ = std::fs::remove_dir_all(&dir);

@@ -109,10 +109,11 @@ pub fn domain_of(addr: &str) -> Option<String> {
     (d.contains('.') && !d.starts_with('.') && !d.contains(char::is_whitespace) && !d.contains(['<', '>', '@'])).then_some(d)
 }
 
-/// DMARC relaxed alignment: the same domain or a parent/child of it.
+/// Keep the parent/child check and never cross a registration boundary.
 pub fn aligned(from_domain: &str, candidate: Option<&str>) -> bool {
     let Some(o) = candidate.and_then(|c| domain_of(&format!("@{c}"))) else { return false };
-    o == from_domain || o.ends_with(&format!(".{from_domain}")) || from_domain.ends_with(&format!(".{o}"))
+    o == from_domain || ((o.ends_with(&format!(".{from_domain}")) || from_domain.ends_with(&format!(".{o}")))
+        && psl::domain_str(from_domain).is_some_and(|root| psl::domain_str(&o) == Some(root)))
 }
 
 /// A DKIM pass whose signing domain (header.d) aligns with `from_domain`.
@@ -340,7 +341,8 @@ pub fn same_server(id: &str, server_host: &str) -> bool {
     let host = server_host.trim().trim_end_matches('.').to_ascii_lowercase();
     if id.is_empty() || host.is_empty() { return false; }
     id == host || (id.contains('.') && host.contains('.') && crate::avatars::valid_domain(&id)
-        && crate::avatars::root_domain(&id) == crate::avatars::root_domain(&host))
+        && crate::avatars::valid_domain(&host) && host.parse::<std::net::IpAddr>().is_err()
+        && psl::domain_str(&id).is_some_and(|root| psl::domain_str(&host) == Some(root)))
 }
 
 /// The worst DMARC result there is (fail, then permerror and temperror, then none, then pass).
@@ -887,6 +889,16 @@ mod tests {
         assert!(t.present && !t.trusted && t.results.is_empty());
         // a message without any results
         assert_eq!(assess_list(&hs(&[("Received", IN)]), &org(HOST)), Trust::default());
+    }
+
+    #[test]
+    fn shared_suffixes_do_not_prove_identity() {
+        assert!(!same_server("evil.duckdns.org", "mail.me.duckdns.org"));
+        assert!(same_server("me.duckdns.org", "mail.me.duckdns.org"));
+        assert!(!aligned("me.duckdns.org", Some("duckdns.org")));
+        assert!(!aligned("com.pl", Some("firm.com.pl")));
+        assert!(aligned("firm.com.pl", Some("mx.firm.com.pl")));
+        assert!(!aligned("a.firm.com.pl", Some("b.firm.com.pl")));
     }
 
     #[test]

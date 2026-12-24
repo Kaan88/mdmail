@@ -39,13 +39,11 @@ use std::rc::Rc;
 use std::time::Instant;
 
 fn inline_thumbnail(bytes: &[u8]) -> Option<crate::ui_types::Raster> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(64 * 1024 * 1024);
-    reader.limits(limits);
-    let bitmap = reader.decode().ok()?.thumbnail(256, 160).to_rgba8();
+    let bitmap = crate::picture::decode(bytes, limits).ok()?.thumbnail(256, 160).to_rgba8();
     Some(Arc::new(bitmap))
 }
 
@@ -237,6 +235,7 @@ pub struct Sent {
     pub after: Option<AfterSend>,
     /// Foreign original (shared account or other login) to mark `$answered` / `$forwarded`.
     pub foreign_answered: Option<ForeignAnswered>,
+    earlier: Option<EarlierRead>,
 }
 
 /// Foreign original (shared account, or another login's unified row) to mark `$answered` or
@@ -313,6 +312,7 @@ impl ForeignAnswered {
 /// happen to the answered message then (`AfterSend`, `ForeignAnswered`) runs now too.
 pub(super) fn learn_style(s: &Sent) {
     enqueue_style_learning(s);
+    read_earlier_on_reply(s);
     if let Some(fa) = &s.foreign_answered { fa.run(); }
     if let Some(after) = &s.after { after.run(); }
 }
@@ -324,6 +324,7 @@ pub(super) fn learn_style(s: &Sent) {
 /// awaited by [`drain_filing`].
 pub(super) fn learn_style_on_exit(s: &Sent) {
     enqueue_style_learning(s);
+    read_earlier_on_reply(s);
     if let Some(fa) = &s.foreign_answered { fa.run(); }
     let Some(after) = &s.after else { return };
     if let (Some(c), Some(sent)) = (&after.client, after.sent.as_deref()) {
@@ -338,6 +339,74 @@ pub(super) fn learn_style_on_exit(s: &Sent) {
         }
     }
     after.run();
+}
+
+#[derive(Clone)]
+struct EarlierRead {
+    session: Arc<jmap::Client>,
+    owner: Arc<jmap::Client>,
+    row: String,
+}
+
+fn should_read_earlier(forwarding: bool, at: Option<i64>) -> bool {
+    !forwarding && at.is_none() && jmap::mark_read_on_reply()
+}
+
+// Run only on the committed-send path, after the Undo window. Account-qualified
+// rows must use the original account and check each affected folder's rights.
+fn read_earlier_on_reply(s: &Sent) {
+    let Some(EarlierRead { session, owner, row }) = s.earlier.clone() else { return };
+    if !jmap::mark_read_on_reply() || owner.account_read_only(&owner.account) == Some(true) { return; }
+    let guard = FilingGuard::enter();
+    let parent = row.clone();
+    crate::writeq::other(crate::writeq::global(), &owner, move |client| {
+        let boxes = if crate::shared_mail::is_shared(&parent) {
+            crate::shared_mail::account_writable(client, &client.account)?;
+            Some(match crate::unified::row_boxes(&parent) {
+                Some(boxes) => boxes,
+                None => crate::unified::mailboxes_of(client, &client.account)?,
+            })
+        } else { None };
+        client.read_earlier(crate::unified::real_id(&parent), boxes.as_deref())
+    }, move |result| {
+        let _guard = guard;
+        let Ok(messages) = result else { return };
+        if messages.is_empty() { return; }
+        post::hop(move |sh, cx| {
+            if sh.apply_earlier_reads(&session, &row, &messages) {
+                sh.folders_changed(cx);
+                cx.request_redraw_all();
+            }
+        });
+    });
+}
+
+impl Shell {
+    /// Reflect this batch without submitting another write. Keep foreign ids
+    /// qualified, even if the user has since left the unified view.
+    fn apply_earlier_reads(&mut self, session: &Arc<jmap::Client>, parent: &str, messages: &[Value]) -> bool {
+        if !self.is_live(session) { return false; }
+        let mut changed = false;
+        for message in messages {
+            let Some(raw) = message["id"].as_str() else { continue };
+            let id = if crate::unified::parse_row(parent).is_some() {
+                crate::unified::same_source(parent, raw)
+            } else {
+                let qualified = crate::unified::row_id(session.login_key(), None, raw);
+                if mail::has_email(&qualified) || self.reader.conv.as_ref().is_some_and(|c| c.index_of(&qualified).is_some()) {
+                    qualified
+                } else { raw.to_owned() }
+            };
+            if mail::seen_pending(&id) { continue; }
+            let (_, revert) = self.mark_read_row(&id, Some(message));
+            mail::settle(&revert, true);
+            if let Some(conv) = self.reader.conv.as_mut() {
+                if let Some(i) = conv.index_of(&id) { conv.mark_read(i); }
+            }
+            changed = true;
+        }
+        changed
+    }
 }
 
 fn enqueue_style_learning(s: &Sent) {
@@ -481,6 +550,7 @@ pub struct CompState {
     writing_pop: Option<Popover>,
     /// The suggestions' sources (contacts, groups, recent recipients) of this session.
     pub rcpt: Option<Rc<Sources>>,
+    pub known_domains: Option<std::sync::Arc<std::collections::HashSet<String>>>,
     template_request: u64,
     /// Template images being uploaded (their cids), so a retry does not start a second upload.
     template_uploads: Vec<String>,
@@ -823,15 +893,15 @@ impl Shell {
         }
     }
 
-    /// Owner email of the shared mailbox holding row `id`, if it is a shared account whose JMAP
-    /// account name is an address (Bulwark #2194).
+    /// Prefer a resolved principal for a bare account name. Never query on the UI thread.
     pub(super) fn shared_mailbox_email(&self, id: &str) -> Option<String> {
-        let (_, account, _) = crate::shared_mail::folder_ref(id)?;
-        let name = crate::shared_mail::names().into_iter()
-            .find(|a| a.id == account).map(|a| a.name)
-            .or_else(|| self.row_client(id).and_then(|c| c.session_snapshot()["accounts"][account]["name"].as_str().map(str::to_owned)))?;
-        let trimmed = name.trim();
-        trimmed.contains('@').then(|| trimmed.to_string())
+        let (login, account, _) = crate::shared_mail::folder_ref(id)?;
+        crate::shared_mail::owner_address(login, account)
+            .or_else(|| {
+                let session = self.row_client(id)?.session_snapshot();
+                let name = session["accounts"][account]["name"].as_str()?.trim();
+                name.contains('@').then(|| name.to_owned())
+            })
     }
 
     /// `switch`: a message of another signed-in login (the unified view) is answered from that
@@ -1358,12 +1428,20 @@ impl Shell {
         match &self.session {
             Session::Live { client, .. } => {
                 let c = client.clone();
+                let mut own = crate::own_addresses();
                 std::thread::spawn(move || {
                     let src = crate::chips::fetch_sources(&c);
+                    for login in crate::oauth::descriptors().unwrap_or_default() {
+                        own.extend(crate::other_addresses::for_login(&login.key));
+                        own.push(login.user);
+                        own.push(login.principal);
+                    }
+                    let domains = src.known_domains(&own);
                     post::hop(move |sh, _| {
                         if !sh.is_live(&c) { return; }
                         let src = Rc::new(src);
                         sh.cal_sources_arrived(&src);
+                        sh.comp.known_domains = Some(domains);
                         sh.comp.rcpt = Some(src);
                     });
                 });
@@ -1371,6 +1449,7 @@ impl Shell {
             Session::Demo { .. } => {
                 let mut sources = demo::recipients();
                 sources.cache_contact_spellings();
+                self.comp.known_domains = Some(sources.known_domains(&crate::own_addresses()));
                 self.comp.rcpt = Some(Rc::new(sources));
             }
             _ => {}
@@ -2178,6 +2257,13 @@ impl Shell {
                 k.armed = Some((f, i as usize));
                 k.chip_address = k.armed;
             },
+            CPart::FixDomain(f, i, domain) => {
+                if let Some(k) = self.composer.as_mut() {
+                    k.fix_domain(f, i as usize, domain);
+                    self.focus.focus(Fid::Comp(CPart::Field(f)));
+                    cx.request_redraw_all();
+                }
+            }
             CPart::ChipX(f, i) => if let Some(k) = self.composer.as_mut() { k.remove_chip(f, i as usize); },
             CPart::SuggPopup => {}
             CPart::Sugg(i) => if let Some(k) = self.composer.as_mut() {
@@ -3022,6 +3108,7 @@ impl Shell {
             style,
             names,
             after,
+            earlier: None,
             foreign_answered: None,
         };
         let gen = crate::autosave::begin();
@@ -3035,6 +3122,15 @@ impl Shell {
                     .and_then(|m| m["mailboxIds"].as_object().map(|o| o.iter().filter(|(_, v)| **v == true).map(|(k, _)| k.clone()).collect()));
                 snap.foreign_answered = self.row_client(row_id)
                     .and_then(|target| ForeignAnswered::plan(client, target, row_id, o.forwarding, mboxes));
+            }
+        }
+        if should_read_earlier(o.forwarding, at) {
+            if let Session::Live { client } = &self.session {
+                if let Some(parent) = &o.answering {
+                    snap.earlier = Some(EarlierRead { session: client.clone(), owner: client.clone(), row: parent.clone() });
+                } else if let Some(fa) = &snap.foreign_answered {
+                    snap.earlier = Some(EarlierRead { session: client.clone(), owner: fa.client.clone(), row: fa.row_id.clone() });
+                }
             }
         }
         let pending = PendingSend { gen, seq, outgoing: o, delay, at, snap, review: None, resending: false, key };
@@ -3699,6 +3795,7 @@ impl Shell {
         drain_filing(Duration::from_secs(5));
         if wait_for_learning { crate::smart_compose::drain_learning(Duration::from_secs(2)); }
         crate::device_sync::flush(std::time::Duration::from_secs(2));
+        crate::avatars::flush_on_exit();
         cx.exit();
     }
 
@@ -3879,6 +3976,7 @@ impl Shell {
             if let Some(CPart::Field(f)) = k.last_focus { k.blur(f); }
             k.last_focus = now;
         }
+        k.known_domains = self.comp.known_domains.clone();
         composer::draw(p, &cols, &m, area, k, &look)
     }
 
@@ -4600,6 +4698,57 @@ mod after_send_tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn review_earlier_read_requires_an_unscheduled_reply_and_the_preference() {
+        let _prefs = settings::CacheScope::new();
+        for on in [true, false] {
+            settings::set_pref(jmap::MARK_READ_ON_REPLY, json!(on));
+            assert_eq!(should_read_earlier(false, None), on);
+            assert!(!should_read_earlier(false, Some(42)));
+            assert!(!should_read_earlier(true, None));
+            assert!(!should_read_earlier(true, Some(42)));
+        }
+    }
+
+    #[test]
+    fn review_earlier_reads_update_the_list_and_count_only_for_accepted_ids() {
+        let _prefs = settings::CacheScope::new();
+        let item = |id, at| json!({"id":id, "threadId":"t", "receivedAt":at, "mailboxIds":{"in":true}, "keywords":{}});
+        let rows = vec![item("old", "2026-12-01T00:00:00Z"), item("refused", "2026-12-01T01:00:00Z"),
+            item("parent", "2026-12-02T00:00:00Z"), item("newer", "2026-12-03T00:00:00Z")];
+        let mut thread = rows.clone();
+        // Counts include older messages beyond the loaded part of the list.
+        thread.push(item("unloaded", "2026-11-30T20:00:00Z"));
+        let client = Arc::new(jmap::Client::fake("https://earlier.test", "a", &[], move |calls| {
+            match calls[0][0].as_str() {
+                Some("Email/get") => Ok(vec![json!(["Email/get",{},"a"]), json!(["Thread/get",{},"b"]),
+                    json!(["Email/get",{"list":thread},"c"])]),
+                Some("Email/set") => {
+                    let patches = &calls[0][1]["update"];
+                    assert_eq!(patches.as_object().unwrap().len(), 3);
+                    assert!(patches["old"]["keywords/$seen"] == true && patches["refused"]["keywords/$seen"] == true);
+                    Ok(vec![json!(["Email/set",{"updated":{"old":null, "unloaded":null},"notUpdated":{"refused":{"type":"forbidden"}}},calls[0][2]])])
+                }
+                _ => panic!("unexpected call"),
+            }
+        }));
+        let mut sh = Shell::new(true);
+        sh.session = Session::Live { client: client.clone() };
+        mail::install_mailboxes("a", "test", vec![json!({"id":"in", "totalEmails":5, "unreadEmails":5})]);
+        mail::set_rows_for_test(false, rows);
+        sh.mlist.rows = mail::list_rows();
+        assert_eq!(sh.mlist.rows.iter().filter(|r| r.unread).count(), 4);
+        let messages = client.read_earlier("parent", None).unwrap();
+        let stale = Arc::new(jmap::Client::fake("https://other.test", "a", &[], |_| panic!("unexpected call")));
+        assert!(!sh.apply_earlier_reads(&stale, "parent", &messages));
+        assert_eq!(mail::mailboxes()[0]["unreadEmails"], 5);
+        assert!(sh.apply_earlier_reads(&client, "parent", &messages));
+        assert!(!sh.mlist.rows.iter().find(|r| r.id == "old").unwrap().unread);
+        assert!(sh.mlist.rows.iter().filter(|r| r.id != "old").all(|r| r.unread));
+        assert!(mail::email("old").unwrap()["keywords"]["$seen"] == true);
+        assert_eq!(mail::mailboxes()[0]["unreadEmails"], 3);
+    }
+
     /// Bulwark 1.22.2: File in folder files the reply too and moves the original; Archive after
     /// replying archives the original only while it is in the Inbox, and never with File in.
     #[test]
@@ -4694,6 +4843,7 @@ mod after_send_tests {
             style_login: String::new(),
             names: Default::default(),
             after: Some(after),
+            earlier: None,
             foreign_answered: None,
         };
 
@@ -4838,6 +4988,7 @@ mod after_send_tests {
             read_receipt: false, request_dsn: false, recovered_html: false, recovered_keywords: Vec::new(),
             file_in: None, disable_warnings: Vec::new(), state: compose::snapshot(), style: None,
             style_login: String::new(), names: Default::default(), after: None,
+            earlier: None,
             foreign_answered: ForeignAnswered::plan(&active, team_client, &shared_row, false, Some(vec!["mb-in".into()])),
         };
         learn_style(&sent);
@@ -4853,4 +5004,44 @@ mod after_send_tests {
         assert_eq!(shell.shared_mailbox_email(&row_with_email).as_deref(), Some("team@example.test"));
         assert_eq!(shell.shared_mailbox_email("plain-id"), None);
     }
+    #[test]
+    fn backlog_shared_reply_uses_the_principal_for_a_bare_name() {
+        let client = jmap::Client::fake("https://share.test", "me", &["urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:principals"], |calls| {
+            let body = match calls[0][0].as_str().unwrap() {
+                "Mailbox/get" => json!({"list":[{"id":"in","role":"inbox"}]}),
+                "Principal/get" => json!({"list":[{"id":"team","email":"team@example.test"}]}),
+                _ => panic!("unexpected request"),
+            };
+            Ok(vec![json!([calls[0][0],body,calls[0][2]])])
+        });
+        let mut session = client.session_snapshot();
+        session["accounts"] = json!({"team":{"name":"team","accountCapabilities":{"urn:ietf:params:jmap:mail":{}}}});
+        client.set_live_session(session);
+        let mut shell = Shell::new(true);
+        let login = client.login_key().to_owned();
+        let row = crate::unified::row_id(&login, Some("team"), "m");
+        let accounts = crate::shared_mail::fetch(&client, false).unwrap();
+        assert_eq!(accounts.len(), 1);
+        crate::shared_mail::install(client.state_key(), login, accounts);
+        shell.session = Session::Live { client: Arc::new(client) };
+        assert!(shell.shared_mailbox_email(&row).as_deref() == Some("team@example.test"));
+        crate::shared_mail::clear();
+    }
+
+    #[test]
+    fn backlog_shared_owner_respects_the_rows_login() {
+        let client = jmap::Client::fake("https://here.test", "me", &[], |_| panic!("unexpected request"));
+        let mut session = client.session_snapshot();
+        session["accounts"] = json!({"team":{"name":"here@example.test"}});
+        client.set_live_session(session);
+        let mut shell = Shell::new(true);
+        let row = crate::unified::row_id(client.login_key(), Some("team"), "m");
+        shell.session = Session::Live { client: Arc::new(client) };
+        crate::shared_mail::install("elsewhere".into(), "other-login".into(), vec![crate::shared_mail::Account {
+            id:"team".into(), name:"other@example.test".into(), boxes:vec![], error:None, email:None,
+        }]);
+        assert!(shell.shared_mailbox_email(&row).as_deref() == Some("here@example.test"));
+        crate::shared_mail::clear();
+    }
+
 }

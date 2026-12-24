@@ -249,6 +249,16 @@ fn shown_host(text: &str) -> Option<String> {
     (named && site).then_some(host)
 }
 
+#[test]
+fn review_short_country_domains_allow_their_own_subdomains() {
+    for (text, url) in [("dhl.de", "https://www.dhl.de/x"), ("web.de", "https://click.web.de/x"),
+        ("ing.nl", "https://www.ing.nl"), ("gmx.de", "https://news.gmx.de/"), ("sbb.ch", "https://m.sbb.ch/")] {
+        assert!(link_warning(url, text).is_none());
+    }
+    assert!(link_warning("https://one.co.fr/", "two.co.fr").is_some());
+    assert!(link_warning("https://one.duckdns.org/", "two.duckdns.org").is_some());
+}
+
 #[cfg(test)]
 #[test]
 fn deceptive_links_are_asked_about() {
@@ -260,6 +270,8 @@ fn deceptive_links_are_asked_about() {
     // the same registered name (another subdomain) is fine
     assert_eq!(w("https://click.mail.paypal.com/x?y", "www.paypal.com"), None);
     assert_eq!(w("https://shop.example.co.uk/", "example.co.uk"), None);
+    assert!(w("https://one.co.fr/", "two.co.fr").is_some());
+    assert!(w("https://one.duckdns.org/", "two.duckdns.org").is_some());
     // a user name, look-alike letters
     assert_eq!(w("https://www.paypal.com@evil.example/", "Sign in"), Some("evil.example".into()));
     assert_eq!(w("https://xn--pypal-4ve.com/", "PayPal"), Some("xn--pypal-4ve.com".into()));

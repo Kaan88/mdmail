@@ -314,21 +314,11 @@ pub fn base32(data: &[u8]) -> String {
     out
 }
 
-fn pct(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
-}
+use crate::jmap::pct;
 
 fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
-    use sha1::{Digest, Sha1};
-    let mut k = [0u8; 64];
-    if key.len() > 64 { k[..20].copy_from_slice(&Sha1::digest(key)); } else { k[..key.len()].copy_from_slice(key); }
-    let mut inner = Sha1::new();
-    inner.update(k.map(|b| b ^ 0x36));
-    inner.update(msg);
-    let mut outer = Sha1::new();
-    outer.update(k.map(|b| b ^ 0x5c));
-    outer.update(inner.finalize());
-    outer.finalize().into()
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
+    ring::hmac::sign(&key, msg).as_ref().try_into().expect("SHA-1 tag length")
 }
 
 /// The 6-digit code of RFC 6238 (SHA-1, 30 s) for `unix` seconds.
@@ -1605,6 +1595,15 @@ mod tests {
         assert!(check_new_password("short", "short").is_err());
         assert!(check_new_password("long-enough", "different1").is_err());
         assert!(check_new_password("long-enough", "long-enough").is_ok());
+    }
+
+    #[test]
+    fn url_components_keep_only_unreserved_bytes() {
+        let value = "a-Z_0.~ !*'()/+%?ş";
+        let encoded = "a-Z_0.~%20%21%2A%27%28%29%2F%2B%25%3F%C5%9F";
+        assert_eq!(pct(value), encoded);
+        assert_eq!(crate::jmap::pct(value), encoded);
+        assert!(crate::mail_apps::config_url("https://example.test", value).ends_with(encoded));
     }
 
     #[test]

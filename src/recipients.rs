@@ -10,6 +10,8 @@
 //!
 //! The pure parts live here; `chips.rs` wires them to the composer's recipient fields.
 
+pub(crate) mod domains;
+
 /// One recipient: an address, or a contact group carrying a snapshot of its members.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Recipient {
@@ -349,9 +351,19 @@ pub fn default_suggestion_index(input: &str, s: &[Suggestion]) -> i32 {
 
 /// 0 when a word of one of the texts starts with `query`, 1 when one only contains it, -1 when none.
 pub fn match_rank(query: &str, texts: &[&str]) -> i32 {
+    rank_folded(&search_key(query), texts)
+}
+
+fn search_key(text: &str) -> String {
+    let folded = crate::files_view::fold(text);
+    if folded.contains('ı') { folded.replace('ı', "i") } else { folded }
+}
+
+fn rank_folded(query: &str, texts: &[&str]) -> i32 {
+    if query.is_empty() { return -1; }
     let mut rank = -1;
     for t in texts {
-        let lower = t.to_lowercase();
+        let lower = search_key(t);
         let mut from = 0;
         while let Some(off) = lower[from..].find(query) {
             let at = from + off;
@@ -380,6 +392,13 @@ pub struct Sources {
 }
 
 impl Sources {
+    pub(crate) fn known_domains(&self, own: &[String]) -> std::sync::Arc<std::collections::HashSet<String>> {
+        let addresses = self.contacts.iter().chain(&self.recent).map(|(_, email)| email)
+            .chain(self.groups.iter().flat_map(|(_, _, group)| group.iter().map(|m| &m.email)))
+            .chain(own);
+        std::sync::Arc::new(addresses.filter_map(|a| a.rsplit_once('@').map(|(_, d)| d.to_ascii_lowercase())).collect())
+    }
+
     pub(crate) fn cache_contact_spellings(&mut self) {
         let mut names = crate::rte::spell::Names::new();
         for display in self.contacts.iter().map(|(name, _)| name).chain(&self.contacts_without_email) {
@@ -392,22 +411,22 @@ impl Sources {
 /// Bulwark getAutocomplete: groups and contacts, then recent recipients not already
 /// suggested; stable-sorted by rank (word start before substring); cleaned names; 10 at most.
 pub fn suggest(query: &str, src: &Sources) -> Vec<Suggestion> {
-    let q = query.trim().to_lowercase();
+    let q = search_key(query.trim());
     if q.is_empty() { return vec![]; }
     let mut hits: Vec<(i32, Suggestion)> = vec![];
     for (id, name, members) in &src.groups {
-        let r = match_rank(&q, &[name]);
+        let r = rank_folded(&q, &[name]);
         if r >= 0 && !members.is_empty() { hits.push((r, Suggestion { name: name.clone(), email: String::new(), group: Some((id.clone(), members.len())) })); }
     }
     for (name, email) in &src.contacts {
-        let r = match_rank(&q, &[name, email]);
+        let r = rank_folded(&q, &[name, email]);
         if r >= 0 { hits.push((r, Suggestion { name: name.clone(), email: email.clone(), group: None })); }
     }
     let mut seen: std::collections::HashSet<String> = hits.iter().map(|h| h.1.email.to_lowercase()).collect();
     for (name, email) in &src.recent {
         let k = email.to_lowercase();
         if seen.contains(&k) { continue; }
-        let r = match_rank(&q, &[&k, name]);
+        let r = rank_folded(&q, &[&k, name]);
         if r >= 0 { seen.insert(k); hits.push((r, Suggestion { name: name.clone(), email: email.clone(), group: None })); }
     }
     hits.sort_by_key(|h| h.0);
@@ -512,6 +531,15 @@ mod tests {
         assert_eq!(v[2].name, "Doe, J");
         assert_eq!(v[3].name, "C");
         assert_eq!(inv, vec!["junk".to_string()]);
+    }
+
+    #[test]
+    fn recipient_search_folds_accents_and_turkish_i() {
+        assert_eq!(match_rank("sumeyye", &["Sümeyye"]), 0);
+        assert_eq!(match_rank("istanbul", &["İstanbul"]), 0);
+        assert_eq!(match_rank("ısIK", &["Işık"]), 0);
+        assert_eq!(match_rank("meyye", &["Sümeyye"]), 1);
+        assert_eq!(match_rank("ü", &["Umut"]), 0);
     }
 
     #[test]

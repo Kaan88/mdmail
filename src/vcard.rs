@@ -848,6 +848,22 @@ fn build(props: Vec<(String, String, String)>, rep: &mut ParseReport) -> Option<
                     if !has_scheme { s["user"] = json!(val); }
                     if let Some(l) = &label { s["label"] = json!(l); }
                     push(&mut card, "onlineServices", "s", clean(s));
+                } else if p.starts_with("X-") && p.len() > 2 && p != "X-ABLABEL" && safe_token(p).is_some() {
+                    // Keep unmodelled extensions as JSContact vCardProps, including repeated names.
+                    let mut fields = Map::new();
+                    if let Some(group) = safe_token(&g) { fields.insert("group".into(), json!(group)); }
+                    for (key, value) in &params {
+                        if safe_token(key).is_some() && !matches!(key.as_str(), "VALUE" | "GROUP" | "X-ABLABEL")
+                            && !(qp && key == "ENCODING") {
+                            fields.insert(key.to_ascii_lowercase(), value.clone());
+                        }
+                    }
+                    let kind = pstr(&params, "VALUE").and_then(safe_token).unwrap_or("text").to_ascii_lowercase();
+                    let value = if kind == "text" { val } else { decoded };
+                    let props = card.entry("vCardProps".to_string()).or_insert_with(|| json!([]));
+                    if let Some(list) = props.as_array_mut().filter(|a| a.len() < MAX_ENTRIES) {
+                        list.push(json!([p.to_ascii_lowercase(), fields, kind, value]));
+                    }
                 }
             }
         }
@@ -1221,6 +1237,29 @@ fn one(c: &Value) -> String {
             let Some(arr) = vp.as_array() else { continue };
             if arr.len() < 4 { continue; }
             let Some(name) = arr[0].as_str() else { continue };
+            if name.get(..2).is_some_and(|s| s.eq_ignore_ascii_case("x-")) && name.len() > 2 {
+                let Some(name) = safe_token(name) else { continue };
+                let Some(value) = arr[3].as_str() else { continue };
+                let Some(kind) = arr[2].as_str().and_then(safe_token) else { continue };
+                let mut prefix = String::new();
+                let mut p = vec![];
+                let text = kind.eq_ignore_ascii_case("text");
+                if !text { p.push(format!("VALUE={kind}")); }
+                for (key, v) in arr[1].as_object().into_iter().flatten() {
+                    let Some(key) = safe_token(key) else { continue };
+                    let Some(v) = v.as_str() else { continue };
+                    if key.eq_ignore_ascii_case("group") {
+                        if let Some(group) = safe_token(v) { prefix = format!("{group}."); }
+                    } else if !key.eq_ignore_ascii_case("value") {
+                        let escaped = encode_param(&v.replace('\r', ""));
+                        p.push(format!("{}=\"{escaped}\"", key.to_ascii_uppercase()));
+                    }
+                }
+                let v = value.replace('\r', "");
+                let v = if text { encode_value(&v) } else { v.replace('\n', "") };
+                l.push(format!("{prefix}{}{}:{v}", name.to_ascii_uppercase(), params_str(&p)));
+                continue;
+            }
             if !name.eq_ignore_ascii_case("tz") { continue; }
             let Some(val) = arr[3].as_str().filter(|s| !s.is_empty()) else { continue };
             let params_obj = arr[1].as_object();
@@ -1275,6 +1314,29 @@ pub fn detect_duplicates(existing: &[Value], incoming: &[Value]) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn custom_text_survives_import_export_and_reimport() {
+        let v = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Example\r\nitem7.X-LEVEL;X-CODE=\"a:b\":a\\,b\r\nX-LEVEL:two\r\nBDAY:--0229\r\nEND:VCARD\r\n";
+        let card = parse(v);
+        let props = &card[0]["vCardProps"];
+        assert_eq!(props.as_array().map(Vec::len), Some(2));
+        assert_eq!(props[0][1]["group"], "item7");
+        assert_eq!(props[0][1]["x-code"], "a:b");
+        assert_eq!(props[0][3], "a,b");
+        let out = generate(&card);
+        assert!(out.contains("BDAY:--0229"));
+        assert!(parse(&out)[0]["vCardProps"] == *props);
+    }
+
+    #[test]
+    fn custom_property_cannot_inject_another_field() {
+        let out = generate(&[json!({"name":{"full":"A"},"vCardProps":[
+            ["x-test",{"x-note":"a\r\nNOTE:p"},"text","a\r\nNOTE:q"],
+            ["x-bad\r\nNOTE:r",{},"text","b"] ]})]);
+        assert!(!out.contains("\nNOTE:") && !out.contains("\rNOTE:"));
+        assert!(out.contains("X-TEST"));
+    }
+
     #[test]
     fn pr68_r5_4_bare_impp_and_regular_url_round_trip_in_their_fields() {
         let parsed = super::parse(concat!(

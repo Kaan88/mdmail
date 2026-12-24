@@ -1135,6 +1135,17 @@ fn pr65_17_early_clicks_open_the_sender_and_300_ms_enables_delete() {
         if ms < 300 {
             assert!(test.has_row(DELIA), "{ms} ms: Delete was still arming");
             assert_eq!(test.state("shell")["reader_id"], DELIA, "{ms} ms: the sender opens normally");
+            // The next sample takes a whole-window screenshot, including the reader's
+            // async WebView2 preview. Finish this open before starting the next clock.
+            // The click and its immediate assertions above must not wait for the page.
+            wait_until(Duration::from_secs(15), "reader ready before the next hover", || {
+                let r = test.state("reader");
+                let web = &r["web"];
+                assert_eq!(r["id"], DELIA);
+                (r["shown"] == "ready" && web["starting"].is_null()
+                    && (r["html"] == false || (web["waiting"] == false && web["seq"] == web["revealed"])))
+                    .then_some(())
+            });
         } else {
             assert!(!test.has_row(DELIA), "Delete is armed at 300 ms");
         }

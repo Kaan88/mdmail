@@ -254,3 +254,22 @@ fn the_reset_question_names_what_happens_and_keeps_both_buttons() {
     assert!(text.contains("Other devices can receive the defaults"), "{text}");
     assert_eq!((yes, Ask::SettingsReset.cancel_label()), ("Reset", "Cancel"));
 }
+
+#[test]
+fn every_conversation_answer_uses_the_guarded_loader() {
+    // A second continuation in card_loaded bypasses focus, selection and composer guards.
+    let source = include_str!("thread_web.rs");
+    let handler = source.split_once("fn card_answer_id(").unwrap().1.split_once("\n    }").unwrap().0;
+    assert!(!source.contains("rx.cards.then"));
+    assert!(handler.contains("self.load_and_answer(cx, kind,"));
+    assert!(!handler.contains("self.compose_answer("));
+}
+
+#[test]
+fn the_drop_caption_and_highlight_check_folder_membership() {
+    let code = include_str!("folder_menu.rs");
+    for method in ["fn folded_mail_drop_label(", "fn drop_lit("] {
+        let body = code.split_once(method).unwrap().1.split_once("\n    }").unwrap().0;
+        assert!(body.contains("can_move_to_folder("));
+    }
+}

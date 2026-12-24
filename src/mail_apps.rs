@@ -91,10 +91,7 @@ pub fn parse(xml: &str, address: &str) -> Option<MailApps> {
 }
 
 pub fn config_url(base: &str, address: &str) -> String {
-    let enc: String = address.bytes().map(|b| match b {
-        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
-        _ => format!("%{b:02X}"),
-    }).collect();
+    let enc = crate::jmap::pct(address);
     format!("{}/.well-known/autoconfig/mail/config-v1.1.xml?emailaddress={enc}", base.trim_end_matches('/'))
 }
 

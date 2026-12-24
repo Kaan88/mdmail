@@ -13,38 +13,69 @@ enum Tok {
     Text(String),
 }
 
+/// Decode just once for display. A bounded scan also keeps a run of stray
+/// ampersands linear. Unknown names stay exactly as written.
 pub fn decode_entities(s: &str) -> String {
-    if !s.contains('&') { return s.to_string(); }
+    if !s.contains('&') { return s.to_owned(); }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(p) = rest.find('&') {
-        out.push_str(&rest[..p]);
-        let after = &rest[p + 1..];
-        let end = after.find(';').filter(|&e| e <= 10);
-        let decoded = end.and_then(|e| {
-            let name = &after[..e];
-            let c = if let Some(num) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
-                u32::from_str_radix(num, 16).ok().and_then(char::from_u32)
-            } else if let Some(num) = name.strip_prefix('#') {
-                num.parse::<u32>().ok().and_then(char::from_u32)
-            } else {
-                Some(match name {
-                    "amp" => '&', "lt" => '<', "gt" => '>', "quot" => '"', "apos" => '\'', "nbsp" => '\u{a0}',
-                    "mdash" => '—', "ndash" => '–', "hellip" => '…', "copy" => '©', "reg" => '®', "trade" => '™',
-                    "rsquo" => '’', "lsquo" => '‘', "ldquo" => '“', "rdquo" => '”', "euro" => '€', "bull" => '•',
-                    "middot" => '·', "laquo" => '«', "raquo" => '»', "times" => '×', "deg" => '°', "zwnj" => '\u{200c}',
-                    _ => return None,
-                })
-            };
-            c.map(|c| (c, e))
-        });
-        match decoded {
-            Some((c, e)) => { out.push(c); rest = &after[e + 1..]; }
-            None => { out.push('&'); rest = after; }
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let end = rest.bytes().take(34).position(|b| b == b';');
+        if let Some(e) = end.filter(|&e| !rest[1..e].contains('&')) {
+            mail_parser::decoders::html::add_html_token(&mut out, &rest.as_bytes()[..=e], false);
+            rest = &rest[e + 1..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
         }
     }
     out.push_str(rest);
     out
+}
+
+/// First byte past a tag, ignoring '>' inside attribute values.
+pub(crate) fn past_tag(h: &str, start: usize) -> usize {
+    let mut quote = None;
+    for (i, b) in h[start + 1..].bytes().enumerate() {
+        match (quote, b) {
+            (None, b'"' | b'\'') => quote = Some(b),
+            (Some(q), _) if q == b => quote = None,
+            (None, b'>') => return start + i + 2,
+            _ => {}
+        }
+    }
+    h.len()
+}
+
+/// Return the body opener or the position after </head>. A body tag in
+/// script text, CSS, an attribute or a comment isn't a boundary.
+pub(crate) fn past_head(h: &str, mut at: usize) -> usize {
+    while let Some(i) = h[at..].find('<').map(|n| n + at) {
+        let tag = &h[i..];
+        if tag.starts_with("<!--") {
+            at = tag.find("-->").map_or(h.len(), |n| i + n + 3);
+            continue;
+        }
+        let name = tag[1..].split(|c: char| c.is_ascii_whitespace() || c == '>').next().unwrap_or("");
+        if name.eq_ignore_ascii_case("body") { return i; }
+        at = past_tag(h, i);
+        if name.eq_ignore_ascii_case("/head") { return at; }
+        if ["script", "style", "title", "xml", "noscript", "template"].iter().any(|t| t.eq_ignore_ascii_case(name)) {
+            let Some(close) = raw_close(h, at, name) else { return h.len() };
+            at = past_tag(h, close);
+        }
+    }
+    h.len()
+}
+
+fn raw_close(h: &str, at: usize, name: &str) -> Option<usize> {
+    h[at..].match_indices("</").map(|(i, _)| at + i).find(|&i| {
+        let end = i + 2 + name.len();
+        h.get(i + 2..end).is_some_and(|s| s.eq_ignore_ascii_case(name))
+            && h.as_bytes().get(end).is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+    })
 }
 
 fn tokenize(h: &str) -> Vec<Tok> { tokenize_with_raw_tags(h, false) }
@@ -101,16 +132,13 @@ fn tokenize_html(h: &str, preserve_raw_tags: bool, scan_head: bool) -> Vec<Tok> 
             // raw text elements
             if (matches!(name.as_str(), "style" | "script" | "title" | "xml") || (name == "head" && !scan_head))
                 && !self_close {
-                let close = format!("</{name}");
-                let lower = h[i.min(b.len())..].to_ascii_lowercase();
-                match lower.find(&close) {
-                    Some(e) => {
-                        if name == "style" && preserve_raw_tags { raw_style = Some(i..i + e); }
-                        i += e;
-                        i = h[i..].find('>').map(|x| i + x + 1).unwrap_or(b.len());
-                    }
-                    None => i = b.len(),
-                }
+                i = i.min(h.len());
+                if name == "head" {
+                    i = past_head(h, i);
+                } else if let Some(close) = raw_close(h, i, &name) {
+                    if name == "style" && preserve_raw_tags { raw_style = Some(i..close); }
+                    i = past_tag(h, close);
+                } else { i = h.len(); }
                 if !preserve_raw_tags { continue; }
             }
             out.push(Tok::Open { name, attrs, self_close, span: start..(j + 1).min(h.len()), raw_style });
@@ -618,8 +646,10 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
                                 let (cols, rows) = (span("colspan"), span("rowspan"));
                                 let mut col = b.next_col;
                                 while b.spanned.contains(&(t.1, col)) { col += 1; }
-                                for r in 1..rows as i32 {
-                                    for c in col..col + cols { b.spanned.insert((t.1 + r, c)); }
+                                if (col + cols) <= MAX_GRID_CELLS && b.spanned.len() < MAX_GRID_CELLS as usize {
+                                    for r in 1..rows as i32 {
+                                        for c in col..col + cols { b.spanned.insert((t.1 + r, c)); }
+                                    }
                                 }
                                 b.next_col = col + cols;
                                 t.2 = col as i32 + 1;
@@ -639,6 +669,7 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
                                     }
                                 }
                                 let mut blk = Block::new(Kind::Cell { table: t.0, row: t.1 as u32, col, header: n == "th", width: 0, look });
+                                if cols > 1 || rows > 1 { blk.merge = Some((cols as u8, rows as u8)); }
                                 blk.align = align.unwrap_or_default();
                                 b.cur = Some(blk);
                             }
@@ -762,14 +793,22 @@ fn pad_tables(blocks: &mut Vec<Block>) {
         while i < blocks.len() && blocks[i].kind.table() == Some(t) {
             if let Kind::Cell { row, col, .. } = blocks[i].kind {
                 rows = rows.max(row + 1);
-                cols = cols.max(col + 1);
+                cols = cols.max(col + blocks[i].merge.map_or(1, |(w, _)| u32::from(w)));
             }
             i += 1;
         }
-        if rows as usize * cols as usize != i - s {
+        // One very wide row in a tall table must not amplify a few KB of
+        // clipboard HTML into millions of empty Blocks. Retain its text in order.
+        let slots = rows.saturating_mul(cols);
+        if slots > MAX_GRID_CELLS && slots as usize != i - s {
+            for cell in &mut blocks[s..i] {
+                cell.kind = Kind::Para;
+                cell.merge = None;
+            }
+        } else if slots as usize != i - s {
             let d = Doc { blocks: blocks[s..i].to_vec() };
             let r = 0..d.blocks.len();
-            let grid = d.table_grid(&r);
+            let grid = d.grid_with_dims(&r, rows, cols);
             let mut cells = Vec::with_capacity(rows as usize * cols as usize);
             for (ri, row) in grid.into_iter().enumerate() {
                 for (ci, mut c) in row.into_iter().enumerate() {
@@ -795,6 +834,8 @@ pub fn import_text(text: &str) -> Vec<Block> {
 
 /// The most columns or rows one HTML table cell spans.
 const MAX_SPAN: u32 = 64;
+/// Ten times the TSV limit for formatted spreadsheets with merged headings.
+const MAX_GRID_CELLS: u32 = 100_000;
 
 /// The most cells a tab-separated paste becomes; a bigger one stays text.
 const MAX_TSV_CELLS: usize = 10_000;
@@ -1037,15 +1078,25 @@ fn export_with_whitespace(doc: &Doc, exact_whitespace: bool) -> String {
                     }
                     h.push_str("</colgroup>");
                 }
+                let owners = doc.merge_owners(&r, cols);
                 let empty_cell = Block::new(Kind::cell(0, 0, 0, false));
                 for (ri, row) in grid.iter().enumerate() {
                     h.push_str("<tr>");
                     for (ci, cell) in row.iter().enumerate() {
+                        let index = r.start + ri * cols as usize + ci;
                         let c = cell.unwrap_or(&empty_cell);
+                        let mut span = String::new();
+                        if let Some(&owner) = owners.get(&index) {
+                            if index != owner { continue; }
+                            if let Some((w, h)) = c.merge {
+                                if w > 1 { span.push_str(&format!(" colspan=\"{w}\"")); }
+                                if h > 1 { span.push_str(&format!(" rowspan=\"{h}\"")); }
+                            }
+                        }
                         let header = matches!(c.kind, Kind::Cell { header: true, .. });
                         let look = c.kind.cell_look();
                         let tag = if header { "th" } else { "td" };
-                        let col_w = if ri == 0 { col_widths[ci] } else { 0 };
+                        let col_w = if ri == 0 && !span.contains("colspan") { col_widths[ci] } else { 0 };
                         const CELL: &str = "border:1px solid #d4d4d8;padding:6px 10px;vertical-align:top;";
                         if look.is_none() && col_w == 0 {
                             let bg = if header { "background-color:#f4f4f5;font-weight:700;" } else { "" };
@@ -1053,12 +1104,12 @@ fn export_with_whitespace(doc: &Doc, exact_whitespace: bool) -> String {
                                 // one text-align, and the cell's text exactly (a trailing break kept),
                                 // so a saved draft reopens with the same table
                                 let inner = block_html(c, true, exact_whitespace);
-                                h.push_str(&format!("<{tag} style=\"{CELL}{bg}text-align:{}\">{inner}</{tag}>", c.align.css()));
+                                h.push_str(&format!("<{tag}{span} style=\"{CELL}{bg}text-align:{}\">{inner}</{tag}>", c.align.css()));
                             } else {
                                 // the text editor's tables are sent as before
                                 let inner = runs_html(&c.runs, false);
                                 let al = align_style(c.align);
-                                h.push_str(&format!("<{tag} style=\"{CELL}text-align:left;{bg}{al}\">{}</{tag}>", if inner.is_empty() { "<br>".into() } else { inner }));
+                                h.push_str(&format!("<{tag}{span} style=\"{CELL}text-align:left;{bg}{al}\">{}</{tag}>", if inner.is_empty() { "<br>".into() } else { inner }));
                             }
                         } else {
                             let mut style = String::new();
@@ -1101,12 +1152,12 @@ fn export_with_whitespace(doc: &Doc, exact_whitespace: bool) -> String {
                             if rich {
                                 style.push_str(&format!("text-align:{}", c.align.css()));
                                 let inner = block_html(c, true, exact_whitespace);
-                                h.push_str(&format!("<{tag}{w_attr} style=\"{style}\">{inner}</{tag}>"));
+                                h.push_str(&format!("<{tag}{span}{w_attr} style=\"{style}\">{inner}</{tag}>"));
                             } else {
                                 style.push_str("text-align:left;");
                                 style.push_str(&align_style(c.align));
                                 let inner = runs_html(&c.runs, false);
-                                h.push_str(&format!("<{tag}{w_attr} style=\"{style}\">{}</{tag}>", if inner.is_empty() { "<br>".into() } else { inner }));
+                                h.push_str(&format!("<{tag}{span}{w_attr} style=\"{style}\">{}</{tag}>", if inner.is_empty() { "<br>".into() } else { inner }));
                             }
                         }
                     }
@@ -1481,6 +1532,34 @@ mod tests {
     }
 
     #[test]
+    fn a_sparse_table_cannot_allocate_a_huge_rectangle() {
+        let first = "<td colspan=64>wide</td>".repeat(16);
+        let rest = "<tr><td>narrow</td></tr>".repeat(100);
+        let blocks = import(&format!("<table><tr>{first}</tr>{rest}</table>"));
+        assert!(blocks.len() < 200);
+        assert!(blocks.iter().all(|b| !b.kind.is_cell()));
+        assert_eq!(blocks.iter().filter(|b| b.text() == "narrow").count(), 100);
+    }
+
+    #[test]
+    fn a_caption_stays_outside_a_ragged_table() {
+        let doc = Doc { blocks: import("<table><caption>Title</caption><tr><td>A</td><td>B</td></tr><tr><td>C</td></tr></table>") };
+        assert_eq!(doc.blocks[0].text(), "Title");
+        let r = doc.table_range(1).unwrap();
+        assert_eq!(doc.table_dims(&r), (2, 2));
+        assert_eq!(r.len(), 4);
+    }
+
+    #[test]
+    fn plain_editor_retains_a_merge_when_sending_the_table() {
+        let _mode = crate::compose::RichEditorScope::for_mode(false);
+        let doc = Doc { blocks: import("<table><tr><td colspan=2>Title</td></tr><tr><td>A</td><td>B</td></tr></table>") };
+        let sent = export(&doc);
+        assert!(sent.contains("colspan=\"2\""));
+        assert_eq!(sent.matches("<td").count(), 3);
+    }
+
+    #[test]
     fn merged_cells_keep_later_values_under_their_headers() {
         let rows = |html: &str| {
             let doc = Doc { blocks: import(html) };
@@ -1580,6 +1659,32 @@ mod tests {
         assert!(matches!(b[0].kind, Kind::Cell { row: 0, col: 0, header: true, .. }));
         assert!(matches!(b[3].kind, Kind::Cell { row: 1, col: 1, .. }));
         assert_eq!(b[4].text(), "after");
+    }
+
+    #[test]
+    fn named_entities_in_mail_and_import() {
+        let h = "<p>&uuml;&ouml;&ccedil;</p>";
+        assert_eq!(reader_text(h).trim(), "üöç");
+        assert_eq!(html_text(h).trim(), "üöç");
+        assert_eq!(texts(&import(h)), ["üöç"]);
+        assert_eq!(crate::html_to_text(h), "üöç");
+        assert_eq!(decode_entities("&unknown; &amp;lt; &#x26;"), "&unknown; &lt; &");
+    }
+
+    #[test]
+    fn numeric_entity_in_plain_summary() {
+        assert_eq!(crate::html_to_text("&#8217;"), "’");
+    }
+
+    #[test]
+    fn body_implicitly_ends_head() {
+        let h = "<head><title>hidden</title><style>p{}</style><BODY class='x'><p>visible</p></body>";
+        assert_eq!(reader_text(h).trim(), "visible");
+        assert_eq!(texts(&import(h)), ["visible"]);
+        assert_eq!(crate::rte::sanitize::quoted(h), "<p>visible</p>");
+        let nested = "<head><script>let s='<body>bad';</script><body>ok";
+        assert_eq!(reader_text(nested).trim(), "ok");
+        assert_eq!(crate::rte::sanitize::quoted(nested), "ok");
     }
 
     #[test]

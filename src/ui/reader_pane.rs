@@ -585,6 +585,8 @@ pub enum Part {
     CardQuote(u16),
     CardAtt(u16, u16),
     CardImages(u16),
+    /// Invert the reading preference for this HTML body (None is the main page).
+    Lighting(Option<u16>),
     /// The "N messages in Trash" line: shows the messages the conversation leaves out.
     ConvHidden,
     /// The "•••" pill under a text body: shows or folds the quoted history.
@@ -744,6 +746,8 @@ pub enum ConvAnchor {
 
 pub struct Reader {
     pub guard: OpenGuard,
+    pub flip_light: bool,
+    pub flipped_cards: std::collections::HashSet<String>,
     pub mark: PendingMark,
     pub shown: Shown,
     pub head: Option<Head>,
@@ -831,7 +835,9 @@ pub struct Reader {
     /// The other cards' pages this frame, and the width a card's page has (a page out of view is
     /// kept at that width, so it lays out and measures as it will show).
     pub card_slots: Vec<CardSlot>,
-    pub card_page_w: f32,
+    card_column_w: f32,
+    /// The frame's light-mode preference, only relevant in a dark theme.
+    light_on_dark: Option<bool>,
     /// Tests: the page is wider than its view (the webview's measure is process-wide).
     #[cfg(test)]
     pub test_wide: bool,
@@ -881,6 +887,8 @@ impl Reader {
     pub fn new() -> Reader {
         Reader {
             guard: OpenGuard::default(),
+            flip_light: false,
+            flipped_cards: Default::default(),
             mark: PendingMark::default(),
             shown: Shown::Empty,
             head: None,
@@ -928,7 +936,8 @@ impl Reader {
             similar: false,
             page_top: 0.0,
             card_slots: Vec::new(),
-            card_page_w: 0.0,
+            card_column_w: 0.0,
+            light_on_dark: None,
             #[cfg(test)]
             test_wide: false,
             card_stills: false,
@@ -964,6 +973,8 @@ impl Reader {
     }
 
     fn reset_extras(&mut self) {
+        self.flip_light = false;
+        self.flipped_cards.clear();
         // another message: a drag of the old one ends (nothing scrolls the new one)
         self.drag_at = None;
         self.selecting = false;
@@ -1196,6 +1207,11 @@ impl Reader {
     /// Where the HTML view goes this frame (on screen, clipped to the view); None when the body
     /// is not shown in it.
     pub fn web_slot(&self) -> Option<Rect> { self.geo.web }
+
+    /// A parked page must wrap at the same width it has when visible.
+    pub fn card_page_width(&self, id: &str) -> f32 {
+        self.card_column_w + self.page_outset(self.flipped_cards.contains(id))
+    }
 
     /// Whether a point is on the HTML view's slot.
     pub fn in_web(&self, x: f32, y: f32) -> bool { self.geo.web.is_some_and(|r| r.contains(x, y)) }
@@ -1688,6 +1704,16 @@ pub enum Idle {
 /// The page's own side margin (main.rs page: messageSpacing auto/always).
 const WEB_MARGIN: f32 = 16.0;
 
+impl Reader {
+    /// Usually the page margin aligns its text with the sender. A light page
+    /// on a dark background has a visible edge, which aligns with the banner.
+    fn page_outset(&self, flipped: bool) -> f32 {
+        if self.light_on_dark.is_some_and(|always| !crate::message_dark(true, always, flipped)) {
+            0.0
+        } else { WEB_MARGIN }
+    }
+}
+
 /// The slot of a page wider than the body column. In a conversation the open message sits in a
 /// framed card (`pad` in from each side, its text a further 15 px in), and the slot stays inside
 /// that inner area so the page never crosses the border; a single message has no card and takes
@@ -1988,10 +2014,10 @@ pub fn fold_text(text: &str) -> Option<usize> {
 /// `quote_pill`, does) and a second click folds the quote again; its label follows the
 /// `details` element's `open` state through `QUOTE_FOLD_CSS`, which the reader page carries in
 /// its head (main.rs `page`, the one page both engines show), so it still needs no script.
-pub fn fold_html(html: &str) -> String {
+pub fn fold_html(html: &str) -> std::borrow::Cow<'_, str> {
     match fold_range(html) {
-        Some((a, b)) => format!("{}<details class=\"mdq-fold\" style=\"margin:10px 0\">{QUOTE_SUMMARY}{}</details>{}", &html[..a], &html[a..b], &html[b..]),
-        None => html.to_string(),
+        Some((a, b)) => format!("{}<details class=\"mdq-fold\" style=\"margin:10px 0\">{QUOTE_SUMMARY}{}</details>{}", &html[..a], &html[a..b], &html[b..]).into(),
+        None => html.into(),
     }
 }
 
@@ -2563,15 +2589,19 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
             rd.scroll.set_offset((0.0, f64::from(target)));
         }
     }
-    // the page in the body's column, as plain text is: its own margin (main.rs page) sets the text
-    // in from there, so the slot starts that much to the left
     // a page wider than that column (a fixed-width newsletter) takes the width of the area it sits
     // in (the card's inner area in a conversation, the reader's width otherwise), and scrolls inside it
     #[cfg(test)]
     let wide = web && (super::webview::page_wide() || rd.test_wide);
     #[cfg(not(test))]
     let wide = web && super::webview::page_wide();
-    rd.geo.body = if wide { wide_slot(conv, pad, w, body_y, body_h) } else if web { Rect::new(body_x - WEB_MARGIN, body_y, body_w + WEB_MARGIN, body_h) } else { Rect::new(body_x, body_y, body_w, body_h) };
+    // Read once for all visible and parked pages, including the offscreen cards.
+    rd.light_on_dark = pal.dark.then(|| crate::settings::bool_pref("emailAlwaysLightMode", false));
+    let outset = rd.page_outset(rd.flip_light);
+    rd.geo.body = if wide { wide_slot(conv, pad, w, body_y, body_h) }
+        else if web && outset == 0.0 { Rect::new(bar_x, body_y, bar_w, body_h) }
+        else if web { Rect::new(body_x - outset, body_y, body_w + outset, body_h) }
+        else { Rect::new(body_x, body_y, body_w, body_h) };
     let (ox, oy) = rd.scroll.offset();
     let (ox, oy) = (ox as f32, oy as f32);
     let to_screen = move |r: Rect| Rect::new(r.x + view.x - ox, r.y + view.y - oy, r.w, r.h);
@@ -2630,7 +2660,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     }
     rd.brand_tip = None;
     rd.card_brand_tips.clear();
-    rd.card_page_w = bw + WEB_MARGIN;
+    rd.card_column_w = bw;
     // the cards above the open message's
     // only the lines that reach the view are drawn (a long conversation; their places are known)
     let seen = |(y, h): (f32, f32)| y + h >= oy - 40.0 && y <= oy + view.h + 40.0;
@@ -2651,13 +2681,13 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         // the star tile (kit `.btn.subtle.icon`, 32 square) at the right of the sender row: it stars or unstars;
         // in a conversation the card has reply and more there instead (the star stays on the toolbar)
         let date_right = if conv {
-            card_buttons(p, m, &pal, rd, main_i, Rect::new(w - pad - 15.0 - 32.0, from_y, 32.0, 32.0), to_screen)
+            card_buttons(p, m, &pal, rd, main_i, rd.html, Rect::new(w - pad - 15.0 - 32.0, from_y, 32.0, 32.0), to_screen)
         } else {
             let star = Rect::new(w - pad - 32.0, from_y, 32.0, 32.0);
             if head.flagged { p.rbox(star, m.radius, pal.on); } else if rd.hover_part == Some(Part::Star) { p.rbox(star, m.radius, pal.hover); }
             p.icon(icons::STAR, 16.0, star.cx(), star.cy(), if head.flagged { tk::STAR } else { pal.muted });
             rd.geo.parts.push((Part::Star, to_screen(star)));
-            star.x - 12.0
+            lighting_button(p, m, &pal, rd, star, None, rd.html, to_screen) - 12.0
         };
         draw_sender_header(p, cols, m, rd, &head, &geo_c,
             FromLine { av, tx, date_right, card: None, card_details: None, visible: !conv || av.y < main_card.bottom() }, to_screen);
@@ -2740,7 +2770,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
             Shown::Loading => {
                 // (the slot of the page held while the next body is on its way, down the view)
                 if let (Some(g), false) = (rd.web_ground, conv) {
-                    p.fill(Rect::new(body_r.x - WEB_MARGIN, body_r.y, body_r.w + WEB_MARGIN, (oy + view.h - body_r.y).max(body_r.h)), g);
+                    p.fill(Rect::new(body_r.x - outset, body_r.y, body_r.w + outset, (oy + view.h - body_r.y).max(body_r.h)), g);
                 }
                 if let Some(phase) = rd.skeleton { let line = p.paragraph_height(face, m.text_body, body_w, "Ag"); super::skeleton::body(p, &skeleton_pal(&pal, rd.web_ground.filter(|_| !conv)), body_x, body_y + 2.0, body_w, line, phase); }
             }
@@ -3448,14 +3478,36 @@ fn focus_mark(p: &mut Painter, pal: &mdshared_ui::theme::Palette, m: &Metrics, r
 
 
 /// A card's reply and more buttons at `more` (its right one); answers where the date ends.
-fn card_buttons(p: &mut Painter, m: &Metrics, pal: &mdshared_ui::theme::Palette, rd: &mut Reader, i: usize, more: Rect, to_screen: impl Fn(Rect) -> Rect) -> f32 {
+fn card_buttons(p: &mut Painter, m: &Metrics, pal: &mdshared_ui::theme::Palette, rd: &mut Reader, i: usize, html: bool, more: Rect, to_screen: impl Fn(Rect) -> Rect) -> f32 {
     let reply = Rect::new(more.x - 4.0 - 32.0, more.y, 32.0, 32.0);
     for (r, part, glyph) in [(reply, Part::CardReply(i as u16), icons::REPLY), (more, Part::CardMore(i as u16), icons::MORE)] {
         if rd.hover_part == Some(part) { p.rbox(r, m.radius, pal.hover); }
         p.icon(glyph, 14.0, r.cx(), r.cy(), pal.muted);
         rd.geo.parts.push((part, to_screen(r)));
     }
-    reply.x - 12.0
+    let card = rd.conv.as_ref().filter(|c| c.main != i).map(|_| i as u16);
+    lighting_button(p, m, pal, rd, reply, card, html, to_screen) - 12.0
+}
+
+fn lighting_button(p: &mut Painter, m: &Metrics, pal: &mdshared_ui::theme::Palette, rd: &mut Reader,
+    next: Rect, card: Option<u16>, html: bool, to_screen: impl Fn(Rect) -> Rect) -> f32 {
+    if !pal.dark || !html { return next.x; }
+    let part = Part::Lighting(card);
+    let r = Rect::new(next.x - 36.0, next.y, 32.0, 32.0);
+    if rd.hover_part == Some(part) { p.rbox(r, m.radius, pal.hover); }
+    p.icon(icons::PALETTE, 16.0, r.cx(), r.cy(), pal.muted);
+    rd.geo.parts.push((part, to_screen(r)));
+    r.x
+}
+
+#[test]
+fn message_lighting_ends_when_another_message_opens() {
+    let mut r = Reader::new();
+    r.opening("1", None, &[]);
+    r.flip_light = true;
+    r.flipped_cards.insert("2".into());
+    r.opening("3", None, &[]);
+    assert!(!r.flip_light && r.flipped_cards.is_empty());
 }
 
 /// An expanded card other than the open message's: its header, its body (text, or the slot of
@@ -3471,7 +3523,7 @@ fn draw_card(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: u
     p.frame(r, m.radius + 2.0, card_fill(&pal), pal.line);
     let (top, tx) = (r.y + 15.0, g.bx);
     let av = Rect::new(r.x + 15.0, top, 32.0, 32.0);
-    let date_right = card_buttons(p, m, &pal, rd, i, Rect::new(r.right() - 15.0 - 32.0, top, 32.0, 32.0), to_screen);
+    let date_right = card_buttons(p, m, &pal, rd, i, b.html, Rect::new(r.right() - 15.0 - 32.0, top, 32.0, 32.0), to_screen);
     let card_details = (b.state == Shown::Ready).then(|| rd.card_detail_key(&id));
     draw_sender_header(p, cols, m, rd, &b.head, g,
         FromLine { av, tx, date_right, card: Some(i as u16), card_details, visible: av.y < r.bottom() }, |part| {
@@ -3502,7 +3554,8 @@ fn draw_card(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: u
     let html_box = b.html || b.page_suspended;
     match &b.state {
         Shown::Ready if html_box => {
-            let slot = Rect::new(tx - WEB_MARGIN, body_r.y, g.bw + WEB_MARGIN, body_r.h);
+            let outset = rd.page_outset(rd.flipped_cards.contains(&id));
+            let slot = Rect::new(tx - outset, body_r.y, g.bw + outset, body_r.h);
             p.fill(slot, card_fill(&pal));
             if !b.page_shown || !still {
                 let line = p.paragraph_height(Face::Ui, m.text_body, g.bw, "Ag");
@@ -3857,6 +3910,39 @@ mod tests {
     /// A page wider than the column (a fixed-width table, a long unbreakable line) stays inside its
     /// card: in a conversation inside the frame's border and padding, in a single message inside
     /// the reader, at the 520x480 and 1280x800 windows with the pane on and off.
+    #[test]
+    fn review_light_message_box_starts_at_the_banner() {
+        let _prefs = crate::settings::CacheScope::new();
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let cols = Colours::new(true);
+        let senders = super::super::senders::Look {
+            access: crate::avatars::Access::read(), client: None, scope: String::new(),
+            pictures: false, junk_folder: false, contacts_loading: false, high_contrast: false,
+        };
+        let look = Look {
+            toolbar: ToolbarAt::Top, assistant_bar: None, back: false, focused: true,
+            pointer_in: false, high_contrast: false, labels: false, quick_reply: false,
+            blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose, scope: None,
+        };
+        for always in [false, true] {
+            crate::settings::set_pref("emailAlwaysLightMode", json!(always));
+            for conv in [false, true] {
+                let mut rd = Reader { head: Some(head_of(&json!({"id":"m"}), &[])), shown: Shown::Ready,
+                    html: true, flip_light: !always, banners: vec![BannerView { key:"images".into(),
+                        severity: Severity::Info, title:"Images".into(), message:String::new(),
+                        actions:vec![], closable:false }], ..Default::default() };
+                if conv { rd.conv = Some(Conv::new(vec![tv::Card { id:"m".into(), ..Default::default() }], "m")); }
+                let mut bmp = mdshared_text::Bitmap::new(960, 800);
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                draw(&mut p, &cols, &Metrics::DEFAULT, Rect::new(220.0, 0.0, 740.0, 800.0), &mut rd, &look, &senders);
+                let banner = rd.geo.banners[0].1;
+                let slot = rd.web_slot().unwrap();
+                assert_eq!(slot.x, banner.x);
+                assert!(slot.right() <= banner.right() + 0.01);
+            }
+        }
+    }
+
     #[test]
     fn a_wide_page_stays_inside_its_card() {
         let msg = json!({

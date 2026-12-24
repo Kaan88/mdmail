@@ -426,7 +426,7 @@ mod tests {
 
     #[test]
     fn daylight_saving_rejects_a_gap_and_picks_the_first_repeated_minute() {
-        let zone = chrono_tz::America::New_York;
+        let zone = "America/New_York".parse::<crate::zone::Tz>().unwrap();
         assert!(parse_in(&zone, "2026-03-08", "02:30").is_none());
         let time = parse_in(&zone, "2026-11-01", "01:30").unwrap();
         assert_eq!(time.with_timezone(&chrono::Utc).format("%H:%M").to_string(), "05:30");

@@ -1091,17 +1091,8 @@ fn read_split(path: &std::path::Path) -> Result<Option<Value>, String> {
 }
 
 fn write_split(path: &std::path::Path, pending: &Value) -> Result<(), String> {
-    use std::io::Write;
-    let tmp = path.with_extension("tmp");
-    let save = || -> std::io::Result<()> {
-        std::fs::create_dir_all(path.parent().expect("calendar split journal in profile"))?;
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(pending.to_string().as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, path)
-    };
-    save().map_err(|e| format!("Could not record the calendar split: {e}"))
+    crate::settings::write_text(path, &pending.to_string())
+        .map_err(|e| format!("Could not record the calendar split: {e}"))
 }
 
 /// An event or task as the server holds it now (`id` as the app holds it).
@@ -1928,6 +1919,20 @@ mod tests {
             changed_event[key] = changed;
             assert!(!successor_matches(&pending, &changed_event), "{key}");
         }
+    }
+
+    #[test]
+    fn calendar_split_preserves_bytes_and_does_not_reuse_a_temp_file() {
+        let dir = std::env::temp_dir().join(format!("mdmail-journal-{}", calendar::new_uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("split.json");
+        let fixed = path.with_extension("tmp");
+        std::fs::write(&fixed, b"busy").unwrap();
+        let text = r#"{"v":1,"pending":["ş",true]}"#;
+        write_split(&path, &serde_json::from_str(text).unwrap()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), text.as_bytes());
+        assert_eq!(std::fs::read(&fixed).ok().as_deref(), Some(b"busy".as_slice()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

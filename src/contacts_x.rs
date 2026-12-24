@@ -689,11 +689,9 @@ fn load_checked(bytes: &[u8]) -> Result<image::DynamicImage, String> {
 }
 
 fn decode_checked(bytes: &[u8], max_alloc: u64) -> Result<image::DynamicImage, String> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| format!("Not an image: {e}"))?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(max_alloc);
-    reader.limits(limits);
-    reader.decode().map_err(|e| format!("Not an image: {e}"))
+    crate::picture::decode(bytes, limits).map_err(|e| format!("Not an image: {e}"))
 }
 
 fn decode_image(bytes: &[u8]) -> Option<Raster> {

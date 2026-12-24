@@ -335,7 +335,16 @@ pub(super) fn parent_off(rows: &[SettingRow], parent: &str) -> bool {
     !enabled || dependency(parent).is_some_and(|(ancestor, _)| parent_off(rows, ancestor))
 }
 
+pub(super) fn alias_row(page: &str) -> Option<&'static str> {
+    match page {
+        "admin" => Some("admin.key"),
+        "retention" => Some("retentionTrashDays"),
+        _ => None,
+    }
+}
+
 pub(super) fn deep_link(key: &str) -> Option<(&'static str, String)> {
+    let key = alias_row(key).unwrap_or(key);
     let fixed = match key {
         "all-mail:all:" => Some((settings::page::ACCOUNT, "All mail view")),
         super::YOUR_ADDRESSES => Some((settings::page::ACCOUNT, "Your addresses")),
@@ -787,6 +796,13 @@ pub(super) fn classify_row(row: &SettingRow) -> StorageKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_settings_aliases_lead_to_the_corresponding_row() {
+        assert!(deep_link("admin") == deep_link("admin.key"));
+        assert!(deep_link("retention") == deep_link("retentionTrashDays"));
+        assert!(deep_link("admin").is_some() && deep_link("retention").is_some());
+    }
 
     #[test]
     fn short_technical_words_and_account_details_still_find_their_rows() {

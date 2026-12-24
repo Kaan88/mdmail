@@ -5,6 +5,34 @@ GitHub release, its first line is the note Hub shows, and a release is refused w
 has no section here. Before tagging, rename "Unreleased" to the version and the date, for
 example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
+## Unreleased
+
+You can switch one message to light mode, open your reply from the message you answered and correct a mistyped address as you write. Merged Excel headings keep their full width.
+
+- Reading: in the dark theme, click the palette beside the sender or press Alt+L to see the original light message. If you usually read mail in light mode, the same button makes it dark. The next message follows your usual setting.
+- Reading: when mdmail finds your reply in Sent, the message shows when you replied. Click the date or press Alt+R to open the reply.
+- Reply: if “Mark as read after replying or forwarding” is on, sending a reply marks earlier messages in the conversation as read too. The list and unread counts update together.
+- Reply: if you start something else while a message in a conversation is loading, a reply no longer opens over it.
+- Composer: if you mistype a common mail provider’s name, click the suggestion beside the address to correct it. Addresses from the message you reply to or forward are left alone.
+- Composer: you can find a recipient without typing the accents in their name. This also works with Turkish names.
+- Composer: merged Excel cells span their rows and columns as you write and in the mail you send. Clear formatting removes cell colours and borders too.
+- Composer: copying a single row or column keeps it as a table. An empty Excel range pastes as cells even when Excel also offers a picture. Very large tables with few filled cells paste as text.
+- Attachments: more types of document, photo, archive and video are identified correctly when you send them.
+- Mail: links to ordinary sites such as www.dhl.de no longer warn when the text says dhl.de. Different sites on the same hosting service are easier to tell apart in link warnings, sender pictures and sender checks.
+- Mail: accented letters and punctuation show correctly in more messages, older text files and attachment names. A missing closing tag at the start of a message no longer hides the text or the quote in a reply.
+- Mail: changes to sender pictures are saved even if you quit straight away. When the computer wakes up, mdmail checks that a brand logo’s certificate is still valid before showing it.
+- Photos: pictures taken on a phone appear upright in mail, contacts and file previews.
+- Calendar: meetings in Vancouver, Edmonton and Winnipeg show the right winter time after the clock changes in 2026.
+- Contacts: exporting a contact and importing it again keeps custom fields.
+- Signatures: when the server refuses a signature, you see the reason it gives.
+- Settings › Filters: saving a filter keeps rules added by other tools, including rules whose text contains braces or looks like another rule.
+- Reading: allowing pictures from a sender takes effect on the open message. A warning about contacts stays with the account it belongs to.
+- Settings: the account colour choice matches the tint shown in the list. Older folder choices for a login carry over to Inbox sync.
+- Settings › Out of office: if the server refuses a forwarding change, you still get a warning before leaving an unsaved change to Keep in inbox.
+- Settings: shortcuts to the administrator key and the Trash retention note now go straight to those settings. Opening a menu while selecting text no longer chooses an item when you release the mouse.
+- Folders: dragging mail onto a folder it already belongs to no longer offers to move it there.
+- Mail: mdmail stops reading an unusually large new mail alert before it can fill up memory.
+
 ## 0.21.0 — 2026-12-21
 
 Tables pasted from Excel keep their column widths and cell looks, known senders keep their picture, every AI connection can fetch its list of models, the filter under the pointer is readable again, and Save on the AI Assistant page stands right under its settings.

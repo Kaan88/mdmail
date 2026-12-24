@@ -830,8 +830,15 @@ pub struct Mail {
     pub similar: Vec<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ROW_KEY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Mail {
     pub fn list_key(&self) -> String {
+        #[cfg(test)]
+        ROW_KEY_CALLS.with(|n| n.set(n.get() + 1));
         // a similar-emails group: its own kind of key (never a member's own row's), so a group that
         // splits, or one that a member joins or leaves at either end, is found again by its
         // members (`ui::list` rebuild), on the message the row opened first
@@ -1688,6 +1695,7 @@ fn shared_junk_lookup_does_not_use_a_same_named_primary_id() {
     let login = "member@example.test";
     install_mailboxes("own", "scope", vec![json!({"id": "same", "role": "junk"}), json!({"id": "other", "role": "inbox"})]);
     shared_mail::install("scope".into(), login.into(), vec![Account {
+            email: None,
         id: "shared".into(), name: "Team".into(), error: None,
         boxes: vec![json!({"id": "same", "role": "inbox"}), json!({"id": "other", "role": "junk"}),
             json!({"id": "bin", "role": "trash"})],
@@ -2650,6 +2658,16 @@ pub fn email(id: &str) -> Option<Value> {
     LIST.with(|l| l.borrow().message(id).cloned())
 }
 
+/// The drag preview uses the release predicate on borrowed rows. Do not
+/// clone whole messages on each frame while the pointer rests over a folder.
+pub fn can_move_to_folder(ids: &[String], folder: &str) -> bool {
+    if ids.iter().any(|id| foreign(id)) { return false; }
+    LIST.with(|l| {
+        let l = l.borrow();
+        ids.iter().any(|id| l.message(id).is_some_and(|m| !crate::dnd::already_in(m, folder)))
+    })
+}
+
 pub fn has_email(id: &str) -> bool {
     LIST.with(|l| l.borrow().location(id).is_some())
 }
@@ -3288,6 +3306,11 @@ thread_local! {
     /// generation. An emptied list waits for them before it asks for its next page.
     static PENDING_REMOVALS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
     static NEXT_WRITE_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+/// A later explicit change to this row is already visible.
+pub(crate) fn seen_pending(id: &str) -> bool {
+    UNCONFIRMED.with(|u| u.borrow().contains_key(&(id.to_owned(), "$seen".into())))
 }
 
 fn tag_write_pending(filter: &Value) -> bool {
@@ -4530,6 +4553,7 @@ mod tests {
         set_view_login("login-a");
         set_conv_messages(vec![json!({"id":"same-email","subject":"A only"})]);
         shared_mail::install("A".into(), "login-a".into(), vec![Account {
+            email: None,
             id:"group".into(), name:"A group".into(), error:None, boxes:vec![json!({"id":"shared","name":"A shared"})],
         }]);
         let b = Client::fake("https://mx.example.test/B", "account", &[], |_| {
@@ -5139,6 +5163,7 @@ mod tests {
         let c = crate::jmap::Client::fake("https://hover-acl.example.test", "personal", &[], |_| panic!("rights should be cached"));
         c.set_live_session(json!({"accounts": {account: {"isReadOnly": false, "accountCapabilities": {"urn:ietf:params:jmap:mail": {}}}}}));
         shared_mail::install("personal".into(), login.into(), vec![shared_mail::Account {
+            email: None,
             id: account.into(), name: "Team".into(), error: None,
             boxes: vec![
                 json!({"id": "in", "myRights": {"mayRemoveItems": true}}),

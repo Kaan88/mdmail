@@ -83,14 +83,7 @@ fn dir() -> std::path::PathBuf {
 }
 
 fn write_json(path: &std::path::Path, v: &Value) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(d) = path.parent() { std::fs::create_dir_all(d)?; }
-    let tmp = path.with_extension("tmp");
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(v.to_string().as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, path)
+    crate::settings::write_text(path, &v.to_string())
 }
 
 fn read_checked(path: &std::path::Path) -> std::io::Result<Value> {

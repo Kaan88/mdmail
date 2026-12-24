@@ -219,7 +219,7 @@ fn has_live_cert(path: &Path, now: SystemTime) -> bool {
         BufReader::new(file).take(4096).read_until(b'\n', &mut line).ok()?;
         parse_meta(&line)
     };
-    meta().is_some_and(|m| cert_left("bimi:", &m, now).is_some())
+    meta().is_some_and(|m| cert_end("bimi:", &m, now).is_some())
 }
 
 pub(super) fn sweep(config: &Path) {
