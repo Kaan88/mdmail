@@ -1452,7 +1452,9 @@ impl Settings {
                             .map(|o| (o[0].clone(), o[1].as_str().unwrap_or("").to_string())).collect()).unwrap_or_default(),
                     };
                     if opts.is_empty() { continue; }
-                    let cur = if key == "fontSize" { json!(font_size_choice(self.prefs.get(key))) } else if key == "mvInboxType" { json!(inbox_type(&self.prefs)) } else if key == "mailLayout" { json!(mail_layout(&self.prefs)) } else {
+                    let cur = if key == "tintListRowsByAccount" && self.prefs.get(key) == Some(&Value::Bool(true)) {
+                        json!("tint")
+                    } else if key == "fontSize" { json!(font_size_choice(self.prefs.get(key))) } else if key == "mvInboxType" { json!(inbox_type(&self.prefs)) } else if key == "mailLayout" { json!(mail_layout(&self.prefs)) } else {
                         self.prefs.get(key).cloned().or_else(|| r.get("default").cloned())
                             .unwrap_or(if key == "theme" { json!("dark") } else { Value::Null })
                     };
@@ -2083,6 +2085,16 @@ mod tests {
         assert_eq!(rows[i].text.as_str(), "Refresh");
         // in Bulwark's "Fix problems" section
         assert!(rows[..i].iter().any(|r| r.kind == "section" && r.label == "Fix problems"));
+    }
+
+    #[test]
+    fn backlog_legacy_tint_matches_the_unified_list() {
+        for (flag, expected) in [(true, 1), (false, 0)] {
+            let s = Settings::with_prefs(Map::from_iter([("tintListRowsByAccount".into(), json!(flag))]));
+            let rows = s.schema_rows_in("appearance", false);
+            let row = rows.iter().find(|r| r.key == "tintListRowsByAccount").unwrap();
+            assert_eq!(row.index, expected);
+        }
     }
 
     #[test]

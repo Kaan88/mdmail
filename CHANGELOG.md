@@ -30,6 +30,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Saving filters keeps plugin requirements and end markers, even with braces or include lines inside multiline text.
 - Custom vCard fields survive import and export. Editing a contact keeps birthdays without a year.
 - Changes to trusted senders update the open message. Warnings stay with the signed-in account.
+- The account colour selector matches older settings. Inbox sync sees older login-specific folder choices. A rejected forwarding change still warns before you leave.
 
 ## 0.21.0 — 2026-12-21
 

@@ -25,16 +25,12 @@ partial, 55 deferred and 59 wont-do.
 5. **Missing Bulwark and Stalwart features (for later).** 68 numbered candidates from the settings
    audit, none picked yet: [docs/MISSING-FEATURES-2026-12.md](docs/MISSING-FEATURES-2026-12.md).
 6. **Settings fixes leftovers (S).** Rare cases left after the Fable reviews of #47–#52:
-   - "Tell accounts apart": a Bulwark `true` shows as "Coloured dot" in the select, while the list
-     draws a tint. A selection still under a legacy alias key isn't seen by Inbox sync until
-     `migrate_all_folders` runs [#48].
+   - Inbox sync reads login-qualified aliases (#176). An old server-only alias still needs local
+     migration because the account id alone cannot identify a login on that host.
    - "Use defaults" for All mail folders doesn't travel through Inbox sync; another device's next push
      brings the old selection back, as with the other per-account lists. It needs an explicit reset
      marker on the wire. Pinned in a test [#48].
-   - No test that every key whose "This device only" switch changed is covered by the one-time
-     upgrade (`deviceSync.switchesByPage`) [#49].
-   - After a refused forwarding change, typing the stored address back hides an unsent Keep in inbox
-     change from the unsaved-changes warning. Re-reading Out of office replaces a typed, unsaved
+   - Re-reading Out of office replaces a typed, unsaved
      forwarding address with the stored one, by design
      (`a_typed_forward_address_gives_way_to_the_stored_one`) [#51].
    - Page aliases such as "admin" and "retention" still open their whole page, not a row [#52].

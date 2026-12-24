@@ -468,7 +468,16 @@ fn scoped_read(prefs: &Map<String, Value>, key: &str, login: &LoginId) -> Value 
                         key,
                         "preferredIdentityIds" | crate::shared_mail::ALL_FOLDERS | crate::identities::KEY_REPLY_ONLY
                     ) {
-                        value?.get(scope)
+                        let records = value?;
+                        records.get(&scope).or_else(|| {
+                            // A folder choice may predate the account: prefix. Only use
+                            // aliases qualified by this login, never a bare account id.
+                            if key != crate::shared_mail::ALL_FOLDERS { return None; }
+                            let old = format!("{}\n{}\n{account}", login.server, login.user);
+                            records.get(format!("{local}\n{account}"))
+                                .or_else(|| records.get(format!("account:{old}")))
+                                .or_else(|| records.get(old))
+                        })
                     } else {
                         folders::appearance_map(value, &scope)
                     }?;
@@ -1715,6 +1724,18 @@ fn an_older_cloud_document_cannot_restore_reply_pane_geometry() {
 }
 
 #[test]
+fn backlog_account_folder_alias_before_migration() {
+    let login = LoginId::from_entry(&json!({"loginId":"11111111-1111-4111-8111-111111111111",
+        "user":"person@example.test","server":"https://mail.example.test","accountIds":["b"],"kind":"password"}));
+    let key = crate::shared_mail::ALL_FOLDERS;
+    let old = format!("{}\nb", login.key);
+    let mut prefs = Map::from_iter([(key.into(), json!({(old):["first"]}))]);
+    assert!(scoped_read(&prefs, key, &login)["b"] == json!(["first"]));
+    prefs.get_mut(key).unwrap()[local_scope(&login.key, "b")] = json!(["new"]);
+    assert!(scoped_read(&prefs, key, &login)["b"] == json!(["new"]));
+}
+
+#[test]
 fn mail_preferences_survive_different_local_login_ids() {
     let login = |id| {
         LoginId::from_entry(
@@ -2232,6 +2253,24 @@ fn each_device_only_switch_covers_the_pages_its_label_names() {
     assert_eq!(with("preferences"), ["preferences/markAsReadDelay", "preferences/showWeekNumbers"]);
     assert_eq!(block_switch("preferences/showWeekNumbers", &Source::Pref("showWeekNumbers".into())), "calendar");
     assert_eq!(block_switch("history/memory/x", &Source::Memory("x".into())), "history");
+}
+
+#[test]
+fn every_moved_preference_stays_local_after_the_switch_upgrade() {
+    let mut prefs = Map::from_iter([(ONLY_PREFERENCES.into(), json!(true))]);
+    assert!(upgrade_switches(&mut prefs));
+    let upgraded = Settings::with_prefs(prefs);
+    let mut covered = std::collections::HashSet::new();
+    for key in pref_kinds().keys().map(String::as_str)
+        .chain(crate::settings_sync::preference_names()).chain(EXTRA_PREFS.iter().copied())
+    {
+        let Some(section) = preference_section(key) else { continue };
+        if pref_section(key) == "preferences" && section != "preferences" {
+            assert!(blocked(&upgraded, section), "missed {key}");
+            covered.insert(section);
+        }
+    }
+    assert!(covered.contains("mail") && covered.contains("calendar"));
 }
 
 #[test]

@@ -658,7 +658,9 @@ fn tpl_unsaved(k: &Cache) -> bool { k.tpl_saving != Some(k.tpl_gen) && tpl_dirty
 fn fwd_unsaved(k: &Cache) -> bool {
     let stored = k.vac_filters.as_ref().and_then(|f| f.forward.as_ref());
     vac_current(k) && k.fwd_typed && (k.fwd_enabled || stored.is_some()) && (!k.vac_forward_dirty || k.fwd_waits)
-        && k.fwd_to != stored.and_then(|x| x["to"].as_str()).unwrap_or("")
+        && (k.fwd_to != stored.and_then(|x| x["to"].as_str()).unwrap_or("")
+            || (k.fwd_waits && stored.is_some_and(|f| k.fwd_keep != (f["keepCopy"] == true)
+                || k.fwd_enabled != (f["enabled"] == true))))
 }
 
 /// The template form shows `f` (a template as stored).
@@ -4169,6 +4171,22 @@ mod tests {
         assert!(!unsaved(&shared));
         edit("server.tpl.cc", &json!("cat@example.test"), &shared);
         assert!(unsaved(&shared));
+    }
+
+    #[test]
+    fn backlog_refused_keep_copy_is_unsaved_even_with_the_old_address() {
+        let mut k = vac_cache(false, "x");
+        let stored = json!({"enabled":true,"to":"old@example.test","keepCopy":false});
+        k.vac_filters = Some(crate::vacation::Filters { forward_available:true, forward:Some(stored), ..Default::default() });
+        k.fwd_enabled = true;
+        k.fwd_to = "old@example.test".into();
+        k.fwd_typed = true;
+        k.fwd_waits = true;
+        k.vac_forward_dirty = true;
+        k.fwd_keep = true;
+        assert!(fwd_unsaved(&k));
+        k.fwd_keep = false;
+        assert!(!fwd_unsaved(&k));
     }
 
     #[test]
