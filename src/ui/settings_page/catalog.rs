@@ -335,12 +335,16 @@ pub(super) fn parent_off(rows: &[SettingRow], parent: &str) -> bool {
     !enabled || dependency(parent).is_some_and(|(ancestor, _)| parent_off(rows, ancestor))
 }
 
+pub(super) fn alias_row(page: &str) -> Option<&'static str> {
+    match page {
+        "admin" => Some("admin.key"),
+        "retention" => Some("retentionTrashDays"),
+        _ => None,
+    }
+}
+
 pub(super) fn deep_link(key: &str) -> Option<(&'static str, String)> {
-    let key = match key {
-        "admin" => "admin.key",
-        "retention" => "retentionTrashDays",
-        _ => key,
-    };
+    let key = alias_row(key).unwrap_or(key);
     let fixed = match key {
         "all-mail:all:" => Some((settings::page::ACCOUNT, "All mail view")),
         super::YOUR_ADDRESSES => Some((settings::page::ACCOUNT, "Your addresses")),

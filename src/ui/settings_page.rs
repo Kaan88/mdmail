@@ -2727,6 +2727,13 @@ impl Page {
             let Some(i) = self.tabs.iter().position(|tab| tab.id == destination) else { return false };
             self.search("");
             if self.open(i) {
+                // A page alias still opens the entire page. Scroll to the
+                // corresponding control without narrowing the list of rows.
+                if let Some(row) = catalog::alias_row(target) {
+                    self.find.field_mut().set_text("");
+                    self.reveal_form_control(row.into());
+                    return true;
+                }
                 self.find.field_mut().set_text(&label);
                 self.search(&label);
                 self.back_list = false;
@@ -7452,6 +7459,17 @@ mod tests {
         let tone = page.row_by_key("notifications", TONE_KEY).unwrap();
         assert!(form_row(page.control_id(tone), &page.rows[tone]).unwrap().id().is_some_and(|id| page.form.focus_row(id)), "the tone stays usable");
         assert!(catalog::dependency("server.vacation.forwardKeep").is_none());
+    }
+
+    #[test]
+    fn page_aliases_reveal_a_control_without_filtering_the_page() {
+        let mut p = Page::new(true, settings::Account::default());
+        for (alias, key) in [("retention", "retentionTrashDays"), ("admin", "admin.key")] {
+            assert!(p.open_id(alias));
+            assert!(p.query.is_empty());
+            assert!(p.row_by_key(p.tab_id(), key).is_some());
+            assert_eq!(p.security_focus.as_deref(), Some(key));
+        }
     }
 
     #[test]
