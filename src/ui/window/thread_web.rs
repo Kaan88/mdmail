@@ -2330,7 +2330,7 @@ mod tests {
             body.landed(Arc::new(json!({"id": id, "textBody": [{"partId": "1"}], "bodyValues": {"1": {"value": "common term here"}}})), &[], true);
             shell.reader.cards.insert(id.clone(), body);
             shell.rx.cards.prepared.insert(id, crate::Prepared {
-                html: Some("<p>common term here</p>".into()), text: "common term here".into(), remote: false, sanitized: String::new(),
+                html: Some("<p>common term here</p>".into()), text: "common term here".into(), remote: false, sanitized: "".into(),
             });
         }
         let ready: Vec<String> = (1..15).map(|i| format!("c{i}")).collect();
@@ -2366,7 +2366,7 @@ mod tests {
             body.landed(Arc::new(json!({"id": id, "preview": "Fallback text"})), &[], true);
             shell.reader.cards.insert(id.clone(), body);
             shell.rx.cards.prepared.insert(id.clone(), crate::Prepared {
-                html: Some("<p>HTML</p>".into()), text: "Fallback text".into(), remote: false, sanitized: String::new(),
+                html: Some("<p>HTML</p>".into()), text: "Fallback text".into(), remote: false, sanitized: "".into(),
             });
         }
         shell.reader.sel_card = Some("a".into());
@@ -2450,7 +2450,7 @@ mod tests {
             assert!(body.page_suspended);
             shell.reader.cards.insert(id.clone(), body);
             shell.rx.cards.prepared.insert(id, crate::Prepared {
-                html: Some("<p>HTML</p>".into()), text: "Fallback text".into(), remote: false, sanitized: String::new(),
+                html: Some("<p>HTML</p>".into()), text: "Fallback text".into(), remote: false, sanitized: "".into(),
             });
         }
         // In test builds without Servo active, update_card_page_intents runs the WebView2 fallback
@@ -2539,7 +2539,7 @@ mod tests {
         body.landed(Arc::new(json!({"id": "card", "preview": "Fallback"})), &[], true);
         shell.reader.cards.insert("card".into(), body);
         shell.rx.cards.prepared.insert("card".into(), crate::Prepared {
-            html: Some("<p>Page</p>".into()), text: "Fallback".into(), remote: false, sanitized: String::new(),
+            html: Some("<p>Page</p>".into()), text: "Fallback".into(), remote: false, sanitized: "".into(),
         });
 
         shell.update_card_page_intents(true);

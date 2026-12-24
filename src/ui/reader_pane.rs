@@ -1988,10 +1988,10 @@ pub fn fold_text(text: &str) -> Option<usize> {
 /// `quote_pill`, does) and a second click folds the quote again; its label follows the
 /// `details` element's `open` state through `QUOTE_FOLD_CSS`, which the reader page carries in
 /// its head (main.rs `page`, the one page both engines show), so it still needs no script.
-pub fn fold_html(html: &str) -> String {
+pub fn fold_html(html: &str) -> std::borrow::Cow<'_, str> {
     match fold_range(html) {
-        Some((a, b)) => format!("{}<details class=\"mdq-fold\" style=\"margin:10px 0\">{QUOTE_SUMMARY}{}</details>{}", &html[..a], &html[a..b], &html[b..]),
-        None => html.to_string(),
+        Some((a, b)) => format!("{}<details class=\"mdq-fold\" style=\"margin:10px 0\">{QUOTE_SUMMARY}{}</details>{}", &html[..a], &html[a..b], &html[b..]).into(),
+        None => html.into(),
     }
 }
 

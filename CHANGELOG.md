@@ -14,6 +14,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Photos: phone pictures appear upright in mail, file previews and contacts.
 - Settings and calendar: saving no longer overwrites a temporary file used by another save.
 - Mail: Moving the pointer and scrolling large folders no longer rebuilds every row key for each frame.
+- Mail: Opening a cached message reuses its prepared text and HTML, and only copies nearby message IDs for preloading.
 
 ## 0.21.0 — 2026-12-21
 

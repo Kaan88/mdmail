@@ -1218,7 +1218,7 @@ fn cached_observation(f: &Found, signatures: &[IdentitySignature]) -> (Obs, crat
                 let text = if let Some(html) = p.html.as_deref().filter(|_| p.text.trim().is_empty() || f.phrases || f.names) {
                     written_doc(&crate::rte::model::Doc { blocks: crate::rte::html::import_for_learning(html) })
                 } else {
-                    p.text.clone()
+                    p.text.to_string()
                 };
                 let text = without_identity_signature(&text, f.identity_id.as_deref(), &f.address, signatures);
                 let mut o = if f.style || f.phrases { observe_style(&text, &f.sender, f.phrases) } else { Obs::default() };
@@ -1324,7 +1324,7 @@ mod tests {
     #[test]
     fn rereview_42_01_cached_html_drops_nested_quote_content_and_outlook_headers() {
         let html = "<p>The meeting works.</p><blockquote><h2>Quoted heading</h2><blockquote type='cite'><ul><li>Nested quote</li></ul></blockquote><table><tr><td>Quoted table</td></tr></table></blockquote><div>From: Person</div><div>Sent: Thursday</div><p>Quoted Outlook body</p>";
-        let msg = Found { body: Some(Arc::new(crate::Prepared { html: Some(html.into()), text: String::new(), remote: false, sanitized: String::new() })), preview: String::new(), sender: String::new(), address: String::new(), identity_id: None, greet_seen: false, style: true, phrases: true, names: true };
+        let msg = Found { body: Some(Arc::new(crate::Prepared { html: Some(html.into()), text: "".into(), remote: false, sanitized: "".into() })), preview: String::new(), sender: String::new(), address: String::new(), identity_id: None, greet_seen: false, style: true, phrases: true, names: true };
         let (obs, _) = cached_observation(&msg, &Vec::new());
         assert_eq!(obs.reply.as_deref(), Some("The meeting works."));
         assert!(obs.phrases.iter().all(|text| !text.contains("Quoted")));
@@ -1550,17 +1550,17 @@ mod tests {
             for (id, sent, draft) in [("sent", true, false), ("inbox", false, false), ("draft", true, true)] {
                 b.put(&scope, id, json!({"id": id, "from":[{"email":"robin@example.test"}],
                     "mailboxIds": {"sent-box": sent}, "keywords":{"$draft": draft}}));
-                b.put_prepared(&scope, id, Arc::new(crate::Prepared { html: None, text: id.into(), remote: false, sanitized: String::new() }));
+                b.put_prepared(&scope, id, Arc::new(crate::Prepared { html: None, text: id.into(), remote: false, sanitized: "".into() }));
             }
         });
         let ids = [("robin@example.test".into(), "Robin".into())];
         let sent = Some((scope.as_str(), "sent-box"));
         let spelling = collect_cached(login, &ids, &[], sent, false, true);
         assert_eq!(spelling.len(), 1);
-        assert!(spelling[0].names && !spelling[0].phrases && spelling[0].body.as_ref().unwrap().text == "sent");
+        assert!(spelling[0].names && !spelling[0].phrases && spelling[0].body.as_ref().unwrap().text.as_ref() == "sent");
         let smart = collect_cached(login, &ids, &[], sent, true, false);
-        assert!(smart.iter().any(|f| f.phrases && f.body.as_ref().unwrap().text == "sent"));
-        assert!(smart.iter().all(|f| !f.names && f.body.as_ref().unwrap().text != "draft"));
+        assert!(smart.iter().any(|f| f.phrases && f.body.as_ref().unwrap().text.as_ref() == "sent"));
+        assert!(smart.iter().all(|f| !f.names && f.body.as_ref().unwrap().text.as_ref() != "draft"));
         assert!(collect_cached(login, &ids, &[], sent, true, true).is_empty());
         crate::bodycache::with(|b| { for id in ["sent", "inbox", "draft"] { b.remove(&scope, id); } });
     }
@@ -2010,12 +2010,12 @@ mod tests {
         crate::listcache::with(|c| c.put(list, crate::jmap::ListPage {emails:vec![row("shared preview")], ..Default::default()}, 0));
         crate::bodycache::with(|b| {
             b.put(&primary, "duplicate", row("primary"));
-            b.put_prepared(&primary, "duplicate", std::sync::Arc::new(crate::Prepared { text:"primary body".into(), html:None, remote:false, sanitized:String::new() }));
+            b.put_prepared(&primary, "duplicate", std::sync::Arc::new(crate::Prepared { text:"primary body".into(), html:None, remote:false, sanitized:"".into() }));
         });
         let from = [("mine@example.com".into(), "Author".into())];
         let found = collect_cached(login, &from, &[], None, true, true);
         assert!(found.iter().any(|f| f.preview == "shared preview"));
-        assert!(found.iter().any(|f| f.body.as_ref().is_some_and(|b| b.text == "primary body") && !f.greet_seen));
+        assert!(found.iter().any(|f| f.body.as_ref().is_some_and(|b| b.text.as_ref() == "primary body") && !f.greet_seen));
         crate::bodycache::with(|b| b.remove(&primary, "duplicate"));
     }
 
@@ -2025,20 +2025,20 @@ mod tests {
         let scope = "account:smart-login\nshared-account";
         let other_scope = "account:smart-login-other\nshared-account";
         let m = json!({"id": id, "from": [{"name": "Deniz", "email": "deniz@work.example"}]});
-        let prepared = std::sync::Arc::new(crate::Prepared { html: None, text: "Hi Anna,\n\nok\n\nCheers,\nDeniz".into(), remote: false, sanitized: String::new() });
+        let prepared = std::sync::Arc::new(crate::Prepared { html: None, text: "Hi Anna,\n\nok\n\nCheers,\nDeniz".into(), remote: false, sanitized: "".into() });
         crate::bodycache::with(|b| { b.put(scope, &id, m.clone()); b.put_prepared(scope, &id, prepared);
             b.put(other_scope, &id, m.clone());
-            b.put_prepared(other_scope, &id, std::sync::Arc::new(crate::Prepared { html: None, text: "Other login".into(), remote: false, sanitized: String::new() })); });
+            b.put_prepared(other_scope, &id, std::sync::Arc::new(crate::Prepared { html: None, text: "Other login".into(), remote: false, sanitized: "".into() })); });
         let other = format!("{id}-not-mine");
         crate::bodycache::with(|b| {
             b.put(scope, &other, json!({"id": other, "from": [{"email": "someone@else.example"}]}));
-            b.put_prepared(scope, &other, std::sync::Arc::new(crate::Prepared { html: None, text: "Hi,\n\nCheers,\nX".into(), remote: false, sanitized: String::new() }));
+            b.put_prepared(scope, &other, std::sync::Arc::new(crate::Prepared { html: None, text: "Hi,\n\nCheers,\nX".into(), remote: false, sanitized: "".into() }));
         });
         let ids = vec![("robin@example.com".to_string(), "Robin Ashgrove".to_string()), ("deniz@work.example".to_string(), "Deniz Yıldırım".to_string())];
         let found = collect_cached("smart-login", &ids, &[], None, true, true);
         let mine: Vec<&Found> = found.iter().filter(|f| f.body.as_ref().is_some_and(|p| p.text.ends_with("Deniz"))).collect();
         assert_eq!(mine.len(), 1);
-        assert!(!found.iter().any(|f| f.body.as_ref().is_some_and(|p| p.text == "Other login")));
+        assert!(!found.iter().any(|f| f.body.as_ref().is_some_and(|p| p.text.as_ref() == "Other login")));
         assert_eq!(mine[0].sender, "Deniz Yıldırım");
         assert!(!found.iter().any(|f| f.body.as_ref().is_some_and(|p| p.text.ends_with("\nX"))), "not the user's");
         // read once: a second look finds nothing new

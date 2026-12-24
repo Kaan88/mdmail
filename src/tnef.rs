@@ -404,8 +404,8 @@ fn body_replaceable(html: Option<&str>, text: &str) -> bool {
 pub(crate) fn apply_body(cur: &mut crate::Current, body: Shown) -> bool {
     if !body_replaceable(cur.html.as_deref(), &cur.text) { return false; }
     match body {
-        Shown::Html(h) => { cur.remote = crate::has_remote_images(&h); cur.html = Some(h); }
-        Shown::Text(t) => { cur.remote = false; cur.html = None; cur.text = t; }
+        Shown::Html(h) => { cur.remote = crate::has_remote_images(&h); cur.html = Some(h.into()); }
+        Shown::Text(t) => { cur.remote = false; cur.html = None; cur.text = t.into(); }
     }
     cur.sanitized = None;
     true

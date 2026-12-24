@@ -532,7 +532,7 @@ mod tests {
 
     #[test]
     fn prepared_bodies_stay_inside_the_byte_budget() {
-        let prepared = |n: usize| Arc::new(crate::Prepared { html: Some("x".repeat(n)), text: "hi".into(), remote: false, sanitized: String::new() });
+        let prepared = |n: usize| Arc::new(crate::Prepared { html: Some("x".repeat(n).into()), text: "hi".into(), remote: false, sanitized: "".into() });
         // two bodies (about 1.5 kB each) fit; their prepared copies (about 9 kB each) do not
         let mut c = BodyCache::new(100, 20_000);
         c.put("a", "1", msg("1", &"x".repeat(1000)));

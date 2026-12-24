@@ -279,15 +279,15 @@ impl Shell {
         }
     }
 
-    /// The messages around the open one (`id`) are warmed in the body cache (`msgload::prefetch`):
+    /// The messages around the open one (`id`) are warmed in the body cache (`msgload::prefetch_ids`):
     /// the next ones in the direction of travel, the one behind and its conversation neighbours
     /// (`thread`), so moving through the list with the arrows or the mouse shows each at once.
     pub(super) fn prefetch_bodies(&mut self, id: &str, thread: &[crate::msgload::ThreadMsg]) {
         if !matches!(self.session, Session::Live { .. } | Session::Demo { .. }) { return; }
-        let list: Vec<String> = self.mlist.rows.iter().map(|r| r.id.clone()).collect();
+        let ids = crate::msgload::prefetch_ids(&self.mlist.rows, thread, id);
         match &self.session {
-            Session::Live { .. } => crate::msgload::prefetch(&list, thread, id, crate::msgload::threading(&settings::snapshot())),
-            _ => demo_warm(crate::msgload::prefetch_ids(&list, thread, id)),
+            Session::Live { .. } => crate::msgload::fetch_ahead(ids, crate::msgload::threading(&settings::snapshot())),
+            _ => demo_warm(ids),
         }
     }
 

@@ -311,8 +311,8 @@ pub fn unseen_at_open(c: &jmap::Client, id: &str) -> Option<bool> {
 /// The body the reader shows for a message: the copy the fetch thread prepared and cached with
 /// it (the normal path: nothing is joined or sanitised on the UI thread), or one prepared here
 /// for a message that reached the reader some other way. The flag says the work was done here.
-fn body_for(cache: &mut bodycache::BodyCache, acct: &str, id: &str, m: &Value) -> (Arc<crate::Prepared>, bool) {
-    match cache.get_prepared(acct, id) {
+fn body_for(cached: Option<Arc<crate::Prepared>>, m: &Value) -> (Arc<crate::Prepared>, bool) {
+    match cached {
         Some(p) => (p, false),
         None => (Arc::new(crate::prepare_message_body(m)), true),
     }
@@ -387,21 +387,16 @@ pub fn header_of(c: &jmap::Client, id: &str, m: &Value, thread: Option<&[Value]>
 /// The prepared body of a loaded message: the copy the fetch thread cached with it, or one
 /// prepared here (see [`body_for`]).
 pub fn prepared_body(c: &jmap::Client, id: &str, m: &Value) -> crate::Prepared {
-    let (prepared, _prepared_here) = bodycache::with(|b| body_for(b, &c.account_scope(), id, m));
+    // Keep sanitisation on a miss outside the lock shared with fetch workers.
+    let cached = bodycache::with(|b| b.get_prepared(&c.account_scope(), id));
+    let (prepared, _) = body_for(cached, m);
     (*prepared).clone()
 }
 
-/// Load the messages next to the open one into the cache: two ahead in the direction of travel
-/// (three while moving) and one behind, and its conversation neighbours. `list` are the ids of
-/// the message list, `thread` the conversation strip's rows.
-pub fn prefetch(list: &[String], thread: &[ThreadMsg], id: &str, want_thread: bool) {
-    fetch_ahead(prefetch_ids(list, thread, id), want_thread);
-}
-
-/// The ids [`prefetch`] warms (it notes the direction of travel).
-pub(crate) fn prefetch_ids(list: &[String], thread: &[ThreadMsg], id: &str) -> Vec<String> {
-    let n = list.len();
-    let pos = list.iter().position(|r| r == id);
+/// Pick only the neighbours we will warm. Borrow the rows so opening a message
+/// does not copy an entire folder's ids on the UI thread.
+pub(crate) fn prefetch_ids(list: &[mail::Mail], thread: &[ThreadMsg], id: &str) -> Vec<String> {
+    let pos = list.iter().position(|r| r.id == id);
     let mut ids: Vec<String> = vec![];
     if let Some(i) = pos {
         let (last, was_back, was_moving) = TRAVEL.with(|t| t.get());
@@ -416,7 +411,7 @@ pub(crate) fn prefetch_ids(list: &[String], thread: &[ThreadMsg], id: &str) -> V
         let behind = if back { Some(i + 1) } else { i.checked_sub(1) };
         let ahead = if moving { 3 } else { 2 };
         ids.extend((1..=ahead).filter_map(step).chain(behind)
-            .filter(|&j| j < n).filter_map(|j| list.get(j)).cloned());
+            .filter_map(|j| list.get(j)).map(|r| r.id.clone()));
     }
     // and the messages next to it in its conversation
     if let Some(k) = thread.iter().position(|t| t.current) {
@@ -438,7 +433,7 @@ pub fn prefetch_one(id: &str) {
     fetch_ahead(vec![id.to_string()], threading(&settings::snapshot()));
 }
 
-fn fetch_ahead(ids: Vec<String>, want_thread: bool) {
+pub(crate) fn fetch_ahead(ids: Vec<String>, want_thread: bool) {
     let Some(st) = SHARED.with(|s| s.borrow().clone()) else { return };
     let mut jobs = vec![];
     for rid in ids {
@@ -565,7 +560,7 @@ mod tests {
 
     #[test]
     fn the_messages_around_the_open_one_are_chosen_by_the_way_the_user_goes() {
-        let list: Vec<String> = (0..10).map(|i| format!("m{i}")).collect();
+        let list: Vec<_> = (0..10).map(|i| mail::Mail { id: format!("m{i}"), ..Default::default() }).collect();
         let ids = |v: Vec<String>| v.join(" ");
         // the first open: two ahead (down the list) and the one behind
         assert_eq!(ids(prefetch_ids(&list, &[], "m4")), "m5 m6 m3");
@@ -876,13 +871,13 @@ mod tests {
         cache.put("a", "1", m.clone());
         let cached = Arc::new(crate::Prepared { html: Some("<p>hi</p>".into()), text: "hi".into(), remote: false, sanitized: "<p>prepared on the fetch thread</p>".into() });
         cache.put_prepared("a", "1", cached.clone());
-        let (prepared, prepared_here) = body_for(&mut cache, "a", "1", &m);
+        let (prepared, prepared_here) = body_for(cache.get_prepared("a", "1"), &m);
         assert!(!prepared_here, "nothing is prepared on the reader's thread");
         assert!(Arc::ptr_eq(&prepared, &cached), "the very copy the fetch thread made is used");
-        assert_eq!(prepared.sanitized, "<p>prepared on the fetch thread</p>");
+        assert_eq!(prepared.sanitized.as_ref(), "<p>prepared on the fetch thread</p>");
         // a message the cache does not hold (it reached the reader another way) is prepared here
-        let (fresh, prepared_here) = body_for(&mut cache, "a", "2", &m);
+        let (fresh, prepared_here) = body_for(cache.get_prepared("a", "2"), &m);
         assert!(prepared_here);
-        assert_eq!(fresh.sanitized, mailview::sanitize_mail_html_opts("<p>hi</p>", false));
+        assert_eq!(fresh.sanitized.as_ref(), mailview::sanitize_mail_html_opts("<p>hi</p>", false));
     }
 }
