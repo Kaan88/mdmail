@@ -426,6 +426,8 @@ fn run_save(c: &jmap::Client, out: &Out, master: Option<&Value>, scope: i32) -> 
                     if owner.emails.iter().any(|e| e.eq_ignore_ascii_case(now.email.trim())) { o.email = now.email; }
                 }
                 form.organizer_on_behalf = on_behalf;
+            } else {
+                return Err("Could not verify the shared calendar owner. No invitations were sent. Try saving again.".into());
             }
         }
     }
@@ -4868,6 +4870,23 @@ mod tests {
         assert!(panel.is_clean(), "acked panel with trailing whitespace/newline is clean");
         assert!(!panel.title_edited(), "trailing space on acked title is not treated as edited");
         assert!(!panel.notes_edited(), "trailing newline on acked notes is not treated as edited");
+    }
+
+    #[test]
+    fn backlog_unresolved_calendar_owner_stops_invitation() {
+        let start = NaiveDateTime::parse_from_str("2026-12-28T10:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+        let cal = json!({"id":"team~cal","_acc":"team","_rid":"cal","_shared":true,"_owner":"Team",
+            "name":"Team","myRights":{"mayReadItems":true,"mayWriteAll":true,"mayWriteOwn":true}});
+        let mut ed = Editor::new_event(start, start + chrono::Duration::hours(1), false, &[cal],
+            vec!["me@example.test".into()], "Etc/UTC".into(), Some("team~cal"));
+        ed.set_title("Meeting");
+        ed.add_guest_text("guest@example.test").unwrap();
+        let fake = jmap::Client::fake("https://mx.test", "me", &[calendar::CAL, "urn:ietf:params:jmap:principals"], |calls| {
+            if calls[0][0] == "Principal/get" { return Err("Unavailable".into()); }
+            panic!("must not submit the meeting with an unverified organizer")
+        });
+        let msg = run_save(&fake, &ed.save_out().unwrap(), None, 0).unwrap_err();
+        assert!(msg.contains("owner") && msg.contains("invitations"));
     }
 
     #[test]

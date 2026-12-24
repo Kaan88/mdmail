@@ -23,6 +23,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Reading: The open message shows when you replied. Click the date or press Alt+R in the reader to open that reply.
 - Replying also marks earlier unread messages in the conversation as read when marking on reply is on.
 - Replies can recognise a shared mailbox even when its name is not an address.
+- If the shared calendar owner cannot be verified, saving a meeting explains why invitations were not sent.
 
 ## 0.21.0 — 2026-12-21
 
