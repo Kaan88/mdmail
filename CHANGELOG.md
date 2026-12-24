@@ -5,7 +5,7 @@ GitHub release, its first line is the note Hub shows, and a release is refused w
 has no section here. Before tagging, rename "Unreleased" to the version and the date, for
 example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
-## Unreleased
+## 0.22.0 — 2026-12-24
 
 You can switch one message to light mode, open your reply from the message you answered and correct a mistyped address as you write. Merged Excel headings keep their full width.
 
@@ -18,7 +18,7 @@ You can switch one message to light mode, open your reply from the message you a
 - Composer: merged Excel cells span their rows and columns as you write and in the mail you send. Clear formatting removes cell colours and borders too.
 - Composer: copying a single row or column keeps it as a table. An empty Excel range pastes as cells even when Excel also offers a picture. Very large tables with few filled cells paste as text.
 - Attachments: more types of document, photo, archive and video are identified correctly when you send them.
-- Mail: links to ordinary sites such as www.dhl.de no longer warn when the text says dhl.de. Different sites on the same hosting service are easier to tell apart in link warnings, sender pictures and sender checks.
+- Mail: different sites on the same hosting service are easier to tell apart in link warnings, sender pictures and sender checks.
 - Mail: accented letters and punctuation show correctly in more messages, older text files and attachment names. A missing closing tag at the start of a message no longer hides the text or the quote in a reply.
 - Mail: changes to sender pictures are saved even if you quit straight away. When the computer wakes up, mdmail checks that a brand logo’s certificate is still valid before showing it.
 - Photos: pictures taken on a phone appear upright in mail, contacts and file previews.

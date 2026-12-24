@@ -123,8 +123,6 @@ planned, or delete it:
   conversation (card under 220 px), an open light card is laid out wider than a parked one and re-wraps once. The unread
   count of a message outside the loaded page can drop twice when a push refresh lands between Email/set's answer and the
   list update (clamped; the next refresh corrects it).
-- Before the next release: remove the CHANGELOG line about links such as www.dhl.de; that fault existed only inside
-  #176, never in a release.
 
 ## Flaky test: Servo drag selection on macOS (2026-12-21)
 
