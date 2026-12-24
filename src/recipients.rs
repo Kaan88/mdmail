@@ -10,6 +10,8 @@
 //!
 //! The pure parts live here; `chips.rs` wires them to the composer's recipient fields.
 
+pub(crate) mod domains;
+
 /// One recipient: an address, or a contact group carrying a snapshot of its members.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Recipient {
@@ -390,6 +392,13 @@ pub struct Sources {
 }
 
 impl Sources {
+    pub(crate) fn known_domains(&self, own: &[String]) -> std::sync::Arc<std::collections::HashSet<String>> {
+        let addresses = self.contacts.iter().chain(&self.recent).map(|(_, email)| email)
+            .chain(self.groups.iter().flat_map(|(_, _, group)| group.iter().map(|m| &m.email)))
+            .chain(own);
+        std::sync::Arc::new(addresses.filter_map(|a| a.rsplit_once('@').map(|(_, d)| d.to_ascii_lowercase())).collect())
+    }
+
     pub(crate) fn cache_contact_spellings(&mut self) {
         let mut names = crate::rte::spell::Names::new();
         for display in self.contacts.iter().map(|(name, _)| name).chain(&self.contacts_without_email) {

@@ -1446,6 +1446,7 @@ impl Shell {
         self.undo_stack.clear();
         self.clear_send_restore();
         self.comp.rcpt = None;
+        self.comp.known_domains = None;
         self.reset_masked_addresses();
         self.comp.ids_pending = None;
         self.comp.quitting = false;

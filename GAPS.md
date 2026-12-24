@@ -505,8 +505,8 @@ one: Stalwart 1.2.4 and 1.3.1 read it as UTC (`live_ics_utc_z_import`). What is 
   (Bulwark 1.24 has the same); `vacation_include_of` reads an `include` line inside the auto-reply's own text
   where no include block comes first; `post()` in `tools/upstream_watch.py` can cut a long issue inside a code
   block, which then shows the hidden marker.
-- **Ideas from the same releases, picked by the owner (2026-12-20):** "Did you mean gmail.com?" for a misspelt
-  mail domain; "You replied on ..." above an answered message; drag a message out as `.eml` (may need `winit`
+- **Ideas from the same releases, picked by the owner (2026-12-20):** Done (#176): a suggestion for a misspelt
+  mail domain. Still open: "You replied on ..." above an answered message; drag a message out as `.eml` (may need `winit`
   0.31, see `docs/CRATES-PLAN.md`); a reply marks the conversation's earlier unread mail read.
 - **Calendar ideas, for later with the other Bulwark items (owner, 2026-12-20):** show and edit event categories;
   a mark on private events; "this event is in the past, guests are not notified"; new task from a right-click on

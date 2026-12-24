@@ -479,6 +479,7 @@ pub struct CompState {
     writing_pop: Option<Popover>,
     /// The suggestions' sources (contacts, groups, recent recipients) of this session.
     pub rcpt: Option<Rc<Sources>>,
+    pub known_domains: Option<std::sync::Arc<std::collections::HashSet<String>>>,
     template_request: u64,
     /// Template images being uploaded (their cids), so a retry does not start a second upload.
     template_uploads: Vec<String>,
@@ -1356,12 +1357,20 @@ impl Shell {
         match &self.session {
             Session::Live { client, .. } => {
                 let c = client.clone();
+                let mut own = crate::own_addresses();
                 std::thread::spawn(move || {
                     let src = crate::chips::fetch_sources(&c);
+                    for login in crate::oauth::descriptors().unwrap_or_default() {
+                        own.extend(crate::other_addresses::for_login(&login.key));
+                        own.push(login.user);
+                        own.push(login.principal);
+                    }
+                    let domains = src.known_domains(&own);
                     post::hop(move |sh, _| {
                         if !sh.is_live(&c) { return; }
                         let src = Rc::new(src);
                         sh.cal_sources_arrived(&src);
+                        sh.comp.known_domains = Some(domains);
                         sh.comp.rcpt = Some(src);
                     });
                 });
@@ -1369,6 +1378,7 @@ impl Shell {
             Session::Demo { .. } => {
                 let mut sources = demo::recipients();
                 sources.cache_contact_spellings();
+                self.comp.known_domains = Some(sources.known_domains(&crate::own_addresses()));
                 self.comp.rcpt = Some(Rc::new(sources));
             }
             _ => {}
@@ -2176,6 +2186,13 @@ impl Shell {
                 k.armed = Some((f, i as usize));
                 k.chip_address = k.armed;
             },
+            CPart::FixDomain(f, i, domain) => {
+                if let Some(k) = self.composer.as_mut() {
+                    k.fix_domain(f, i as usize, domain);
+                    self.focus.focus(Fid::Comp(CPart::Field(f)));
+                    cx.request_redraw_all();
+                }
+            }
             CPart::ChipX(f, i) => if let Some(k) = self.composer.as_mut() { k.remove_chip(f, i as usize); },
             CPart::SuggPopup => {}
             CPart::Sugg(i) => if let Some(k) = self.composer.as_mut() {
@@ -3878,6 +3895,7 @@ impl Shell {
             if let Some(CPart::Field(f)) = k.last_focus { k.blur(f); }
             k.last_focus = now;
         }
+        k.known_domains = self.comp.known_domains.clone();
         composer::draw(p, &cols, &m, area, k, &look)
     }
 

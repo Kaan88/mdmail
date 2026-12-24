@@ -19,6 +19,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Reading: In dark mode, use the palette beside the sender or press Alt+L in the reader to switch just that message between light and dark.
 - Writing: Merged Excel headings span their columns in the rich editor and sent mail. Clear formatting also removes cell fills and borders.
 - Sender pictures: Quitting saves recent choices and a brand logo can expire while the computer sleeps.
+- Writing: If a recipient’s domain looks mistyped, click the suggested spelling beside it to correct that address.
 
 ## 0.21.0 — 2026-12-21
 
