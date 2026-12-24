@@ -835,7 +835,7 @@ mod tests {
         std::fs::write(&p, "old").unwrap();
         crate::settings::write_text(&p, "{\"new\":1}").unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"new\":1}");
-        assert!(!p.with_extension("json.tmp").exists(), "nothing left beside it");
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

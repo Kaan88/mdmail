@@ -280,9 +280,10 @@ mod tests {
         let s = saved(30, 40, 1200.0, 800.0);
         write_file(&p, &s);
         assert_eq!(read_file(&p), Some(s.clone()));
-        assert!(!dir.join("window.json.tmp").exists());
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
         write_file(&p, &Saved { maximized: true, ..s });
         assert!(read_file(&p).unwrap().maximized);
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
         std::fs::write(&p, "{ truncated").unwrap();
         assert_eq!(read_file(&p), None); // corrupt
         let _ = std::fs::remove_dir_all(&dir);
