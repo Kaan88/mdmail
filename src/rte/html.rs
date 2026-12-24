@@ -13,38 +13,69 @@ enum Tok {
     Text(String),
 }
 
+/// Decode just once for display. A bounded scan also keeps a run of stray
+/// ampersands linear. Unknown names stay exactly as written.
 pub fn decode_entities(s: &str) -> String {
-    if !s.contains('&') { return s.to_string(); }
+    if !s.contains('&') { return s.to_owned(); }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(p) = rest.find('&') {
-        out.push_str(&rest[..p]);
-        let after = &rest[p + 1..];
-        let end = after.find(';').filter(|&e| e <= 10);
-        let decoded = end.and_then(|e| {
-            let name = &after[..e];
-            let c = if let Some(num) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
-                u32::from_str_radix(num, 16).ok().and_then(char::from_u32)
-            } else if let Some(num) = name.strip_prefix('#') {
-                num.parse::<u32>().ok().and_then(char::from_u32)
-            } else {
-                Some(match name {
-                    "amp" => '&', "lt" => '<', "gt" => '>', "quot" => '"', "apos" => '\'', "nbsp" => '\u{a0}',
-                    "mdash" => '—', "ndash" => '–', "hellip" => '…', "copy" => '©', "reg" => '®', "trade" => '™',
-                    "rsquo" => '’', "lsquo" => '‘', "ldquo" => '“', "rdquo" => '”', "euro" => '€', "bull" => '•',
-                    "middot" => '·', "laquo" => '«', "raquo" => '»', "times" => '×', "deg" => '°', "zwnj" => '\u{200c}',
-                    _ => return None,
-                })
-            };
-            c.map(|c| (c, e))
-        });
-        match decoded {
-            Some((c, e)) => { out.push(c); rest = &after[e + 1..]; }
-            None => { out.push('&'); rest = after; }
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let end = rest.bytes().take(34).position(|b| b == b';');
+        if let Some(e) = end.filter(|&e| !rest[1..e].contains('&')) {
+            mail_parser::decoders::html::add_html_token(&mut out, &rest.as_bytes()[..=e], false);
+            rest = &rest[e + 1..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
         }
     }
     out.push_str(rest);
     out
+}
+
+/// First byte past a tag, ignoring '>' inside attribute values.
+pub(crate) fn past_tag(h: &str, start: usize) -> usize {
+    let mut quote = None;
+    for (i, b) in h[start + 1..].bytes().enumerate() {
+        match (quote, b) {
+            (None, b'"' | b'\'') => quote = Some(b),
+            (Some(q), _) if q == b => quote = None,
+            (None, b'>') => return start + i + 2,
+            _ => {}
+        }
+    }
+    h.len()
+}
+
+/// Return the body opener or the position after </head>. A body tag in
+/// script text, CSS, an attribute or a comment isn't a boundary.
+pub(crate) fn past_head(h: &str, mut at: usize) -> usize {
+    while let Some(i) = h[at..].find('<').map(|n| n + at) {
+        let tag = &h[i..];
+        if tag.starts_with("<!--") {
+            at = tag.find("-->").map_or(h.len(), |n| i + n + 3);
+            continue;
+        }
+        let name = tag[1..].split(|c: char| c.is_ascii_whitespace() || c == '>').next().unwrap_or("");
+        if name.eq_ignore_ascii_case("body") { return i; }
+        at = past_tag(h, i);
+        if name.eq_ignore_ascii_case("/head") { return at; }
+        if ["script", "style", "title", "xml", "noscript", "template"].iter().any(|t| t.eq_ignore_ascii_case(name)) {
+            let Some(close) = raw_close(h, at, name) else { return h.len() };
+            at = past_tag(h, close);
+        }
+    }
+    h.len()
+}
+
+fn raw_close(h: &str, at: usize, name: &str) -> Option<usize> {
+    h[at..].match_indices("</").map(|(i, _)| at + i).find(|&i| {
+        let end = i + 2 + name.len();
+        h.get(i + 2..end).is_some_and(|s| s.eq_ignore_ascii_case(name))
+            && h.as_bytes().get(end).is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+    })
 }
 
 fn tokenize(h: &str) -> Vec<Tok> { tokenize_with_raw_tags(h, false) }
@@ -101,16 +132,13 @@ fn tokenize_html(h: &str, preserve_raw_tags: bool, scan_head: bool) -> Vec<Tok> 
             // raw text elements
             if (matches!(name.as_str(), "style" | "script" | "title" | "xml") || (name == "head" && !scan_head))
                 && !self_close {
-                let close = format!("</{name}");
-                let lower = h[i.min(b.len())..].to_ascii_lowercase();
-                match lower.find(&close) {
-                    Some(e) => {
-                        if name == "style" && preserve_raw_tags { raw_style = Some(i..i + e); }
-                        i += e;
-                        i = h[i..].find('>').map(|x| i + x + 1).unwrap_or(b.len());
-                    }
-                    None => i = b.len(),
-                }
+                i = i.min(h.len());
+                if name == "head" {
+                    i = past_head(h, i);
+                } else if let Some(close) = raw_close(h, i, &name) {
+                    if name == "style" && preserve_raw_tags { raw_style = Some(i..close); }
+                    i = past_tag(h, close);
+                } else { i = h.len(); }
                 if !preserve_raw_tags { continue; }
             }
             out.push(Tok::Open { name, attrs, self_close, span: start..(j + 1).min(h.len()), raw_style });
@@ -1580,6 +1608,32 @@ mod tests {
         assert!(matches!(b[0].kind, Kind::Cell { row: 0, col: 0, header: true, .. }));
         assert!(matches!(b[3].kind, Kind::Cell { row: 1, col: 1, .. }));
         assert_eq!(b[4].text(), "after");
+    }
+
+    #[test]
+    fn named_entities_in_mail_and_import() {
+        let h = "<p>&uuml;&ouml;&ccedil;</p>";
+        assert_eq!(reader_text(h).trim(), "üöç");
+        assert_eq!(html_text(h).trim(), "üöç");
+        assert_eq!(texts(&import(h)), ["üöç"]);
+        assert_eq!(crate::html_to_text(h), "üöç");
+        assert_eq!(decode_entities("&unknown; &amp;lt; &#x26;"), "&unknown; &lt; &");
+    }
+
+    #[test]
+    fn numeric_entity_in_plain_summary() {
+        assert_eq!(crate::html_to_text("&#8217;"), "’");
+    }
+
+    #[test]
+    fn body_implicitly_ends_head() {
+        let h = "<head><title>hidden</title><style>p{}</style><BODY class='x'><p>visible</p></body>";
+        assert_eq!(reader_text(h).trim(), "visible");
+        assert_eq!(texts(&import(h)), ["visible"]);
+        assert_eq!(crate::rte::sanitize::quoted(h), "<p>visible</p>");
+        let nested = "<head><script>let s='<body>bad';</script><body>ok";
+        assert_eq!(reader_text(nested).trim(), "ok");
+        assert_eq!(crate::rte::sanitize::quoted(nested), "ok");
     }
 
     #[test]

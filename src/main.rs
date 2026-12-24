@@ -1271,7 +1271,11 @@ pub fn html_to_text(h: &str) -> String {
     let starts = |i: usize, pat: &str| b.get(i..i + pat.len()).is_some_and(|s| s.eq_ignore_ascii_case(pat.as_bytes()));
     while i < b.len() {
         if b[i] == b'<' {
-            for (open, close) in [("<style", "</style>"), ("<script", "</script>"), ("<head", "</head>")] {
+            if starts(i, "<head") && b.get(i + 5).is_some_and(|c| *c == b'>' || c.is_ascii_whitespace()) {
+                i = rte::html::past_head(h, rte::html::past_tag(h, i));
+                continue;
+            }
+            for (open, close) in [("<style", "</style>"), ("<script", "</script>")] {
                 if starts(i, open) {
                     if let Some(e) = (i..b.len()).find(|&j| starts(j, close)) { i = e; }
                 }
@@ -1284,7 +1288,7 @@ pub fn html_to_text(h: &str) -> String {
             i = next;
         }
     }
-    let out = out.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&");
+    let out = rte::html::decode_entities(&out).replace('\u{a0}', " ");
     let mut res = String::new();
     let mut blank = 0;
     for l in out.lines().map(str::trim) {

@@ -139,7 +139,7 @@ fn mapi_props(data: &[u8]) -> Vec<Prop<'_>> {
     out
 }
 
-/// A MAPI string: UTF-16 for PT_UNICODE, else UTF-8 when it is valid and Windows-1252-like when not.
+/// A MAPI string: UTF-16 for PT_UNICODE, else UTF-8 or a detected legacy encoding.
 fn mapi_string(v: &[u8], ty: u16) -> String {
     if ty & 0x0FFF == PT_UNICODE {
         let mut n = v.len() & !1;
@@ -152,10 +152,7 @@ fn mapi_string(v: &[u8], ty: u16) -> String {
 
 fn ansi(v: &[u8]) -> String {
     let v = v.strip_suffix(&[0]).unwrap_or(v);
-    match std::str::from_utf8(v) {
-        Ok(s) => s.to_string(),
-        Err(_) => v.iter().map(|&b| b as char).collect(),
-    }
+    crate::files_view::decoded_bytes(v, None, false)
 }
 
 /// Decode a winmail.dat. Anything that is not TNEF gives an empty result; a file cut off or
@@ -616,6 +613,15 @@ mod tests {
             f.extend(attr(LVL_ATTACHMENT, ATT_ATTACH_DATA, b"x"));
         }
         assert_eq!(parse(&f).attachments.len(), MAX_ATTACHMENTS);
+    }
+
+    #[test]
+    fn turkish_attachment_title() {
+        let mut f = header();
+        f.extend(attr(LVL_ATTACHMENT, ATT_ATTACH_RENDDATA, &[0; 14]));
+        f.extend(attr(LVL_ATTACHMENT, ATT_ATTACH_TITLE, b"Sipari\xfe \xddstanbul.txt\0"));
+        f.extend(attr(LVL_ATTACHMENT, ATT_ATTACH_DATA, b"x"));
+        assert_eq!(parse(&f).attachments[0].name, "Sipariş İstanbul.txt");
     }
 
     #[test]

@@ -74,6 +74,7 @@ mdshared-md-render = { git = "https://github.com/Kaan88/markdown-shared-rs", rev
 # features the toolkit already builds, so nothing new is compiled.
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
 mail-parser = { version = "1.0.4", features = ["full_encoding"] }
+chardetng = "1"
 # loads a library at run time: the AppImage engine (Linux) and the Servo engine (servo-reader)
 libloading = { version = "=0.8.9", optional = true }
 

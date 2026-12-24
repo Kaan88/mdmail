@@ -24,14 +24,6 @@ fn token_ok(v: &str) -> bool { !v.is_empty() && v.chars().all(|c| c.is_ascii_alp
 
 fn numeric(v: &str) -> bool { let v = v.trim().trim_end_matches('%'); !v.is_empty() && v.len() <= 5 && v.chars().all(|c| c.is_ascii_digit() || c == '.') }
 
-/// The named entities that can hide a character of a keyword or a scheme.
-const NAMED: &[(&str, char)] = &[
-    ("amp", '&'), ("quot", '"'), ("apos", '\''), ("lt", '<'), ("gt", '>'), ("lpar", '('), ("rpar", ')'), ("colon", ':'), ("semi", ';'),
-    ("sol", '/'), ("bsol", '\\'), ("lowbar", '_'), ("period", '.'), ("comma", ','), ("num", '#'), ("percnt", '%'), ("excl", '!'),
-    ("equals", '='), ("plus", '+'), ("Tab", '\t'), ("NewLine", '\n'), ("nbsp", ' '), ("lbrack", '['), ("rbrack", ']'), ("lsqb", '['), ("rsqb", ']'),
-    ("lcub", '{'), ("rcub", '}'), ("hyphen", '-'), ("dash", '-'), ("commat", '@'), ("quest", '?'), ("ast", '*'), ("grave", '`'),
-];
-
 /// `v` with every entity decoded (numeric, hex, named), again and again until nothing changes.
 pub fn decode_entities(v: &str) -> String {
     let mut cur = v.to_string();
@@ -53,12 +45,24 @@ fn decode_once(v: &str) -> String {
         let end = body.find(|c: char| !c.is_ascii_alphanumeric() && c != '#').unwrap_or(body.len());
         let name = &body[..end];
         let semi = body[end..].starts_with(';');
+        // Security checks also recognise missing semicolons and normalise
+        // spaces and dashes that can disguise a CSS keyword.
         let ch = if let Some(num) = name.strip_prefix('#') {
             let n = match num.strip_prefix(['x', 'X']) { Some(h) => u32::from_str_radix(h, 16).ok(), None => num.parse::<u32>().ok() };
             n.and_then(char::from_u32).filter(|c| *c != '\0')
-        } else if semi || matches!(name, "amp" | "lt" | "gt" | "quot") {
-            NAMED.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
-        } else { None };
+        } else if semi {
+            match name {
+                "nbsp" => Some(' '),
+                "hyphen" | "dash" => Some('-'),
+                _ => {
+                    mail_parser::decoders::html::add_html_token(&mut out, &rest.as_bytes()[..end + 2], false);
+                    rest = &rest[end + 2..];
+                    continue;
+                }
+            }
+        } else {
+            match name { "amp" => Some('&'), "lt" => Some('<'), "gt" => Some('>'), "quot" => Some('"'), _ => None }
+        };
         match ch {
             Some(c) => { out.push(c); rest = &rest[1 + end + usize::from(semi)..]; }
             None => { out.push('&'); rest = &rest[1..]; }
@@ -412,6 +416,10 @@ pub(super) fn clean(h: &str, draft_marks: &[String], rich: bool, keep_cid: &impl
             if *t == name {
                 if closing { if *depth == 0 { skip = None; } else { *depth -= 1; } } else if !attrs.trim_end().ends_with('/') { *depth += 1; }
             }
+            continue;
+        }
+        if name == "head" && !closing && !attrs.trim_end().ends_with('/') {
+            i = super::html::past_head(h, i);
             continue;
         }
         if DROP_WITH_CONTENT.contains(&name.as_str()) {
