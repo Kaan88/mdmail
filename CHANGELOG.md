@@ -7,32 +7,31 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-- Calendar: meetings in Vancouver, Edmonton and Winnipeg show the right winter time after the 2026 clock changes.
-- Mail: sender icons and link warnings distinguish sites on shared domains. An unrelated site on the same service can no longer vouch for a sender.
-- Reading and replying: accented letters and punctuation display correctly, even in older Turkish files and attachment names. A missing closing head tag no longer hides the message.
-- Composer: recipient search finds names without accents, including Turkish names. More attachments go out with their correct file type.
-- Photos: phone pictures appear upright in mail, file previews and contacts.
-- Settings and calendar: saving no longer overwrites a temporary file used by another save.
-- Mail: Moving the pointer and scrolling large folders no longer rebuilds every row key for each frame.
-- Mail: Opening a cached message reuses its prepared text and HTML, and only copies nearby message IDs for preloading.
-- Mail: An oversized push notification now closes the stream before it can fill memory.
-- Reading: In dark mode, use the palette beside the sender or press Alt+L in the reader to switch just that message between light and dark.
-- Writing: Merged Excel headings span their columns in the rich editor and sent mail. Clear formatting also removes cell fills and borders.
-- Sender pictures: Quitting saves recent choices and a brand logo can expire while the computer sleeps.
-- Writing: If a recipient’s domain looks mistyped, click the suggested spelling beside it to correct that address.
-- Reading: The open message shows when you replied. Click the date or press Alt+R in the reader to open that reply.
-- Replying also marks earlier unread messages in the conversation as read when marking on reply is on.
-- Replies can recognise a shared mailbox even when its name is not an address.
-- If the shared calendar owner cannot be verified, saving a meeting explains why invitations were not sent.
-- Shared mailboxes with the same account ID on different servers keep their own addresses.
-- When a server refuses a signature, you see its reason when available.
-- A reply that is still loading in a conversation no longer opens over another task.
-- Saving filters keeps plugin requirements and end markers, even with braces or include lines inside multiline text.
-- Custom vCard fields survive import and export. Editing a contact keeps birthdays without a year.
-- Changes to trusted senders update the open message. Warnings stay with the signed-in account.
-- The account colour selector matches older settings. Inbox sync sees older login-specific folder choices. A rejected forwarding change still warns before you leave.
-- Admin and retention links reach the matching settings. Opening a field menu during a selection no longer picks an item on release. Dragging to the current folder no longer promises a move.
-- A copied row or column stays a table. Empty spreadsheet grids take priority over pictures, and merged headings keep their span. Oversized sparse tables paste as text.
+You can switch one message to light mode, open your reply from the message you answered and correct a mistyped address as you write. Merged Excel headings keep their full width.
+
+- Reading: in the dark theme, click the palette beside the sender or press Alt+L to see the original light message. If you usually read mail in light mode, the same button makes it dark. The next message follows your usual setting.
+- Reading: when mdmail finds your reply in Sent, the message shows when you replied. Click the date or press Alt+R to open the reply.
+- Reply: if “Mark as read after replying or forwarding” is on, sending a reply marks earlier messages in the conversation as read too. The list and unread counts update together.
+- Reply: if you start something else while a message in a conversation is loading, a reply no longer opens over it.
+- Composer: if you mistype a common mail provider’s name, click the suggestion beside the address to correct it. Addresses from the message you reply to or forward are left alone.
+- Composer: you can find a recipient without typing the accents in their name. This also works with Turkish names.
+- Composer: merged Excel cells span their rows and columns as you write and in the mail you send. Clear formatting removes cell colours and borders too.
+- Composer: copying a single row or column keeps it as a table. An empty Excel range pastes as cells even when Excel also offers a picture. Very large tables with few filled cells paste as text.
+- Attachments: more types of document, photo, archive and video are identified correctly when you send them.
+- Mail: links to ordinary sites such as www.dhl.de no longer warn when the text says dhl.de. Different sites on the same hosting service are easier to tell apart in link warnings, sender pictures and sender checks.
+- Mail: accented letters and punctuation show correctly in more messages, older text files and attachment names. A missing closing tag at the start of a message no longer hides the text or the quote in a reply.
+- Mail: changes to sender pictures are saved even if you quit straight away. When the computer wakes up, mdmail checks that a brand logo’s certificate is still valid before showing it.
+- Photos: pictures taken on a phone appear upright in mail, contacts and file previews.
+- Calendar: meetings in Vancouver, Edmonton and Winnipeg show the right winter time after the clock changes in 2026.
+- Contacts: exporting a contact and importing it again keeps custom fields.
+- Signatures: when the server refuses a signature, you see the reason it gives.
+- Settings › Filters: saving a filter keeps rules added by other tools, including rules whose text contains braces or looks like another rule.
+- Reading: allowing pictures from a sender takes effect on the open message. A warning about contacts stays with the account it belongs to.
+- Settings: the account colour choice matches the tint shown in the list. Older folder choices for a login carry over to Inbox sync.
+- Settings › Out of office: if the server refuses a forwarding change, you still get a warning before leaving an unsaved change to Keep in inbox.
+- Settings: shortcuts to the administrator key and the Trash retention note now go straight to those settings. Opening a menu while selecting text no longer chooses an item when you release the mouse.
+- Folders: dragging mail onto a folder it already belongs to no longer offers to move it there.
+- Mail: mdmail stops reading an unusually large new mail alert before it can fill up memory.
 
 ## 0.21.0 — 2026-12-21
 
