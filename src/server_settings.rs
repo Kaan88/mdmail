@@ -2667,7 +2667,7 @@ pub enum Edit {
 pub fn apply_edit(field: &str, value: &Value, k: &mut Cache) -> Edit { apply_edit_in(field, value, k, crate::vacation::user_tz()) }
 
 /// [`apply_edit`] with the dates read in `tz`.
-fn apply_edit_in(field: &str, value: &Value, k: &mut Cache, tz: chrono_tz::Tz) -> Edit {
+fn apply_edit_in(field: &str, value: &Value, k: &mut Cache, tz: crate::zone::Tz) -> Edit {
     use crate::vacation as vac;
     // not loaded, or another account's: nothing to edit
     if !vac_current(k) { return Edit::Local; }
@@ -4310,7 +4310,7 @@ mod tests {
     fn editing_one_date_keeps_the_other_at_its_stored_instant() {
         // 2026-10-25 01:30Z is 02:30 CET, the second 02:30 of that night in Berlin; read again from
         // its text it would be the first (00:30Z)
-        let berlin: chrono_tz::Tz = "Europe/Berlin".parse().unwrap();
+        let berlin: crate::zone::Tz = "Europe/Berlin".parse().unwrap();
         let shown = crate::vacation::show_moment("2026-10-25T01:30:00.000Z", berlin);
         assert_eq!(shown, "2026-10-25 02:30");
         assert_eq!(crate::vacation::parse_moment(&shown, berlin).unwrap().as_deref(), Some("2026-10-25T00:30:00.000Z"));
@@ -4646,7 +4646,7 @@ mod tests {
 
     #[test]
     fn typing_a_date_and_time_is_never_rewritten_under_the_caret() {
-        let berlin: chrono_tz::Tz = "Europe/Berlin".parse().unwrap();
+        let berlin: crate::zone::Tz = "Europe/Berlin".parse().unwrap();
         let shared: Shared = Arc::new(Mutex::new(vac_cache(false, "x")));
         let prefs = crate::settings::Settings::with_prefs(Default::default());
         let typed = "2026-10-05 08:30";

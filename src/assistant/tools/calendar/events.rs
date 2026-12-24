@@ -400,7 +400,7 @@ pub(super) fn rule_patch(rule: Option<recur::Rule>, e: Option<&Value>, patch: &m
 // ---------------- the editor's other fields ----------------
 
 /// The time zone `a` asks for. All-day events have none, as in the editor.
-pub(super) fn requested_zone(a: &Value, all_day: bool) -> Result<Option<chrono_tz::Tz>, String> {
+pub(super) fn requested_zone(a: &Value, all_day: bool) -> Result<Option<crate::zone::Tz>, String> {
     let Some(v) = given(a, "timeZone") else { return Ok(None) };
     let zone = v.as_str().and_then(|s| recur::tz_of(s.trim())).ok_or("Give timeZone as an IANA time zone such as Europe/Paris.")?;
     if all_day { return Err("An all-day event has no time zone: leave timeZone out.".into()); }

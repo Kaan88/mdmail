@@ -395,7 +395,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn istanbul() -> chrono_tz::Tz {
+    fn istanbul() -> crate::zone::Tz {
         "Europe/Istanbul".parse().unwrap()
     }
 
@@ -418,7 +418,7 @@ mod tests {
     #[test]
     fn short_dates() {
         assert_eq!(short_date_in("2026-11-25T09:05:00Z", &istanbul()), "2026-11-25T12:05+03:00");
-        let ny: chrono_tz::Tz = "America/St_Johns".parse().unwrap();
+        let ny: crate::zone::Tz = "America/St_Johns".parse().unwrap();
         assert_eq!(short_date_in("2026-01-05T12:00:00Z", &ny), "2026-01-05T08:30-03:30");
         assert_eq!(short_date_in("2026-01-05T12:00:00Z", &chrono::Utc), "2026-01-05T12:00+00:00");
         assert_eq!(short_date_in("", &chrono::Utc), "");

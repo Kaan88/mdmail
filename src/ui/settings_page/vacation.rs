@@ -36,7 +36,7 @@ pub(crate) fn rows(k: &Cache, out: Vec<SettingRow>) -> Vec<SettingRow> {
     rows_at(k, out, chrono::Utc::now(), crate::vacation::user_tz())
 }
 
-fn rows_at(k: &Cache, mut out: Vec<SettingRow>, now: chrono::DateTime<chrono::Utc>, tz: chrono_tz::Tz) -> Vec<SettingRow> {
+fn rows_at(k: &Cache, mut out: Vec<SettingRow>, now: chrono::DateTime<chrono::Utc>, tz: crate::zone::Tz) -> Vec<SettingRow> {
     use crate::vacation as vac;
     out.push(row("section", "", "Out of office", "Sends an automatic reply to people who write to you while you are away.", "", false));
     // another account's reply is never shown (an edit would write it to this one)
@@ -971,7 +971,7 @@ mod tests {
     #[test]
     fn reply_and_forwarding_outside_their_dates_say_ended_or_starts_in_user_zone() {
         let shared = live(true);
-        let tz: chrono_tz::Tz = "Europe/Berlin".parse().unwrap();
+        let tz: crate::zone::Tz = "Europe/Berlin".parse().unwrap();
         let ts = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc);
         {
             let mut cache = shared.lock().unwrap();

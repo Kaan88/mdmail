@@ -10,7 +10,7 @@
 use crate::jmap::Client;
 use crate::sieve;
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
-use chrono_tz::Tz;
+use crate::zone::Tz;
 use serde_json::{json, Value};
 
 pub const MESSAGE_TEMPLATES: [&str; 3] = ["Brief absence", "Returning on a date", "Limited email access"];
@@ -627,7 +627,7 @@ pub fn check_message(enabled: bool, subject: &str, text: &str, html: Option<&str
 // ---------------------------------------------------------------------------------------------
 
 /// The user's time zone (the system's), UTC when unknown.
-pub fn user_tz() -> Tz { crate::platform::local_tz().parse().unwrap_or(chrono_tz::UTC) }
+pub fn user_tz() -> Tz { crate::platform::local_tz().parse().unwrap_or_else(|_| "UTC".parse().unwrap()) }
 
 /// The first moment of `day` in `tz`: midnight, or, where the clocks go forward at midnight
 /// (America/Santiago, America/Havana...), the first time of the day that exists.

@@ -38,6 +38,7 @@ mod cal_extra;
 mod cal_fmt;
 mod feed_guard;
 mod recurrence;
+mod zone;
 mod reminders;
 mod compose;
 mod classification;

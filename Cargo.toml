@@ -16,7 +16,8 @@ hyper = { version = "1", default-features = false, features = ["http1"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 chrono = "0.4"
-chrono-tz = "0.10"
+jiff = { version = "1.1", default-features = false, features = ["std"] }
+jiff-tzdb = "1"
 base64 = "0.22"
 sha2 = "0.11"
 crc32fast = "1"

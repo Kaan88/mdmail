@@ -5,6 +5,10 @@ GitHub release, its first line is the note Hub shows, and a release is refused w
 has no section here. Before tagging, rename "Unreleased" to the version and the date, for
 example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
+## Unreleased
+
+- Calendar: meetings in Vancouver, Edmonton and Winnipeg show the right winter time after the 2026 clock changes.
+
 ## 0.21.0 — 2026-12-21
 
 Tables pasted from Excel keep their column widths and cell looks, known senders keep their picture, every AI connection can fetch its list of models, the filter under the pointer is readable again, and Save on the AI Assistant page stands right under its settings.

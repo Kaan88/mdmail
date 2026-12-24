@@ -91,7 +91,7 @@ pub fn elapsed_duration_string(secs: i64) -> String {
 
 // ---------------- time zones ----------------
 
-pub fn tz_of(name: &str) -> Option<chrono_tz::Tz> { name.parse::<chrono_tz::Tz>().ok() }
+pub fn tz_of(name: &str) -> Option<crate::zone::Tz> { name.parse::<crate::zone::Tz>().ok() }
 
 /// A wall clock in `zone` (None or unknown: floating) as the user's local wall clock.
 pub fn zone_to_local(wall: NaiveDateTime, zone: Option<&str>) -> NaiveDateTime {
@@ -130,7 +130,7 @@ pub fn local_to_zone(local: NaiveDateTime, zone: Option<&str>) -> NaiveDateTime 
 }
 
 /// Every IANA zone name, for the editor's time-zone picker.
-pub fn all_zones() -> Vec<&'static str> { chrono_tz::TZ_VARIANTS.iter().map(|z| z.name()).collect() }
+pub fn all_zones() -> Vec<&'static str> { jiff_tzdb::available().collect() }
 
 /// Zones matching a typed query (case-insensitive, "new york" finds America/New_York).
 pub fn search_zones(q: &str, max: usize) -> Vec<String> {
@@ -765,6 +765,31 @@ mod tests {
     fn count_left_after_split() {
         let r = Rule::parse(&json!({"frequency": "daily", "count": 10}));
         assert_eq!(occurrences_before(dt("2026-11-01T09:00:00"), &r, dt("2026-11-04T09:00:00")), 3);
+    }
+
+    #[test]
+    fn canadian_winter_uses_the_2026_rules() {
+        let noon = dt("2027-01-15T12:00:00");
+        let offsets = ["America/Vancouver", "America/Edmonton", "America/Winnipeg"].map(|zone| {
+            (noon.and_utc().timestamp_millis() - zone_to_utc_ms(noon, Some(zone))) / 3_600_000
+        });
+        assert_eq!(offsets, [-7, -6, -5]);
+    }
+
+    #[test]
+    fn named_zones_keep_gaps_folds_and_recurring_wall_times() {
+        let ny = Some("America/New_York");
+        let ms = |s: &str| dt(s).and_utc().timestamp_millis();
+        assert_eq!(zone_to_utc_ms(dt("2025-01-01T12:00:00"), Some("Europe/Istanbul")), ms("2025-01-01T09:00:00"));
+        assert_eq!(zone_to_utc_ms(dt("2026-03-08T02:30:00"), ny), ms("2026-03-08T07:30:00"));
+        assert_eq!(zone_to_utc_ms(dt("2026-11-01T01:30:00"), ny), ms("2026-11-01T05:30:00"));
+        for hour in ["05", "06"] {
+            assert_eq!(utc_ms_to_wall(ms(&format!("2026-11-01T{hour}:30:00")), ny), Some(dt("2026-11-01T01:30:00")));
+        }
+        let event = json!({"start":"2026-03-07T09:00:00", "timeZone":ny, "recurrenceRule":{"frequency":"daily","count":2}});
+        let starts: Vec<_> = occurrences(&event, dt("2026-03-07T00:00:00"), dt("2026-03-10T00:00:00"))
+            .iter().map(|o| o.utc_span.unwrap().0).collect();
+        assert_eq!(starts, [ms("2026-03-07T14:00:00"), ms("2026-03-08T13:00:00")]);
     }
 
     #[test]
