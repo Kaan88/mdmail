@@ -2870,8 +2870,10 @@ pub(super) fn update_ready_notice(announced: &mut String, ready: bool, version: 
 /// changes who is trusted), and the Privacy page drawn again from the book as read (unless
 /// something is being typed).
 pub(super) fn trustbook_done() -> crate::trustbook::Finished {
-    Arc::new(|msg: Option<Result<String, String>>| {
+    let session = crate::trustbook::generation();
+    Arc::new(move |msg: Option<Result<String, String>>| {
         post::hop(move |sh, cx| {
+            if crate::trustbook::generation() != session { return; }
             if let Some(t) = msg { sh.status = match t { Ok(t) => Status::success(t), Err(t) => Status::warning(t) }; }
             if crate::redecide_remote() { sh.show_page(); }
             sh.refresh_banners();

@@ -3077,6 +3077,9 @@ impl Shell {
             self.pim_reconnect_pending.insert(view);
             return;
         }
+        if view == Contacts {
+            crate::trustbook::refresh(settings_view::trustbook_done(), client.clone(), true);
+        }
         let contacts_refresh = (view == Contacts).then(crate::contacts::begin_refresh);
         let calendar_revision = self.cal.task_revision();
         std::thread::spawn(move || {

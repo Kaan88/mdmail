@@ -25,9 +25,6 @@ partial, 55 deferred and 59 wont-do.
 5. **Missing Bulwark and Stalwart features (for later).** 68 numbered candidates from the settings
    audit, none picked yet: [docs/MISSING-FEATURES-2026-12.md](docs/MISSING-FEATURES-2026-12.md).
 6. **Settings fixes leftovers (S).** Rare cases left after the Fable reviews of #47–#52:
-   - Trusted senders: under the Block policy, "Always from this sender" can be blocked again if the
-     address book read lands first. A failed book read of the previous account can show its warning
-     in the new session. Nothing re-reads the book when contacts change on the server [#47].
    - "Tell accounts apart": a Bulwark `true` shows as "Coloured dot" in the select, while the list
      draws a tint. A selection still under a legacy alias key isn't seen by Inbox sync until
      `migrate_all_folders` runs [#48].

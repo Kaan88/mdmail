@@ -2364,7 +2364,9 @@ impl Shell {
                 } else {
                     let c = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
                     let on = crate::trustbook::setting_on(&settings::snapshot());
-                    let done: crate::trustbook::Finished = Arc::new(|msg: Option<Result<String, String>>| { post::hop(move |sh, cx| { if let Some(t) = msg { sh.status = match t { Ok(t) => Status::success(t), Err(t) => Status::warning(t) }; } cx.request_redraw_all(); }); });
+                    // A simultaneous book load may have reblocked this page before
+                    // the write finished. Decide again using the updated permissions.
+                    let done = super::settings_view::trustbook_done();
                     crate::trustbook::trust_sender(done, c, from, on);
                 }
             }

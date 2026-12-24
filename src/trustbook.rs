@@ -315,7 +315,7 @@ static FLIGHT: Mutex<()> = Mutex::new(());
 /// A load is running; a burst of pushes starts one. A forced refresh asked for meanwhile runs once
 /// more afterwards, with what it was asked with.
 static LOADING: AtomicBool = AtomicBool::new(false);
-type Again = (u64, Arc<Client>);
+type Again = (u64, Arc<Client>, Finished);
 static AGAIN: Mutex<Option<Again>> = Mutex::new(None);
 /// (account key, address) that could not be filed this session: not tried (or told about) again
 /// on every push. Forgotten at sign-out and when the user turns the setting off and on.
@@ -654,7 +654,7 @@ pub fn refresh(done: Finished, c: Arc<Client>, force: bool) {
         let tried = k.tried.as_ref().is_some_and(|(key, t)| *key == c.state_key() && recent(t));
         if !force && (tried || (mine(&k, &c) && k.at.as_ref().is_some_and(recent))) { return; }
     }
-    let ask = (generation(), c);
+    let ask = (generation(), c, done);
     if LOADING.swap(true, Ordering::SeqCst) {
         if force { *AGAIN.lock().unwrap_or_else(|e| e.into_inner()) = Some(ask); }
         return;
@@ -663,10 +663,10 @@ pub fn refresh(done: Finished, c: Arc<Client>, force: bool) {
         let mut guard = Some(Running);
         let mut ask = Some(ask);
         loop {
-            while let Some((gen, c)) = ask.take() {
+            while let Some((gen, c, done)) = ask.take() {
                 // the secret store and the session pool are read here, not on the UI thread
                 let single = single_account(&c);
-                let res = load(&c, true, gen, single).err().filter(|e| first_time(e));
+                let res = load(&c, true, gen, single).err().filter(|e| live(gen) && current(&c) && first_time(e));
                 done(res.map(|e| Err(format!("Trusted senders address book: {e}"))));
                 ask = AGAIN.lock().unwrap_or_else(|e| e.into_inner()).take();
             }
@@ -1186,10 +1186,10 @@ b@example.test".into());
         LOADING.store(true, Ordering::SeqCst);
         refresh(done.clone(), c.clone(), false);
         assert!(AGAIN.lock().unwrap().is_none(), "unforced: dropped");
-        refresh(done, c.clone(), true);
+        refresh(done.clone(), c.clone(), true);
         let parked = AGAIN.lock().unwrap().take();
         LOADING.store(false, Ordering::SeqCst);
-        assert!(parked.is_some_and(|(gen, a)| gen == generation() && Arc::ptr_eq(&a, &c)), "forced: run when that load ends");
+        assert!(parked.is_some_and(|(gen, a, callback)| gen == generation() && Arc::ptr_eq(&a, &c) && Arc::ptr_eq(&callback, &done)), "forced: run when that load ends");
         clear();
     }
 

@@ -29,6 +29,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - A reply that is still loading in a conversation no longer opens over another task.
 - Saving filters keeps plugin requirements and end markers, even with braces or include lines inside multiline text.
 - Custom vCard fields survive import and export. Editing a contact keeps birthdays without a year.
+- Changes to trusted senders update the open message. Warnings stay with the signed-in account.
 
 ## 0.21.0 — 2026-12-21
 
