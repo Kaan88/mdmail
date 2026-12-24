@@ -508,6 +508,7 @@ pub struct Composer {
     /// The own domains, for the external-recipient mark.
     pub own_domains: Vec<String>,
     pub(super) known_domains: Option<std::sync::Arc<std::collections::HashSet<String>>>,
+    original_participants: std::sync::Arc<std::collections::HashSet<String>>,
     domain_matches: std::collections::HashMap<String, Option<&'static str>>,
     /// The bin was pressed once on a draft with something in it: a second press within
     /// [`DISCARD_ARM`] discards (the note asks for it).
@@ -685,7 +686,7 @@ impl Composer {
             // closing, parking or quitting it untouched writes nothing over that draft
             keep_draft: compose::reopened() && compose::assistant_replaces().is_none(),
             last_focus: None,
-            known_domains: None, domain_matches: Default::default(),
+            known_domains: None, original_participants: compose::original_participants(), domain_matches: Default::default(),
             own_domains: crate::trust::own_domains(&crate::identity_addresses()),
             discard_armed: None,
             compact: false,
@@ -950,6 +951,8 @@ impl Composer {
     }
 
     fn domain_hint(&mut self, email: &str) -> Option<&'static str> {
+        // This exclusion belongs to the address, even on a domain cache hit.
+        if !self.original_participants.is_empty() && self.original_participants.contains(&email.trim().to_ascii_lowercase()) { return None; }
         let domain = email.rsplit_once('@')?.1.to_ascii_lowercase();
         if self.known_domains.as_ref()?.contains(&domain) || self.own_domains.contains(&domain) { return None; }
         if let Some(hit) = self.domain_matches.get(&domain) { return *hit; }
@@ -5920,6 +5923,26 @@ mod tests {
         let c = Composer::new("Draft", "", &opening);
         assert!(c.format_editor().is_none());
         assert!(compose::outgoing(&c.form()).html.is_none());
+    }
+
+    #[test]
+    fn review_original_participants_get_no_domain_hint() {
+        let msg = serde_json::json!({"id":"original",
+            "from":[{"email":"sender@gmial.com"}], "replyTo":[{"email":"reply@gmail.co"}],
+            "to":[{"email":"to@hotnail.com"}], "cc":[{"email":"cc@outllok.con"}]});
+        for kind in [compose::ComposeKind::Reply, compose::ComposeKind::ReplyAll, compose::ComposeKind::Forward] {
+            let o = compose::start(kind, Some(&msg), "", &[]);
+            let mut c = Composer::new("", "original", &o);
+            c.known_domains = Some(Default::default());
+            assert_eq!(c.domain_hint("other@gmial.com"), Some("gmail.com"));
+            for original in ["Sender@GMIAL.com", "reply@gmail.co", "to@hotnail.com", "cc@outllok.con"] {
+                assert!(c.domain_hint(original).is_none());
+            }
+        }
+        let o = compose::start(compose::ComposeKind::New, None, "", &[]);
+        let mut c = Composer::new("", "", &o);
+        c.known_domains = Some(Default::default());
+        assert_eq!(c.domain_hint("sender@gmial.com"), Some("gmail.com"));
     }
 
     #[test]

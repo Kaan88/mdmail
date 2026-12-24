@@ -7,6 +7,12 @@ const PROVIDERS: &[&str] = &[
     "gmx.de", "gmx.net", "web.de", "yandex.com", "yandex.ru", "mail.ru", "aol.com",
 ];
 
+// Real providers and regional addresses that are never typo candidates.
+const NO_HINT: &[&str] = &[
+    "ymail.com", "rocketmail.com", "mail.com", "email.com", "gmx.at", "gmx.ch",
+    "mail.ua", "yandex.ua", "yandex.by", "yandex.kz", "live.ca", "live.cn", "live.no",
+];
+
 /// Restricted Damerau-Levenshtein distance: typing adjacent letters out of order
 /// is one slip. Inputs are short ASCII domains.
 fn distance(input: &[u8], target: &[u8]) -> usize {
@@ -33,7 +39,11 @@ pub(crate) fn suggest_domain(input: &str, known: &HashSet<String>) -> Option<&'s
     let domain = input.to_ascii_lowercase();
     let (host, suffix) = domain.split_once('.')?;
     if suffix.contains('.') || host.is_empty() || suffix.is_empty()
-        || known.contains(&domain) || PROVIDERS.contains(&domain.as_str()) { return None; }
+        || known.contains(&domain) || NO_HINT.contains(&domain.as_str()) { return None; }
+    // A familiar name may have its own regional service. The one requested
+    // exception is a dropped final m in gmail.com.
+    if domain == "gmail.co" { return Some("gmail.com"); }
+    if PROVIDERS.iter().any(|p| p.split_once('.').is_some_and(|(name, _)| host == name)) { return None; }
     let mut best = None;
     let mut limit = 3;
     for &candidate in PROVIDERS {
@@ -48,6 +58,20 @@ pub(crate) fn suggest_domain(input: &str, known: &HashSet<String>) -> Option<&'s
         else if d == limit { best = None; }
     }
     best
+}
+
+#[test]
+fn review_real_mail_providers_are_never_corrected() {
+    let known = HashSet::new();
+    for domain in ["ymail.com", "rocketmail.com", "mail.com", "email.com", "gmx.at", "gmx.ch",
+        "mail.ua", "yandex.ua", "yandex.by", "yandex.kz", "live.ca", "live.cn", "live.no",
+        "protonmail.ch", "yahoo.ca", "YAHOO.CO", "hotmail.ca", "gmail.de", "yandex.fr"] {
+        assert!(suggest_domain(domain, &known).is_none());
+    }
+    for (input, expected) in [("gmial.com", "gmail.com"), ("gmail.co", "gmail.com"),
+        ("hotnail.com", "hotmail.com"), ("outllok.con", "outlook.com")] {
+        assert_eq!(suggest_domain(input, &known), Some(expected));
+    }
 }
 
 #[test]

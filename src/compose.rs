@@ -23,6 +23,8 @@ struct State {
     draft_id: Option<String>,
     draft_account: Option<String>,
     answering: Option<String>,
+    // Per draft, including when parked or restored after Undo send.
+    original_participants: std::sync::Arc<std::collections::HashSet<String>>,
     forwarding: bool,
     assistant_origins: Vec<crate::assistant::tools::mail::MessageId>,
     in_reply_to: Vec<String>,
@@ -1269,6 +1271,18 @@ fn start_with_other_addresses(kind: ComposeKind, m: Option<&Value>, me: &str, mi
     start_with_context(kind, m, me, mine, other_addresses, None)
 }
 
+fn remember_participants(m: &Value) {
+    let addresses = ["from", "replyTo", "to", "cc"].into_iter()
+        .flat_map(|key| m[key].as_array().into_iter().flatten())
+        .filter_map(|a| a["email"].as_str())
+        .map(|email| email.trim().to_ascii_lowercase()).collect();
+    ST.with(|s| s.borrow_mut().original_participants = std::sync::Arc::new(addresses));
+}
+
+pub(crate) fn original_participants() -> std::sync::Arc<std::collections::HashSet<String>> {
+    ST.with(|s| s.borrow().original_participants.clone())
+}
+
 fn start_with_context(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String], other_addresses: Vec<String>, shared_mailbox: Option<&str>) -> Opening {
     let only = QUOTE_NEXT.with(|q| q.borrow_mut().take()).filter(|t| !t.trim().is_empty());
     reset();
@@ -1279,6 +1293,7 @@ fn start_with_context(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[St
     // replies and forwards come from the identity the message reached (Bulwark)
     o.reply = match (&kind, m) {
         (ComposeKind::Reply | ComposeKind::ReplyAll | ComposeKind::Forward, Some(m)) => {
+            remember_participants(m);
             let sender = m["from"][0]["email"].as_str().unwrap_or("").to_string();
             let all: Vec<Value> = ["to", "cc", "bcc"].iter().flat_map(|k| m[*k].as_array().cloned().unwrap_or_default()).collect();
             let delim = crate::settings::str_pref("subAddressDelimiter", "+");
@@ -1659,6 +1674,8 @@ pub fn draft_priority(m: &Value) -> i8 {
 /// (`rte::set_image_bytes`).
 pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
     reset();
+    // A saved reply may only carry the addresses retained in the draft.
+    if m["inReplyTo"][0].is_string() { remember_participants(m); }
     let rich_attachments = crate::jmap::rich_draft_attachments(m);
     pin_editor_mode(rich_attachments.is_some() || configured_editor_mode());
     let _mode = rich_attachments.as_ref().map(|_| RichEditorScope::for_mode(true));
