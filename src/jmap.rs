@@ -3365,11 +3365,13 @@ impl Client {
         if resp.status() == 401 { return Err(self.reject()); }
         if !resp.status().is_success() { return Err(format!("Push failed ({})", resp.status())); }
         if !on_event(PushEvent::Open) { return Ok(()); }
-        let reader = std::io::BufReader::new(resp);
+        let mut reader = std::io::BufReader::new(resp);
         let mut parser = SseParser::default();
-        for line in std::io::BufRead::lines(reader) {
-            let line = line.map_err(e)?;
-            if let Some(ev) = parser.line(&line) {
+        let mut line = String::new();
+        while read_push_line(&mut reader, &mut line).map_err(e)? {
+            let event = parser.line(&line);
+            if parser.oversized { return Err("Push event too large.".into()); }
+            if let Some(ev) = event {
                 if let Ok(path) = std::env::var("MDMAIL_JMAP_TRACE") {
                     let what = match &ev { PushEvent::State(v) => format!("state {}", v["changed"]), PushEvent::Ping => "ping".into(), e => format!("{e:?}") };
                     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -4381,14 +4383,31 @@ pub enum PushEvent {
     Other(String, Value),
 }
 
+// JMAP sends state tokens and alerts, not mail bodies. One MiB leaves ample
+// room for many accounts, even when a peer never terminates a line or event.
+const PUSH_LIMIT: usize = 1024 * 1024;
+
+fn read_push_line(reader: &mut impl std::io::BufRead, line: &mut String) -> std::io::Result<bool> {
+    use std::io::{BufRead, Read};
+    line.clear();
+    let n = reader.take(PUSH_LIMIT as u64 + 1).read_line(line)?;
+    if n > PUSH_LIMIT {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Push line too large."));
+    }
+    if line.ends_with('\n') { line.pop(); }
+    Ok(n != 0)
+}
+
 /// Line-by-line text/event-stream parser (WHATWG server-sent events; RFC 8620 §7.3).
 #[derive(Default)]
-pub struct SseParser { event: String, data: String }
+pub struct SseParser { event: String, data: String, bytes: usize, oversized: bool }
 
 impl SseParser {
     pub fn line(&mut self, line: &str) -> Option<PushEvent> {
         let line = line.strip_suffix('\r').unwrap_or(line);
         if line.is_empty() {
+            self.bytes = 0;
+            if std::mem::take(&mut self.oversized) { return None; }
             let (event, data) = (std::mem::take(&mut self.event), std::mem::take(&mut self.data));
             if event.is_empty() && data.is_empty() { return None; }
             let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
@@ -4398,6 +4417,13 @@ impl SseParser {
                 "" if v["@type"] == "StateChange" => PushEvent::State(v),
                 _ => PushEvent::Other(if event.is_empty() { "message".into() } else { event }, v),
             });
+        }
+        self.bytes = self.bytes.saturating_add(line.len()).saturating_add(1);
+        if self.bytes > PUSH_LIMIT {
+            self.oversized = true;
+            self.data.clear();
+            self.event.clear();
+            return None;
         }
         if line.starts_with(':') { return None; }
         let (field, value) = match line.split_once(':') {
@@ -6564,6 +6590,28 @@ mod tests {
         assert!(m.contains("maxCallsInRequest"));
         assert!(problem_message(400, &json!({"type": "urn:ietf:params:jmap:error:unknownCapability"})).contains("capability"));
         assert!(problem_message(500, &json!({})).contains("500"));
+    }
+
+    #[test]
+    fn push_refuses_oversized_events_and_recovers_at_blank_line() {
+        let mut p = SseParser::default();
+        p.line("event: state");
+        let chunk = format!("data: {}", "a".repeat(64 * 1024));
+        for _ in 0..64 {
+            assert!(p.line(&chunk).is_none());
+            assert!(p.data.len() <= 1024 * 1024);
+        }
+        assert!(p.line("").is_none());
+        p.line("event: ping");
+        assert_eq!(p.line(""), Some(PushEvent::Ping));
+    }
+
+    #[test]
+    fn push_bounds_an_unterminated_line_before_buffering_it() {
+        let mut input = std::io::BufReader::new(std::io::repeat(b'x'));
+        let mut line = String::new();
+        assert!(read_push_line(&mut input, &mut line).is_err());
+        assert_eq!(line.len(), PUSH_LIMIT + 1);
     }
 
     #[test]

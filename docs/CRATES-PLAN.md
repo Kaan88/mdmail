@@ -30,9 +30,8 @@ normal feature-sized pull request.
 | 9 | Done (#176) **Small duplicates** | `percent-encoding` and `ring` (both in the tree) | Four URL encoders become one; `sha1` goes. Seven file savers use `settings::write_text` (syncs, unique name, retries), the settings-sync and calendar journals first | S |
 | 10 | **Flaky tests** | `cargo-nextest` | Retries only the three tests named as flaky in `GAPS.md`, and reports them. Trial first: it runs one process per test. Never retry layout tests | S-M |
 
-Found on the way, no crate needed: cap the size of one push event (`jmap::SseParser`; the assistant's reader
-stops at 16 MiB), connect or delete `crashguard.rs`, remove the unused part of `src/rte/layout.rs`, and tag a
-release only after `main` is green on macOS.
+Done (#176): capped push events and removed unused navigation and hit testing from `src/rte/layout.rs`.
+Still open: connect or delete `crashguard.rs`, and tag a release only after `main` is green on macOS.
 
 ### Test inputs behind the "run" marks
 

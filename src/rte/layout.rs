@@ -1,4 +1,4 @@
-//! Document layout with Parley and system fonts; hit-testing and caret movement use line geometry.
+//! Document layout and painting for the vacation preview with Parley and system fonts.
 use super::model::*;
 use parley::{Affinity, Alignment, AlignmentOptions, Cursor, FontContext, FontFamily, FontStyle, FontWeight, Layout, LayoutContext, LineHeight, Selection, StyleProperty};
 use std::cell::RefCell;
@@ -16,15 +16,6 @@ pub const MONO_FONT: &str = "Consolas";
 /// Colour roles resolved against the active theme (so light/dark switch live).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Role { Rgb(u32), Text, Dim, Line, Selection, CodeBg, Link, HeaderBg, Accent, None }
-
-impl Role {
-    pub fn code(self) -> (i32, u32) {
-        match self {
-            Role::Rgb(c) => (0, c), Role::Text => (1, 0), Role::Dim => (2, 0), Role::Line => (3, 0), Role::Selection => (4, 0),
-            Role::CodeBg => (5, 0), Role::Link => (6, 0), Role::HeaderBg => (7, 0), Role::Accent => (8, 0), Role::None => (9, 0),
-        }
-    }
-}
 
 pub fn parse_rgb(s: &str) -> Option<u32> {
     let h = s.strip_prefix('#')?;
@@ -254,32 +245,6 @@ impl View {
         self.height = y;
     }
 
-    // ------------------------------------------------------------ hit testing
-
-    /// Block index at a point (nearest block vertically; cells also by column).
-    pub fn block_at(&self, x: f32, y: f32) -> usize {
-        let mut best = 0;
-        let mut best_d = f32::MAX;
-        for (i, g) in self.geo.iter().enumerate() {
-            let dy = if y < g.y { g.y - y } else if y > g.y + g.h { y - g.y - g.h } else { 0.0 };
-            let dx = if x < g.x { g.x - x } else if x > g.x + g.w { x - g.x - g.w } else { 0.0 };
-            let d = dy * 1000.0 + dx;
-            if d < best_d { best_d = d; best = i; }
-        }
-        best
-    }
-
-    pub fn hit(&self, doc: &Doc, x: f32, y: f32) -> (Pos, bool) {
-        if self.geo.is_empty() { return (Pos::default(), false); }
-        let b = self.block_at(x, y);
-        let g = &self.geo[b];
-        if doc.blocks[b].kind.is_atomic() { return (Pos::new(b, 0), false); }
-        let Some(l) = &g.layout else { return (Pos::new(b, 0), false) };
-        if g.empty { return (Pos::new(b, 0), false); }
-        let c = Cursor::from_point(l, x - g.tx, (y - g.ty).clamp(0.0, (l.height() - 1.0).max(0.0)));
-        (Pos::new(b, c.index().min(doc.blocks[b].len())), c.affinity() == Affinity::Upstream)
-    }
-
     fn cursor(&self, doc: &Doc, p: Pos, up: bool) -> Option<(Rc<Layout<u32>>, Cursor)> {
         let g = self.geo.get(p.b)?;
         let l = g.layout.clone()?;
@@ -288,18 +253,6 @@ impl View {
         let c = Cursor::from_byte_index(&l, o, if up { Affinity::Upstream } else { Affinity::Downstream });
         Some((l, c))
     }
-
-    /// Line boxes (x, y, w, h) covering the byte range s..e of block b, in content coordinates.
-    pub fn range_rects(&self, b: usize, s: usize, e: usize) -> Vec<(f32, f32, f32, f32)> {
-        let Some(g) = self.geo.get(b) else { return vec![] };
-        let Some(l) = &g.layout else { return vec![] };
-        if g.empty || s >= e { return vec![]; }
-        let sl = Selection::new(Cursor::from_byte_index(l, s, Affinity::Downstream), Cursor::from_byte_index(l, e, Affinity::Upstream));
-        sl.geometry(l).into_iter().map(|(bb, _)| (g.tx + bb.x0 as f32, g.ty + bb.y0 as f32, (bb.x1 - bb.x0) as f32, (bb.y1 - bb.y0) as f32)).collect()
-    }
-
-    /// Image rectangle (x, y, w, h) of block b, if it is an image.
-    pub fn image_rect(&self, b: usize) -> Option<(f32, f32, f32, f32)> { self.geo.get(b)?.img }
 
     /// Caret rectangle (x, y, h) in content coordinates.
     pub fn caret_rect(&self, doc: &Doc, p: Pos, up: bool) -> (f32, f32, f32) {
@@ -311,69 +264,6 @@ impl View {
             }
             None => match g.img { Some((ix, iy, _, ih)) => (ix - 3.0, iy, ih), None => (g.x, g.y, g.h.min(26.0)) },
         }
-    }
-
-    /// Caret movement inside the layout: "home", "end", "word-left", "word-right".
-    pub fn move_in_line(&self, doc: &Doc, p: Pos, up: bool, how: &str) -> Option<(Pos, bool)> {
-        let (l, c) = self.cursor(doc, p, up)?;
-        let len = doc.blocks[p.b].len();
-        let s = Selection::from(c);
-        let (idx, aff) = match how {
-            "home" => { let f = s.line_start(&l, false).focus(); (f.index(), f.affinity()) }
-            "end" => { let f = s.line_end(&l, false).focus(); (f.index(), f.affinity()) }
-            "word-left" => { let f = c.previous_logical_word(&l); (f.index(), f.affinity()) }
-            "word-right" => { let f = c.next_logical_word(&l); (f.index(), f.affinity()) }
-            _ => return None,
-        };
-        let idx = if self.geo[p.b].empty { 0 } else { idx.min(len) };
-        // the hard line break at the end of a line is not a caret stop for End
-        let t = doc.blocks[p.b].text();
-        let idx = if how == "end" && idx > 0 && t[..idx].ends_with('\n') { idx - 1 } else { idx };
-        Some((Pos::new(p.b, idx), aff == Affinity::Upstream))
-    }
-
-    /// Vertical caret movement by `dir` lines (+1 down, -1 up) keeping the goal x.
-    pub fn move_vertical(&self, doc: &Doc, p: Pos, up: bool, dir: i32, goal_x: f32) -> (Pos, bool) {
-        let (cx, cy, ch) = self.caret_rect(doc, p, up);
-        let _ = cx;
-        let g = &self.geo[p.b];
-        // inside the same block?
-        if let Some(l) = &g.layout {
-            if !doc.blocks[p.b].kind.is_atomic() {
-                let ly = cy - g.ty;
-                let target_y = if dir > 0 { ly + ch + 1.0 } else { ly - 1.0 };
-                if target_y >= 0.0 && target_y < l.height() - 0.5 && !g.empty {
-                    let c = Cursor::from_point(l, goal_x - g.tx, target_y);
-                    return (Pos::new(p.b, c.index().min(doc.blocks[p.b].len())), c.affinity() == Affinity::Upstream);
-                }
-            }
-        }
-        // next/previous block (cells move by row in the same column)
-        let target = if let Kind::Cell { row, col, .. } = doc.blocks[p.b].kind {
-            let r = doc.table_range(p.b).unwrap();
-            let (rows, cols) = doc.table_dims(&r);
-            let nr = row as i32 + dir;
-            if nr < 0 { r.start.checked_sub(1) } else if nr >= rows as i32 { (r.end < doc.blocks.len()).then_some(r.end) } else { Some(r.start + (nr as u32 * cols + col) as usize) }
-        } else if dir > 0 { (p.b + 1 < doc.blocks.len()).then_some(p.b + 1) } else { p.b.checked_sub(1) };
-        let Some(t) = target else {
-            return if dir > 0 { (Pos::new(p.b, doc.blocks[p.b].len()), false) } else { (Pos::new(p.b, 0), false) };
-        };
-        // entering a table from below/above: pick the cell in the goal column
-        let t = if doc.blocks[t].kind.is_cell() && !doc.blocks[p.b].kind.is_cell() {
-            let r = doc.table_range(t).unwrap();
-            let (rows, cols) = doc.table_dims(&r);
-            let cw = self.width / cols.max(1) as f32;
-            let col = ((goal_x / cw) as u32).min(cols - 1);
-            let row = if dir > 0 { 0 } else { rows - 1 };
-            r.start + (row * cols + col) as usize
-        } else { t };
-        let tg = &self.geo[t];
-        if doc.blocks[t].kind.is_atomic() { return (Pos::new(t, 0), false); }
-        let Some(l) = &tg.layout else { return (Pos::new(t, 0), false) };
-        if tg.empty { return (Pos::new(t, 0), false); }
-        let ly = if dir > 0 { 1.0 } else { l.height() - 1.0 };
-        let c = Cursor::from_point(l, goal_x - tg.tx, ly);
-        (Pos::new(t, c.index().min(doc.blocks[t].len())), c.affinity() == Affinity::Upstream)
     }
 
     // ------------------------------------------------------------ painting
