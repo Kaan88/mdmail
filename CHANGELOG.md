@@ -25,6 +25,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Replies can recognise a shared mailbox even when its name is not an address.
 - If the shared calendar owner cannot be verified, saving a meeting explains why invitations were not sent.
 - Shared mailboxes with the same account ID on different servers keep their own addresses.
+- When a server refuses a signature, you see its reason when available.
 
 ## 0.21.0 — 2026-12-21
 
