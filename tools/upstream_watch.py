@@ -119,11 +119,30 @@ def ensure_label():
                    check=True, capture_output=True)
 
 
+def outside_fences(text, limit):
+    """Keep complete lines and discard a block if its closing fence would be lost."""
+    offset = 0
+    opening = None
+    for line in text.splitlines(keepends=True):
+        if offset + len(line) > limit:
+            break
+        if opening is None:
+            match = re.match(r" {0,3}(`{3,}|~{3,})", line)
+            if match:
+                opening = offset, match.group(1)
+        else:
+            fence = opening[1]
+            if re.fullmatch(r" {0,3}" + fence + fence[0] + r"*[ \t]*", line.rstrip("\r\n")):
+                opening = None
+        offset += len(line)
+    return text[:opening[0] if opening else offset].rstrip()
+
+
 def post(title, body, existing=None, close=False):
     if len(body) > BODY_LIMIT:
         # the hidden marker stands last and is how the issue is found again: it stays
         m = re.search(r"<!-- upstream[^\n]* -->\s*\Z", body)
-        body = body[:BODY_LIMIT] + "\n\n(cut here: the text was longer than an issue allows)" \
+        body = outside_fences(body[:m.start()] if m else body, BODY_LIMIT) + "\n\n(cut here: the text was longer than an issue allows)" \
             + (f"\n\n{m.group(0).strip()}\n" if m else "")
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
         f.write(body)

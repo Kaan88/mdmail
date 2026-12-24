@@ -492,8 +492,6 @@ one: Stalwart 1.2.4 and 1.3.1 read it as UTC (`live_ics_utc_z_import`). What is 
 - **Left over from the reviews of those fixes (S each):** Shared reply address resolved via Principal/get (#176).
   Forward of mail that came in from one of the
   user's own addresses goes out from that address (Reply no longer does).
-- **Upstream watcher (#162):** `post()` in `tools/upstream_watch.py` can cut a long issue inside a code
-  block, which then shows the hidden marker.
 - **Ideas from the same releases, picked by the owner (2026-12-20):** Done (#176): a suggestion for a misspelt
   mail domain, a link to the reply and marking earlier unread mail read on reply. Still open: drag a message out as `.eml` (may need `winit`
   0.31, see `docs/CRATES-PLAN.md`).
