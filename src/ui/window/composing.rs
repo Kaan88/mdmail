@@ -235,6 +235,7 @@ pub struct Sent {
     pub after: Option<AfterSend>,
     /// Foreign original (shared account or other login) to mark `$answered` / `$forwarded`.
     pub foreign_answered: Option<ForeignAnswered>,
+    earlier: Option<(Arc<jmap::Client>, String, Option<String>)>,
 }
 
 /// Foreign original (shared account, or another login's unified row) to mark `$answered` or
@@ -311,6 +312,7 @@ impl ForeignAnswered {
 /// happen to the answered message then (`AfterSend`, `ForeignAnswered`) runs now too.
 pub(super) fn learn_style(s: &Sent) {
     enqueue_style_learning(s);
+    read_earlier_on_reply(s);
     if let Some(fa) = &s.foreign_answered { fa.run(); }
     if let Some(after) = &s.after { after.run(); }
 }
@@ -322,6 +324,7 @@ pub(super) fn learn_style(s: &Sent) {
 /// awaited by [`drain_filing`].
 pub(super) fn learn_style_on_exit(s: &Sent) {
     enqueue_style_learning(s);
+    read_earlier_on_reply(s);
     if let Some(fa) = &s.foreign_answered { fa.run(); }
     let Some(after) = &s.after else { return };
     if let (Some(c), Some(sent)) = (&after.client, after.sent.as_deref()) {
@@ -336,6 +339,24 @@ pub(super) fn learn_style_on_exit(s: &Sent) {
         }
     }
     after.run();
+}
+
+// Run only on the committed-send path, after the Undo window. Account-qualified
+// rows must use the original account and check each affected folder's rights.
+fn read_earlier_on_reply(s: &Sent) {
+    let Some((client, parent, shared)) = s.earlier.clone() else { return };
+    if !jmap::mark_read_on_reply() || client.account_read_only(&client.account) == Some(true) { return; }
+    let guard = FilingGuard::enter();
+    std::thread::spawn(move || {
+        let _guard = guard;
+        let boxes = if let Some(row) = shared {
+            if crate::shared_mail::account_writable(&client, &client.account).is_err() { return; }
+            let Some(boxes) = crate::unified::row_boxes(&row)
+                .or_else(|| crate::unified::mailboxes_of(&client, &client.account).ok()) else { return };
+            Some(boxes)
+        } else { None };
+        client.read_earlier(&parent, boxes.as_deref());
+    });
 }
 
 fn enqueue_style_learning(s: &Sent) {
@@ -3037,6 +3058,7 @@ impl Shell {
             style,
             names,
             after,
+            earlier: None,
             foreign_answered: None,
         };
         let gen = crate::autosave::begin();
@@ -3050,6 +3072,13 @@ impl Shell {
                     .and_then(|m| m["mailboxIds"].as_object().map(|o| o.iter().filter(|(_, v)| **v == true).map(|(k, _)| k.clone()).collect()));
                 snap.foreign_answered = self.row_client(row_id)
                     .and_then(|target| ForeignAnswered::plan(client, target, row_id, o.forwarding, mboxes));
+            }
+        }
+        if !o.forwarding && at.is_none() && jmap::mark_read_on_reply() {
+            if let (Session::Live { client }, Some(parent)) = (&self.session, &o.answering) {
+                snap.earlier = Some((client.clone(), parent.clone(), None));
+            } else if let Some(fa) = &snap.foreign_answered {
+                snap.earlier = Some((fa.client.clone(), fa.real_id.clone(), fa.shared.then(|| fa.row_id.clone())));
             }
         }
         let pending = PendingSend { gen, seq, outgoing: o, delay, at, snap, review: None, resending: false, key };
@@ -4711,6 +4740,7 @@ mod after_send_tests {
             style_login: String::new(),
             names: Default::default(),
             after: Some(after),
+            earlier: None,
             foreign_answered: None,
         };
 
@@ -4855,6 +4885,7 @@ mod after_send_tests {
             read_receipt: false, request_dsn: false, recovered_html: false, recovered_keywords: Vec::new(),
             file_in: None, disable_warnings: Vec::new(), state: compose::snapshot(), style: None,
             style_login: String::new(), names: Default::default(), after: None,
+            earlier: None,
             foreign_answered: ForeignAnswered::plan(&active, team_client, &shared_row, false, Some(vec!["mb-in".into()])),
         };
         learn_style(&sent);

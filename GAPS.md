@@ -506,8 +506,8 @@ one: Stalwart 1.2.4 and 1.3.1 read it as UTC (`live_ics_utc_z_import`). What is 
   where no include block comes first; `post()` in `tools/upstream_watch.py` can cut a long issue inside a code
   block, which then shows the hidden marker.
 - **Ideas from the same releases, picked by the owner (2026-12-20):** Done (#176): a suggestion for a misspelt
-  mail domain and an open-reply link on answered messages. Still open: drag a message out as `.eml` (may need `winit`
-  0.31, see `docs/CRATES-PLAN.md`); a reply marks the conversation's earlier unread mail read.
+  mail domain, a link to the reply and marking earlier unread mail read on reply. Still open: drag a message out as `.eml` (may need `winit`
+  0.31, see `docs/CRATES-PLAN.md`).
 - **Calendar ideas, for later with the other Bulwark items (owner, 2026-12-20):** show and edit event categories;
   a mark on private events; "this event is in the past, guests are not notified"; new task from a right-click on
   a day. The 68 others are in [docs/MISSING-FEATURES-2026-12.md](docs/MISSING-FEATURES-2026-12.md).

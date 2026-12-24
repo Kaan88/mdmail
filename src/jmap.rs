@@ -3990,6 +3990,34 @@ pub(crate) const MARK_READ_ON_REPLY: &str = "markReadOnReply";
 
 pub(crate) fn mark_read_on_reply() -> bool { crate::settings::bool_pref(MARK_READ_ON_REPLY, true) }
 
+fn earlier_unread(mail: &[Value], parent: &str, boxes: Option<&[Value]>) -> Vec<String> {
+    let received = |m: &Value| chrono::DateTime::parse_from_rfc3339(m["receivedAt"].as_str()?).ok();
+    let Some(original) = mail.iter().find(|m| m["id"] == parent) else { return vec![] };
+    let Some(thread) = original["threadId"].as_str().filter(|s| !s.is_empty()) else { return vec![] };
+    let Some(end) = received(original) else { return vec![] };
+    mail.iter().filter_map(|m| {
+        let id = m["id"].as_str()?;
+        let flags = m["keywords"].as_object()?;
+        if id.is_empty() || id == parent || m["threadId"] != thread || received(m)? >= end
+            || flags.contains_key("$draft") || flags.contains_key("$seen") { return None; }
+        if let Some(boxes) = boxes {
+            let folders = m["mailboxIds"].as_object()?;
+            if folders.is_empty() || !folders.iter().all(|(id, present)| present == true && boxes.iter()
+                .any(|b| b["id"] == id.as_str() && b["myRights"]["maySetSeen"] == true)) { return None; }
+        }
+        Some(id.to_owned())
+    }).collect()
+}
+
+impl Client {
+    pub(crate) fn read_earlier(&self, parent: &str, boxes: Option<&[Value]>) {
+        let Ok(mail) = self.thread_emails(parent) else { return };
+        for ids in earlier_unread(&mail, parent, boxes).chunks(self.max_set()) {
+            let _ = self.set_keyword(ids, "$seen", true);
+        }
+    }
+}
+
 /// The patch a sent reply or forward makes on the message it answers: `$answered` or
 /// `$forwarded`, and `$seen` with `read` (Bulwark markEmailKeyword: one Email/set).
 pub(crate) fn answered_patch(forwarding: bool, read: bool) -> Value {
@@ -4585,6 +4613,27 @@ pub const BODY_PROPERTIES: [&str; 9] = ["partId", "blobId", "size", "name", "typ
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+
+    #[test]
+    fn reply_reads_only_earlier_unread_in_the_same_thread() {
+        let row = |id: &str, time: &str| json!({"threadId":"t","id":id,"receivedAt":time,"keywords":{}});
+        let old = |id| row(id, "2026-12-01T01:00:00Z");
+        let mut mail = vec![old("early"), row("parent","2026-12-01T02:00:00Z"), old("draft"),
+            old("seen"), old("other"), row("later","2026-12-01T02:00:01Z"),
+            row("tie","2026-12-01T02:00:00Z"), row("unknown","")];
+        mail[2]["keywords"]["$draft"] = json!(true);
+        mail[3]["keywords"]["$seen"] = json!(true);
+        mail[4]["threadId"] = json!("other");
+        assert_eq!(earlier_unread(&mail, "parent", None), ["early"]);
+        assert!(earlier_unread(&mail, "missing", None).is_empty());
+        let boxes = [json!({"id":"a","myRights":{"maySetSeen":true}})];
+        assert!(earlier_unread(&mail, "parent", Some(&boxes)).is_empty());
+        mail[0]["mailboxIds"] = json!({"a":true});
+        assert_eq!(earlier_unread(&mail, "parent", Some(&boxes)), ["early"]);
+        mail[0]["mailboxIds"]["b"] = json!(true);
+        assert!(earlier_unread(&mail, "parent", Some(&boxes)).is_empty());
+    }
 
     fn composition_reply(method: &str, tag: &Value) -> Option<Value> {
         if tag == "state" && matches!(method, "Email/get" | "EmailSubmission/get") {
