@@ -2328,23 +2328,6 @@ mod tests {
         let dark = dark();
         assert!(dark > 200, "the text is drawn ({dark} dark pixels)");
 
-        // where the text is: the rows and columns that have dark pixels
-        let (mut top, mut bottom, mut left, mut right) = (u32::MAX, 0, u32::MAX, 0);
-        {
-            let f = view.frame().unwrap();
-            for y in 0..f.height {
-                for x in 0..f.width {
-                    let p = &f.pixels[(y * f.stride + x * 4) as usize..][..4];
-                    if p[0] < 100 && p[1] < 100 && p[2] < 100 {
-                        top = top.min(y);
-                        bottom = bottom.max(y);
-                        left = left.min(x);
-                        right = right.max(x);
-                    }
-                }
-            }
-        }
-        let mid = ((top + bottom) / 2) as f32;
         // a drag across the text selects it, and the window reads the selection for a copy
         let picked: Rc<RefCell<Vec<(u64, String)>>> = Rc::default();
         {
@@ -2365,8 +2348,8 @@ mod tests {
                 )
             });
         }
-        let selected = |token: u64| -> String {
-            view.script(SELECTION_JS, token);
+        let read = |js: &str, token: u64| -> String {
+            view.script(js, token);
             assert!(
                 spin_until(Duration::from_secs(10), || picked
                     .borrow()
@@ -2380,54 +2363,72 @@ mod tests {
                 .find(|(n, _)| *n == token)
                 .map(|(_, v)| v.clone())
                 .unwrap();
-            serde_json::from_str::<String>(&v).unwrap_or_else(|_| panic!("a string: {v}"))
+            v
         };
+        let selected = |token| serde_json::from_str::<String>(&read(SELECTION_JS, token)).expect("selection string");
         assert_eq!(selected(1), "", "nothing is selected yet");
-        let drag = || {
-            view.pointer(
-                abi::POINTER_MOVE,
-                (left as f32 - 2.0, mid),
-                abi::BUTTON_LEFT,
-                0,
-            );
-            view.pointer(
-                abi::POINTER_DOWN,
-                (left as f32 - 2.0, mid),
-                abi::BUTTON_LEFT,
-                0,
-            );
-            spin();
-            std::thread::sleep(Duration::from_millis(5));
-            for i in 1..=10 {
-                view.pointer(
-                    abi::POINTER_MOVE,
-                    (
-                        left as f32 + (right - left) as f32 * i as f32 / 10.0 + 2.0,
-                        mid,
-                    ),
-                    abi::BUTTON_LEFT,
-                    0,
-                );
-                spin();
+
+        // A reveal and a paint are not input acknowledgements. The worker drains
+        // commands in batches and Servo can coalesce moves. Observe actual events
+        // in the current document before sending the next phase of one real drag.
+        // The script only observes, it never sets the selection or dispatches input.
+        let mut token = 2;
+        let rect = read(r#"(()=>{
+            const f=window.__bb.cur(), d=f.contentDocument;
+            const frame=f.getBoundingClientRect(), line=d.querySelector('p').getBoundingClientRect();
+            const state=window.__dragProbe={over:false,down:false,x:-1};
+            d.addEventListener('mousemove', e=>{
+                state.over=true;
+                if(state.down) state.x=e.clientX+frame.left;
+            },true);
+            d.addEventListener('mousedown', ()=>{state.down=true},true);
+            return [frame.left+line.left,frame.top+line.top,frame.left+line.right,frame.top+line.bottom];
+        })()"#, token);
+        let [x0, y0, x1, y1]: [f32; 4] = serde_json::from_str(&rect).expect("message paragraph bounds");
+        let mid = (y0 + y1) / 2.0;
+        // Ignore ink outside the line (including a blocked image or a scrollbar).
+        let (mut left, mut right) = (u32::MAX, 0);
+        {
+            let f = view.frame().unwrap();
+            for y in y0 as u32..(y1.ceil() as u32).min(f.height) {
+                for x in x0 as u32..(x1.ceil() as u32).min(f.width) {
+                    let p = &f.pixels[(y * f.stride + x * 4) as usize..][..4];
+                    if p[0] < 100 && p[1] < 100 && p[2] < 100 && p[3] > 0 {
+                        left = left.min(x);
+                        right = right.max(x);
+                    }
+                }
             }
-            view.pointer(
-                abi::POINTER_UP,
-                (right as f32 + 2.0, mid),
-                abi::BUTTON_LEFT,
-                0,
-            );
+        }
+        assert!(left < right, "the message line has ink");
+        let mut acknowledged = |js: &str| {
+            token += 1;
+            read(js, token) == "true"
         };
-        // (on a busy machine the frame may show before the pointer finds its text: drag again then,
-        // later than a double click)
+        let start = left as f32 - 2.0;
+        let end = right as f32 + 2.0;
+        let mut offset = 0.0;
+        assert!(spin_until(Duration::from_secs(10), || {
+            offset = 1.0 - offset;
+            view.pointer(abi::POINTER_MOVE, (start + offset, mid), abi::BUTTON_LEFT, 0);
+            acknowledged("window.__dragProbe.over")
+        }), "the message receives pointer motion");
+        view.pointer(abi::POINTER_DOWN, (start, mid), abi::BUTTON_LEFT, 0);
+        assert!(spin_until(Duration::from_secs(10), || acknowledged("window.__dragProbe.down")),
+            "the press reached the message before dragging");
+        for i in 1..=10 {
+            let x = start + (end - start) * i as f32 / 10.0;
+            view.pointer(abi::POINTER_MOVE, (x, mid), abi::BUTTON_LEFT, 0);
+            let reached = format!("window.__dragProbe.x >= {}", x - 1.0);
+            assert!(spin_until(Duration::from_secs(3), || acknowledged(&reached)),
+                "the message received held move {i}");
+        }
+        view.pointer(abi::POINTER_UP, (end, mid), abi::BUTTON_LEFT, 0);
         let mut got = String::new();
-        let mut token = 1;
-        spin_until(Duration::from_secs(30), || {
-            drag();
-            spin_until(Duration::from_secs(3), || {
-                token += 1;
-                got = selected(token);
-                got.contains("Servo")
-            })
+        spin_until(Duration::from_secs(10), || {
+            token += 1;
+            got = selected(token);
+            got.contains("Hello from Servo")
         });
         assert!(
             got.contains("Hello from Servo"),

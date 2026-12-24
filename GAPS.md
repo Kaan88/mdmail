@@ -104,8 +104,8 @@ planned, or delete it:
 - `ui::webview::servo::tests::the_shell_runs_in_servo` sometimes fails on the macOS runner at "a drag selects
   the text", with nothing selected after 30 seconds of repeated drags (Servo runs 50682293896, 50680094729 and
   50684758465, whose re-run passed). Run 50606348070 failed in the same test at another assertion. The retry
-  added in 8388f2b3 is not enough. The cause is unknown: a slow runner, or a drag that is really lost. The
-  release runs this test too; there, re-run the failed job on the same tag.
+  added in 8388f2b3 was not enough. #176 waits for the message to receive the press and each held move
+  of a single drag, and uses the paragraph for the hit area. Watch the next hosted runs for recurrence.
 
 ## Owner todos (2026-12-21)
 
