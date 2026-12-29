@@ -714,8 +714,12 @@ impl Client {
 
     /// `post`, telling the HTTP status of a request the server turned down (`status`).
     fn post_inner(&self, using: &Value, calls: &Value, status: &mut Option<u16>) -> R<Vec<Value>> {
-        self.post_full(using, calls, status)?["methodResponses"].as_array().cloned()
-            .ok_or_else(|| "Bad JMAP response".into())
+        // one shape of calendar events and file names for every Stalwart version
+        let translated = crate::jmap_compat::applies(calls).then(|| { let mut c = calls.clone(); crate::jmap_compat::outgoing(&mut c); c });
+        let mut result = self.post_full(using, translated.as_ref().unwrap_or(calls), status)?;
+        let Value::Array(mut responses) = result["methodResponses"].take() else { return Err("Bad JMAP response".into()) };
+        crate::jmap_compat::incoming(&mut responses);
+        Ok(responses)
     }
 
     fn post_full(&self, using: &Value, calls: &Value, status: &mut Option<u16>) -> R<Value> {

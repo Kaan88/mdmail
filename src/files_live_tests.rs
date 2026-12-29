@@ -128,7 +128,7 @@ fn live_files_parity() {
 }
 
 #[test]
-#[ignore = "requires loopback Stalwart and 40 MiB of available temporary upload quota on alice"]
+#[ignore = "requires loopback Stalwart and 24 MiB of available temporary upload quota on alice"]
 fn live_large_eml() {
     let client = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
     store(fetch_nodes(&client).expect("read Files capability before creating the fixture"));
@@ -138,7 +138,8 @@ fn live_large_eml() {
     let folder = create_in(&client, draft, &acc, None, &tag, None).expect("create test folder");
     let _cleanup = Cleanup { client: &client, account: &acc, folder: folder.clone(), moved: vec![], new_trash: None, path: None };
     let mut long_message = EML.to_vec();
-    long_message.resize(40 * 1024 * 1024, b'x');
+    // Stalwart from 1.3.2 on refuses files over FileStorage.maxSize, 25 MiB by default
+    long_message.resize(24 * 1024 * 1024, b'x');
     let (blob, _) = client.upload_to(&acc, long_message, "message/rfc822").expect("upload large fixture");
     create_in(&client, draft, &acc, Some(&folder), "large-fixture.eml", Some((&blob, "message/rfc822"))).unwrap();
     let start = std::time::Instant::now();
@@ -147,5 +148,5 @@ fn live_large_eml() {
     }).join().expect("preview worker returned"));
     assert!(matches!(shown, preview::Shown::Doc { page, cut: true, .. }
         if page.contains("Preview body.") && page.contains(preview::CUT_NOTE) && page.len() <= 2 * preview::TEXT_SHOW_BYTES));
-    eprintln!("40 MiB EML with a capped payload from Email/parse completed on the worker in {:?}", start.elapsed());
+    eprintln!("24 MiB EML with a capped payload from Email/parse completed on the worker in {:?}", start.elapsed());
 }
