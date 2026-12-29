@@ -508,8 +508,8 @@ fn text_matches(cmp: &str, key: &str, subject: &str) -> bool {
     let (k, s) = (ascii_lower(key), ascii_lower(subject));
     match cmp {
         "is" | "not_is" => s == k,
-        "starts_with" => sieve_matches(&format!("{k}*"), &s),
-        "ends_with" => sieve_matches(&format!("*{k}"), &s),
+        "starts_with" => s.starts_with(&k),
+        "ends_with" => s.ends_with(&k),
         "matches" => sieve_matches(&k, &s),
         _ => s.contains(&k),
     }
@@ -865,6 +865,20 @@ mod tests {
 
     fn order(rules: &[Value]) -> Vec<&str> {
         rules.iter().map(|r| r["id"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn review_literal_affixes_match_preview() {
+        for (cmp, value, yes, no, pattern) in [
+            ("starts_with", "News?", "NEWS? Weekly", "Newsletter", r#""News\\?*""#),
+            ("starts_with", r"C:\", r"c:\Mail", "C:*", r#""C:\\\\*""#),
+            ("ends_with", "*?", "Digest*?", "Digest!", r#""*\\*\\?""#),
+        ] {
+            let r = subject("test", cmp, json!(value), false);
+            assert!(rule_matches(&r, &json!({"headers": {"subject": [yes]}})), "{cmp} {value:?} should match {yes:?}");
+            assert!(!rule_matches(&r, &json!({"headers": {"subject": [no]}})), "{cmp} {value:?} should not match {no:?}");
+            assert!(crate::sieve::generate(&[r], "").contains(&format!(r#"header :matches "Subject" {pattern}"#)));
+        }
     }
 
     #[test]

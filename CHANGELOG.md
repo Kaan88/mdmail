@@ -7,7 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-Filters saved by recent versions of Bulwark can be edited in mdmail again.
+Filters saved by recent versions of Bulwark can be edited in mdmail again. Filter previews and Apply to existing mail now treat punctuation literally in “starts with” and “ends with”.
 
 ## 0.22.0 — 2026-12-24
 

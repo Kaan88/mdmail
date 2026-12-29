@@ -71,6 +71,27 @@
       ]
     },
     {
+      "name": "literal-affixes",
+      "knownFailure": {"unmarked": "Bulwark 1.24.0 writes literal prefixes and suffixes as unescaped wildcard patterns."},
+      "rules": [
+        {"id": "lit1", "name": "Literal header and body tests", "enabled": true, "matchType": "any", "stopProcessing": false,
+         "conditions": [
+           {"field": "subject", "comparator": "starts_with", "value": "News?"},
+           {"field": "subject", "comparator": "ends_with", "value": ["C:\\", "a*b"]},
+           {"field": "body", "comparator": "starts_with", "value": ["C:\\", "News?"]},
+           {"field": "body", "comparator": "ends_with", "value": "a*b"}],
+         "actions": [{"type": "star"}]}
+      ]
+    },
+    {
+      "name": "attachment-types",
+      "rules": [
+        {"id": "att1", "name": "PDF or XML attachments", "enabled": true, "matchType": "all", "stopProcessing": false,
+         "conditions": [{"field": "attachment", "comparator": "has_type", "value": ["*.pdf", ".xml"]}],
+         "actions": [{"type": "mark_read"}]}
+      ]
+    },
+    {
       "name": "vacation-include",
       "vacation": {"isEnabled": true, "subject": "Away", "textBody": "Back on Monday."},
       "options": {"includeVacation": true},

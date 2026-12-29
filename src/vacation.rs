@@ -58,9 +58,11 @@ pub fn vacation_include(scripts: &[Value], target_text: Option<&str>) -> &'stati
     if let Some(text) = target_text {
         let p = sieve::parse(text);
         if let Some(n) = p.include_name.as_deref().filter(|_| !p.locked) { return named(n); }
-        // any include of "managed", whatever its tags (Z44)
-        if text.lines().any(|l| { let t = l.trim(); t.starts_with("include") && t.ends_with(r#""managed";"#) }) { return MANAGED_SCRIPT_NAME; }
-        if p.metadata["includeVacation"] == true { return VACATION_SCRIPT_NAME; }
+        // Only older scripts use the fallback that guesses from any include (Z44).
+        if p.metadata[sieve::EXTERNAL_RULES_CHECKED] != true {
+            if text.lines().any(|l| { let t = l.trim(); t.starts_with("include") && t.ends_with(r#""managed";"#) }) { return MANAGED_SCRIPT_NAME; }
+            if p.metadata["includeVacation"] == true { return VACATION_SCRIPT_NAME; }
+        }
     }
     if has_managed(scripts) { MANAGED_SCRIPT_NAME } else { VACATION_SCRIPT_NAME }
 }
