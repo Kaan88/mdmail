@@ -4928,7 +4928,7 @@ mod tests {
         assert_eq!(created["organizerCalendarAddress"], "mailto:alice@barbican.test");
         let org = created["participants"].as_object().unwrap().values().find(|p| p["roles"]["owner"] == true).unwrap();
         assert_eq!(org["email"], "alice@barbican.test");
-        assert_eq!(org["sentBy"], "mailto:bob@barbican.test");
+        assert_eq!(org["sentBy"], "bob@barbican.test");
 
         // A group named by its address organizes as itself: no delegate is written.
         let group_captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));

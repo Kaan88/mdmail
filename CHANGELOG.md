@@ -7,7 +7,14 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-Filters saved by recent versions of Bulwark can be edited in mdmail again. Filter previews and Apply to existing mail now treat punctuation literally in “starts with” and “ends with”.
+Calendars and files work with Stalwart 1.4. Filters saved by recent versions of Bulwark can be edited in mdmail again.
+
+- Calendar: with Stalwart 1.4, invitations and events from other apps show who organises them, and mdmail no longer asks you to answer a meeting you organise yourself.
+- Calendar: with Stalwart 1.4, optional guests stay optional when you change the guest list.
+- Calendar: with Stalwart 1.4, you can create meetings with guests in a calendar someone shares with you.
+- Calendar: when an invitation names you as the chair of a meeting someone else organises, you can answer it.
+- Files: files and folders whose names have accents stored as separate marks, as some Macs do, can be uploaded to Stalwart 1.4. Uploading one again finds the copy that is already there.
+- Filters: filter previews and Apply to existing mail now treat punctuation literally in “starts with” and “ends with”.
 
 ## 0.22.0 — 2026-12-24
 
