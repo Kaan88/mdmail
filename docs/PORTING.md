@@ -7,6 +7,7 @@ What differs from Windows, and what nobody has checked on a real desktop yet. Pa
 
 - Updates run through the toolkit's updater for a writable app bundle or AppImage. A `.deb` and other copies offer a download link.
 - One instance per profile, by a lock held as long as the program runs. SRV and TXT records come from the system's DNS.
+- The composer stays in the main window; a window of its own is Windows only.
 - Device sync keeps its passphrase in the Keychain or the Secret Service ([SYNC.md](SYNC.md)).
 - Without Servo, a menu or dialog over a message page parks the page and shows a still picture
   ([webview-seams.md](webview-seams.md)).

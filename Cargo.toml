@@ -45,7 +45,8 @@ arboard = "3.7"
 # through wry, at the same versions so no second copy is built
 html5ever = "0.40.1"
 cssparser = "0.38.0"
-# NFD for the "Strip diacritics" download setting (src/dlnames.rs) and the Files search;
+# Unicode normalization: download names (src/dlnames.rs), sorting in Files (src/files_view.rs), upload
+# names (src/jmap_compat.rs), contact merging, the spell check and the code preview;
 # already in the tree through idna
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 icu_casemap = { version = "2", default-features = false, features = ["compiled_data"] }

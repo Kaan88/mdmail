@@ -10,9 +10,8 @@ December 2026). It runs on Windows, macOS and Linux and updates itself on each; 
 - When something is done, delete it from `GAPS.md` or `ROADMAP.md` and add a line to `CHANGELOG.md`. Progress notes, plans of finished
   work and review pictures do not go into the repository.
 
-## Updates on Windows
+## Releases: never break updates
 
-mdmail's own updater on Windows reads `hub.txt` from the newest release (`src/updater/hub.rs`), in every version since 0.5.0. The file is
-named after Hub, a launcher that is retired. Every release must keep carrying it, in the same format and under the same name, or
-installed copies stop seeing updates. `tools/write-hub-txt.ps1` writes it and `tools/verify-hub-txt.ps1` checks it. Keep the installer's
-`AppId`, its silent run and the exe's version resource as they are.
+Every release must carry `hub.txt`, with the same name and format, or installed Windows copies stop seeing updates
+(`tools/write-hub-txt.ps1` writes it, `tools/verify-hub-txt.ps1` checks it). Keep the installer's `AppId`, its silent run and the
+exe's version resource as they are. Why, and the steps of a release: `docs/RELEASING.md`.

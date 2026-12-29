@@ -1,5 +1,6 @@
 //! The composer (U6): a new message, a reply, reply all or forward in the content area, where
-//! the list and the reader were (`docs/mockups/compose-new.html`; one window, no pop-out).
+//! the list and the reader were (`docs/mockups/compose-new.html`). On Windows the draft can move
+//! into a window of its own (`window/compose_win.rs`).
 //!
 //! What it holds is the form (From, To, Cc, Bcc, Subject) and the body, a plain-text
 //! `textarea::TextArea` (toolkit K9). Everything else is `compose`'s, as it was in the old app:

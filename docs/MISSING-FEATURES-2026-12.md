@@ -4,7 +4,7 @@ A list to pick from, taken on 2026-12-12 from Bulwark's settings and Stalwart's 
 owner picks it. **Numbers never change**, so a pick can say "10, 12, 46". What was built since is listed at the end.
 
 Left out because they are decided: accessibility (paused), printing and plugins (cut), team features
-([ARCHIVE.md](ARCHIVE.md)), and web-only items. The assistant's own shortlist: 10, 12, 17, 19, 56, 57, 58.
+([ARCHIVE.md](ARCHIVE.md)), and web-only items.
 
 (partly) means some of it exists.
 
@@ -17,7 +17,7 @@ Account page · 5 save the account list to set up another computer · 6 *built*
 receive push for the account, with Revoke
 
 **General and desktop:** 14 other languages (large) · 15 a time zone other than the computer's · 16 introductory tour · 17 open again
-after a restart of the computer · 18 message windows: open by double-click, reopen at start (partly: the composer has a window) ·
+after a restart of the computer · 18 message windows: open by double-click, reopen at start (partly: the composer has a window on Windows) ·
 19 a global shortcut for mdmail and for a quick new message
 
 **Appearance:** 20 themes gallery · 21 density "Regular without avatars" · 22 reading pane at the bottom · 23 account pictures on the
@@ -25,7 +25,8 @@ left bar · 24 search bar on top · 25 placement of the Compose button
 
 **Message list:** 26 columns view · 27 own sort order · 28 move an existing archive into another year or month layout
 
-**Reading and composing:** 29 double-click opens the message in a window (with 18) · 30 *built* · 31 right-to-left editing · 32 quoted
+**Reading and composing:** 29 double-click opens the message in a window (with 18) · 30 your own file name templates for
+downloads (partly: fixed names, with rules for spaces, case and accents) · 31 right-to-left editing · 32 quoted
 text in replies collapsed or open · 33 your own words for the attachment reminder · 34 import, export and duplicate templates ·
 35 signature "same as another address", and a visual editor
 
@@ -51,7 +52,7 @@ addresses with prefix, expiry and website · 66 archive (Enterprise) · 67 per c
 
 ## Built since the list was made
 
-6 unified Unread and Starred · 30 file name templates for downloads · 40 filter conditions in the list · 45 Tasks as their own view ·
+6 unified Unread and Starred · 40 filter conditions in the list · 45 Tasks as their own view ·
 46 per-calendar reminders and order · 47 the CalDAV address to copy · 48 rename and delete contact categories
 
 Checked in the code on 2026-12-29: the built and partly built ones, and 10, 17, 19, 34, 38, 43, 55, 56, 58 and 65. Look for the

@@ -29,7 +29,7 @@ Anything it reads from a message or file is treated as data, not as instructions
 - Read a whole conversation.
 - Read the text of an attachment (text, CSV, JSON, XML, calendar, vCard, email and HTML files). For other files it gives only the name, type and size.
 - List your folders (with message counts if you want), your mail accounts and sending addresses, your tags, your saved searches and your trusted senders.
-- Show a message in the reader (in a tab or a window), show a folder, or open Contacts.
+- Show a message in the reader, show a folder, or open Contacts.
 
 ## Mail: organising
 

@@ -132,6 +132,7 @@ Numbers such as #128 are the pull requests the finding came from.
   line does not count toward the card's size.
 - "This and following" cannot be edited (#154); the assistant points to the event editor.
 - A JMAP request that already runs cannot be cancelled by Stop.
+- `open_message` still offers the model a choice of tab or window, which does nothing (`src/assistant/tools/jmap.rs`).
 - A tool that times out tells the model "no answer from Thunderbird" (`src/assistant/tools/mod.rs`).
 - Ctrl+K and Ctrl+1 to 4 while the assistant has the keyboard are unchecked.
 

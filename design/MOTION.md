@@ -23,7 +23,9 @@ code is `src/ui/fx.rs` (durations, `Slot`), `src/ui/window/motion.rs` and
    over the content (the inventory below). A blend of saved pixels is allowed only for those, on
    the smallest rectangle that changes.
 4. **Durations.** One table, `fx::TABLE`, read by the test in `fx.rs`: feedback 60-120 ms,
-   popups, heads and the theme 100-200 ms, nothing over 250 ms (the new-mail slide, the longest).
+   popups, heads and checks up to 200 ms, nothing over 250 ms (the new-mail slide, the longest).
+   Controls and menus use the toolkit's own Fluent times (83 and 167 ms). A change of theme is one
+   frame, for the window and its pages together.
    Ease-out (the Fluent "decelerate" curve) for everything that arrives. No bounce.
 5. **Lists.** Never animate every row on a refresh. Another folder, a refreshed list or the
    skeleton giving way to the rows swaps in one frame. Only rows taken out close their gap, and
@@ -41,11 +43,11 @@ code is `src/ui/fx.rs` (durations, `Slot`), `src/ui/window/motion.rs` and
 
 | What | Duration | Mechanism | Where |
 |---|---|---|---|
-| Hover and press fill (two round-robin slots) | 90 ms | blend of the target's rectangle | `motion.rs` `Fx::hover` |
-| Popup, menu, dialog coming or going (not over a live HTML page) | 120 ms | blend of the menu's rectangle, or the window for a modal | `Fx::popup` |
+| Hover and press of a control | 83 ms, toolkit `FADE` | each control mixes its two states | `src/ui/kit/mod.rs` `hover_press` |
+| Menu coming or going, also over an HTML page | 167 ms, toolkit `ENTER` and `EXIT` | the menu draws itself faded and moved | `src/ui/kit/menu.rs` |
+| Dialog or a text box's edit menu coming or going | 120 ms | blend of the window | `Fx::popup` |
 | Admin dashboard tip moving to another bar or card | 120 ms | the same popup slot | `motion.rs` |
 | List head swapping to the selection bar and back | 120 ms | blend of the head's rectangle | `Fx::head` |
-| Theme colours changing | 170 ms | blend of the content region | `motion_settings.rs` `theme` |
 | Settings dropdown menu opening or closing | 120 ms | blend of the page body | `motion_settings.rs` `menu` |
 | Row avatar turning into its check (check mode) | 160 ms | per-row value | `motion_checks` |
 | Rows closing the gap under an archived or deleted row | toolkit `MOVE` | per-row layout value | `Fx::gaps` |
@@ -57,12 +59,12 @@ code is `src/ui/fx.rs` (durations, `Slot`), `src/ui/window/motion.rs` and
 | Toasts, spinners | toolkit | toolkit painters | `toasts.rs` |
 
 Every blend slot is cancelled in the frame its region's content swaps (a view, layout, folder,
-message or scroll change), so a hover or head fade never prints old pixels over new ones.
+message or scroll change), so a head or dialog fade never prints old pixels over new ones.
 
 ## Not here yet
 
 - The HTML page's own reveal fade (`MailWeb::reveal`), and its change to a still while a popup is open.
-- Hover and popup blends done by the toolkit for each control, and smaller redraw areas for toasts, toggles and pointer moves.
+- Smaller redraw areas for toasts, toggles and pointer moves.
 
 ## Measuring
 

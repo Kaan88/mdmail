@@ -66,7 +66,7 @@ For tests and diagnosis. None is needed to use mdmail.
 |---|---|
 | `MDMAIL_PROFILE=<name>` | a separate profile with its own settings, caches and sign-ins |
 | `MDMAIL_AUTOMATION=1`, `MDMAIL_AUTOMATION_PORT` (8792) | test commands over loopback; never on the default profile |
-| `MDMAIL_DEMO=1`, `mockups` or `mockups-html` | made-up data without a server |
+| `MDMAIL_DEMO=1`, `mockups`, `mockups-html` or `mockups-banners` | made-up data without a server; needs `MDMAIL_AUTOMATION=1` and a profile of its own |
 | `MDMAIL_WEBVIEW=servo`, `system`, `windowed` or `layers` | picks the message engine or, on Windows, how pages are shown |
 | `MDMAIL_SERVO_LIBRARY`, `MDMAIL_SERVO_LOG=1` | where the Servo library is; log its loads and console lines |
 | `MDMAIL_JMAP_TRACE=<file>` | logs JMAP method names, never content |

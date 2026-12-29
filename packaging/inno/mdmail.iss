@@ -8,7 +8,7 @@
 ; AppVersion is the release version without the leading v: 1.2.0 or 1.2.0-beta.1.
 ;
 ; Does NOT register file associations, mailto: or start at login: the app does that itself, when
-; the user asks (src/desktop.rs, src/mailto.rs). The only registry value it writes besides the
+; the user asks (src/desktop.rs, src/mailto.rs, src/protocol_links.rs). The only registry value it writes besides the
 ; uninstall key is the toast app id the MSI also wrote (src/platform/win.rs APP_ID), so
 ; notifications carry mdmail's name and icon. It does remove those app-written entries on
 ; uninstall (see [Registry]).

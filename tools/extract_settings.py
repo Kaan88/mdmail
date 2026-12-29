@@ -1,8 +1,9 @@
-"""Extract Bulwark's settings pages into desktop/ui/settings-schema.json.
+"""Extract Bulwark's settings pages into desktop/ui/settings-schema.json inside the Bulwark checkout
+(the folder must exist; mdmail's own copy is ui/settings-schema.json).
 
 Reads components/settings/*.tsx (SettingsSection / SettingItem / ToggleSwitch / Select /
 RadioGroup + updateSetting('key')) and resolves labels through locales/en/common.json.
-Run from the repo root:  python desktop/tools/extract_settings.py
+Run:  python tools/extract_settings.py <Bulwark checkout>
 """
 import json, re, os, sys
 

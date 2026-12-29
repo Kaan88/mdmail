@@ -16,7 +16,7 @@ a probe fails on the mock, a screen has no probes, a step answers `error`/`usage
 the screenshot fails, the window differs from the configured size or scale 1 (never rescaled), or mdmail came to the front.
 
 The app runs with `MDMAIL_AUTOMATION=1 MDMAIL_DEMO=1` (`MDMAIL_DEMO=mockups`, the mockups' own senders, folders, tags and open message, for the screens whose mock is `mail-*`; a probe file can say `demo = "1"` or `"mockups"`) on profile `mockshot`, port 8893
-(`--port`; when taken, the next free port: the tool connects only once `netstat` shows its own child
+(`--port`; when taken, the next free port: the tool connects only once Windows' TCP table shows its own child
 listening, so it never drives or quits another app), on a fresh profile per screen, with APPDATA, LOCALAPPDATA, TEMP and the WebView2 folder under `--out/runtime`: never
 the real profile. It starts with SW_SHOWNOACTIVATE and is a background window; a watcher logs
 any moment it owns the foreground window, with the command then running ("came to the front"
@@ -46,6 +46,7 @@ Colours are a `token` (resolved from the rendered mockup for that theme, `tokens
 - `span`: length of the run of the colour at `at` (or `token`) along the axis (heights, widths);
   `scan = [a, b]` takes the longest run with `at` moved across a..b.
 - `ink-height`: height of the ink in `rect` (text size by cap height).
+- `ink-width`: width of the ink in `rect`.
 - `absent` / `present`: count of pixels of a colour in `rect`, `max` / `min`. `absent` also takes
   `darker_than = "#hex"`, or `saturated = N` (chroma) with `min_run` (rows with a coloured run: tiles,
   not subpixel text fringes).

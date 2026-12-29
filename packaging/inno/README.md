@@ -30,10 +30,11 @@ certificate.
 - The install path reaches PowerShell with every kind of single quote doubled, so a folder like `O'Brien` cannot end the text early.
 - Only one setup runs at a time (`Global\mdmailSetup`).
 - `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` shows nothing, starts nothing and exits 0.
-- **Uninstalling** also removes what mdmail registered for itself: start at login, the `mailto:` registration and the notification id. Mail data
+- **Uninstalling** also removes what mdmail registered for itself: start at login, the `mailto:`, `webcal:` and `.ics` registrations and the notification id. Mail data
   and settings stay.
 
-mdmail registers `mailto:` and start at login itself, when the user asks (`src/desktop.rs`, `src/mailto.rs`).
+mdmail registers links, calendar files and start at login itself, when the user asks (`src/desktop.rs`, `src/mailto.rs`,
+`src/protocol_links.rs`).
 
 ## Updates
 

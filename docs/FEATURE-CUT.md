@@ -26,6 +26,8 @@ the owner asks.
 | Right-to-left editing | | S-rtlEditingSupport |
 | Find a time | not used, uncertain server support | G-009 |
 | Own words for the attachment reminder, sidebar apps | | G-067 |
+| Your own file name templates for downloads | the rules for spaces, case and accents stay | part of G-068 |
+| Messages in windows of their own | one window; only the composer has its own, on Windows | part of G-055 |
 | Hide company calendars, detailed logging switch, keep apps loaded | | S-debugMode, S-keepAppsLoaded |
 | "Organize invitations as" | the organiser is the sign-in address | S-keyless-050 |
 | Contacts directory (2026-12-07) | never finished | N-002, [ARCHIVE.md](ARCHIVE.md) R |
@@ -41,5 +43,4 @@ the owner asks.
 
 ## First cut or postponed, then built
 
-A window for the composer; Linux; the script editor for filters; pasting pictures; hover actions; date picker; file name templates for
-downloads; meeting invitations and templates (both restored 2026-12-09).
+A window for the composer (Windows only); Linux; the script editor for filters; pasting pictures; hover actions; date picker; meeting invitations and templates (both restored 2026-12-09).

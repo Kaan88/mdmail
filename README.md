@@ -57,7 +57,7 @@ contacts. mdmail signs in once and uses what Stalwart itself offers:
   phishing warnings, and remote content that stays off until you allow it.
 - **Attachments:** PDFs, pictures, text, code, CSV tables, contacts and calendar files open in
   mdmail's own preview.
-- **Writing:** a formatted or plain-text composer, in the main window or one of its own. Cells
+- **Writing:** a formatted or plain-text composer, in the main window or, on Windows, one of its own. Cells
   copied from a spreadsheet paste as a table, and text from Word and web pages keeps its
   formatting.
 - **Calendar and tasks:** day, week, month and agenda views, invitations you can answer from the
@@ -123,7 +123,7 @@ cargo build --release
 ```
 
 To build with Servo, add `--features servo-reader` and build the engine library in
-`engines/servo`; see [docs/SERVO-READER-PLAN.md](docs/SERVO-READER-PLAN.md).
+`engines/servo`. Without that feature the Message engine setting isn't shown. See [docs/SERVO-READER-PLAN.md](docs/SERVO-READER-PLAN.md).
 
 ## More
 

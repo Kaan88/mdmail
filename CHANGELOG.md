@@ -1,8 +1,8 @@
 # Changelog
 
 Each release of mdmail (called Barbican up to 0.2.1), newest first. A version's section becomes the text of its GitHub release, and its first
-line the short note in `hub.txt`. A release without a section here is refused. Before tagging, rename "Unreleased" to the version and
-date, for example `## 0.1.0 — 2026-12-01` ([docs/RELEASING.md](docs/RELEASING.md)).
+line the short note in `hub.txt`. A release without a section here is refused. Before tagging, add its heading or rename "Unreleased",
+for example `## 0.1.0 — 2026-12-01` ([docs/RELEASING.md](docs/RELEASING.md)).
 
 ## 0.23.0 — 2026-12-29
 

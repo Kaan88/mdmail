@@ -8,7 +8,7 @@ A release needs the owner's approval. Installed copies follow stable releases; a
 
 1. Check that `main` is green on Windows, Linux and macOS, Servo included. The Release workflow does not run every check that CI
    runs on `main`.
-2. In `CHANGELOG.md` rename "Unreleased" to `## X.Y.Z — <date>`. The first line of text becomes the short note in `hub.txt`. The
+2. In `CHANGELOG.md` add `## X.Y.Z — <date>`, or rename "Unreleased" to it. The first line of text becomes the short note in `hub.txt`. The
    whole entry must fit in 64 KiB. Check it:
 
    ```powershell
@@ -60,4 +60,4 @@ longer on Windows and macOS. To force a new build, run the workflow by hand on `
 - The run succeeded, and GitHub's latest release is the new one with all files of the table.
 - Every file matches `SHA256SUMS`, and the version, size and checksum in `hub.txt` and both manifests match the files.
 - `https://github.com/Kaan88/mdmail/releases/latest/download/hub.txt` names the new version.
-- On an installed copy, **Settings > About > Check now** offers the update.
+- On an installed copy, **Settings > About & updates > Check now** offers the update.
