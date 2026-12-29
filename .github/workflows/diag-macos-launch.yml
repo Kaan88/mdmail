@@ -1,0 +1,62 @@
+# Temporary: does the macOS launch test fail because of the compiler or the code? Never merge.
+name: Diagnose macOS launch
+on:
+  push:
+    branches: [diag/macos-launch]
+permissions:
+  contents: read
+jobs:
+  launch:
+    name: ${{ matrix.name }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: old-code-new-rust, ref: eff99f23, rust: 1.101.0 }
+          - { name: new-code-old-rust, ref: c67ecfa69128d28be34fdd13f5ca1ec8b3f0d6f5, rust: 1.100.1 }
+          - { name: new-code-new-rust, ref: c67ecfa69128d28be34fdd13f5ca1ec8b3f0d6f5, rust: 1.101.0 }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: git checkout -q --detach ${{ matrix.ref }} && git log -1 --oneline
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+      - name: Build
+        env:
+          RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+        run: rustc --version && cargo build --release --locked -j 4
+      - name: Launch test, three times
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          bash packaging/macos/make-bundle.sh target/release/mdmail target/ci-dist "$v"
+          ditto -x -k "target/ci-dist/mdmail-$v-macos-aarch64.zip" target/ci-app
+          python3 - <<'PY'
+          from pathlib import Path
+          s = Path("tools/desktop-smoke.py").read_text()
+          old = "            return stream.readline().strip()\n"
+          assert s.count(old) == 1
+          block = [
+              " " * 12 + "try:",
+              " " * 16 + "return stream.readline().strip()",
+              " " * 12 + "except TimeoutError:",
+              " " * 16 + 'print("TIMED OUT ON:", command, flush=True)',
+              " " * 16 + 'found = subprocess.run(["pgrep", "-f", "mdmail.app/Contents/MacOS"], capture_output=True, text=True).stdout.split()',
+              " " * 16 + "for pid in found:",
+              " " * 20 + 'subprocess.run(["sample", pid, "3", "-mayDie", "-file", f"/tmp/sample-{pid}.txt"])',
+              " " * 20 + 'print(Path(f"/tmp/sample-{pid}.txt").read_text()[:30000], flush=True)',
+              " " * 16 + "raise",
+          ]
+          Path("tools/desktop-smoke-diag.py").write_text(s.replace(old, "\n".join(block) + "\n"))
+          PY
+          python3 -m py_compile tools/desktop-smoke-diag.py
+          failed=0
+          for n in 1 2 3; do
+            echo "=== try $n"
+            if python3 tools/desktop-smoke-diag.py --macos-bundle target/ci-app/mdmail.app; then echo "RESULT try $n pass"; else echo "RESULT try $n FAIL"; failed=1; fi
+          done
+          exit $failed
