@@ -1332,7 +1332,7 @@ fn successor_removable(pending: &Value, successor: &Value) -> bool {
     };
     let comparable = Value::Object(event.iter().filter(|(key, value)|
         planned.get(*key).is_some() || !defaults(key, value)).map(|(key, value)| (key.clone(), value.clone())).collect());
-    comparable == *planned
+    crate::jmap_compat::comparable(&comparable) == crate::jmap_compat::comparable(planned)
 }
 
 fn read_review(path: &std::path::Path, uid: Option<&str>) -> Result<Value, String> {

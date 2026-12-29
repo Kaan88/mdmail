@@ -7,6 +7,7 @@
 //! listing are in src/files.rs.
 use crate::files::{acc_of, is_dir, key, mime, parent_key, raw_id};
 use crate::jmap::Client;
+use crate::jmap_compat::nfc;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -249,7 +250,7 @@ impl Choice {
 /// What in the folder an upload meets: (name, is a folder, raw id). Symlinks are left out:
 /// their name is taken, but they can't be replaced (file-store.ts:508-509).
 pub fn existing_entries(children: &[Value]) -> Vec<(String, bool, String)> {
-    children.iter().filter(|n| !is_other(n)).map(|n| (n["name"].as_str().unwrap_or("").to_string(), is_dir(n), raw_id(n))).collect()
+    children.iter().filter(|n| !is_other(n)).map(|n| (nfc(n["name"].as_str().unwrap_or("")), is_dir(n), raw_id(n))).collect()
 }
 
 /// What of `incoming` clashes with `existing`, in order; only a file over a file and a folder
@@ -301,7 +302,7 @@ pub enum Step {
 
 /// Every name taken in a folder, a symlink's included (a new node never takes it).
 pub fn taken_names(children: &[Value]) -> HashSet<String> {
-    children.iter().filter_map(|n| n["name"].as_str().map(String::from)).collect()
+    children.iter().filter_map(|n| n["name"].as_str().map(nfc)).collect()
 }
 
 /// The steps of a file upload into a folder holding `existing`, whose names are `taken`
@@ -349,7 +350,7 @@ pub type ChildIndex = HashMap<(String, String, bool), String>;
 
 pub fn child_index(nodes: &[Value], acc: &str) -> ChildIndex {
     nodes.iter().filter(|n| acc_of(n) == acc && !is_other(n))
-        .filter_map(|n| Some(((n["parentId"].as_str().unwrap_or("").to_string(), n["name"].as_str()?.to_string(), is_dir(n)), raw_id(n))))
+        .filter_map(|n| Some(((n["parentId"].as_str().unwrap_or("").to_string(), nfc(n["name"].as_str()?), is_dir(n)), raw_id(n))))
         .collect()
 }
 
@@ -381,7 +382,8 @@ pub enum Job {
     Folder(PathBuf),
 }
 
-fn file_name(p: &std::path::Path, fallback: &str) -> String { p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| fallback.into()) }
+/// A name on disk as the server stores it: macOS can hand out decomposed accents.
+fn file_name(p: &std::path::Path, fallback: &str) -> String { p.file_name().map(|n| nfc(&n.to_string_lossy())).unwrap_or_else(|| fallback.into()) }
 
 /// The names an upload puts right into the target folder (the files, or the folder's top), to
 /// ask about with [`find_conflicts`] and [`Asking`].
@@ -413,7 +415,7 @@ pub fn upload_target(job: &Job, cwd: &str, choices: &HashMap<String, Choice>) ->
         Job::Folder(root) if choices.get(&file_name(root, "Folder")) == Some(&Choice::Replace) => crate::files::with_nodes(|n| child_index(n, &acc)),
         _ => ChildIndex::new(),
     };
-    let replacement_versions = kids.iter().filter(|n| !is_dir(n) && n["name"].as_str().is_some_and(|name| choices.get(name) == Some(&Choice::Replace)))
+    let replacement_versions = kids.iter().filter(|n| !is_dir(n) && n["name"].as_str().is_some_and(|name| choices.get(&nfc(name)) == Some(&Choice::Replace)))
         .map(|n| (raw_id(n), n.clone())).collect();
     Ok(UploadTarget { draft: crate::files::draft18(), acc, parent, existing: existing_entries(&kids), taken: taken_names(&kids), replacement_versions, ix })
 }
@@ -474,7 +476,7 @@ pub fn run_upload(c: &Client, t: &UploadTarget, job: Job, choices: &HashMap<Stri
                     let mut entries: Vec<_> = std::fs::read_dir(&dir).map_err(|e| e.to_string())?.filter_map(|e| e.ok()).collect();
                     entries.sort_by_key(|e| e.file_name());
                     for e in entries {
-                        let name = e.file_name().to_string_lossy().to_string();
+                        let name = nfc(&e.file_name().to_string_lossy());
                         let Ok(ft) = e.file_type() else { continue };
                         if ft.is_symlink() { continue; }
                         let there = |d: bool| if merged { child_named(ix, &id, &name, d) } else { None };
@@ -656,6 +658,21 @@ mod tests {
         assert_eq!(numbered_name(".env", &used), ".env (1)");
         assert_eq!(numbered_name("b.txt", &used), "b.txt");
         assert_eq!(default_new_file_name(), "new-file.txt");
+    }
+
+    #[test]
+    fn decomposed_accents_meet_the_same_file() {
+        // macOS hands out "u" + U+0308; the server may hold either form
+        let on_disk = incoming(&Job::Files(vec![PathBuf::from("u\u{308}ber.txt")]));
+        assert_eq!(on_disk[0].name, "\u{fc}ber.txt");
+        for stored in ["\u{fc}ber.txt", "u\u{308}ber.txt"] {
+            let kids = [n("f", None, stored, false, 1)];
+            let existing = existing_entries(&kids);
+            assert_eq!(find_conflicts(&on_disk, &existing), on_disk);
+            let choices = HashMap::from([(on_disk[0].name.clone(), Choice::Replace)]);
+            assert_eq!(plan_file_uploads(&[on_disk[0].name.clone()], &existing, &taken_names(&kids), &choices), [Step::Replace("f".into())]);
+            assert_eq!(child_named(&child_index(&kids, "A"), "", "\u{fc}ber.txt", false).as_deref(), Some("f"));
+        }
     }
 
     #[test]

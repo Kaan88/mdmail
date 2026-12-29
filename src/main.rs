@@ -115,6 +115,7 @@ mod recipients;
 mod schedule;
 mod dark_mail;
 mod invite;
+mod jmap_compat;
 mod mdn;
 mod quick_rules;
 mod reader;
