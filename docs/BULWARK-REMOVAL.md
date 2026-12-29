@@ -9,6 +9,8 @@ Plan for mdmail, the Android app (`kweb-mail-for-stalwart`) and the Thunderbird 
 - Only compatibility with Stalwart counts. Data shared with Bulwark is converted **once**.
 - Code ported or copied from Bulwark is **rewritten**, not just relabelled.
 - mdmail PR #188 (filters saved by Bulwark 1.26.3) is merged first: the conversion has to read them.
+- Settings names inside `prefs.json` and the synced settings stay, although some follow Bulwark's. Changing them
+  would lose users' settings.
 
 After the conversion Bulwark can no longer edit these filters as rules, and does not see new or
 changed templates. The filters keep running, because Stalwart runs the Sieve text whoever wrote it.
@@ -272,7 +274,8 @@ Decide each one first, by comparing it with Bulwark: independent, or on the list
 - `spec/upstream.toml`, `docs/UPSTREAM.md`, `tools/upstream_watch.py`: Bulwark only as news.
 - Rename tests called `*_like_bulwark`. Rewrite texts that say "shared with Bulwark".
 - `NOTICE.md` and `README.md`: last of all, when no derived file is left.
-- Old plans and `docs/from-csharp/` are history and stay.
+- Old plans and `docs/from-csharp/` need no work: the docs audit removes them from the tree. They stay readable
+  in the tag `v0.23.0`.
 
 ### Android app
 
@@ -343,6 +346,4 @@ rules, format 3 scripts that must open, and scripts that must be refused. Each p
 - Does Stalwart 1.4.0 leave the filters active with an include of `managed` that also says `:once`? Test
   before step 3.
 - How large may a script be, and how many may there be, on the owner's server? The backup needs one more.
-- Settings names inside `prefs.json` and the synced settings partly follow Bulwark's. This plan keeps them,
-  because changing them loses users' settings. Decide in the Settings package.
 - Should the phone share mdmail's templates later? Not part of this plan.
