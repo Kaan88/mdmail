@@ -11,6 +11,7 @@ Calendars and files work with Stalwart 1.4.
 
 - Calendar: with Stalwart 1.4, invitations and events from other apps show who organises them, and mdmail no longer asks you to answer a meeting you organise yourself.
 - Calendar: with Stalwart 1.4, optional guests stay optional when you change the guest list.
+- Calendar: with Stalwart 1.4, you can create meetings with guests in a calendar someone shares with you.
 - Files: files and folders whose names have accents stored as separate marks, as some Macs do, can be uploaded to Stalwart 1.4. Uploading one again finds the copy that is already there.
 
 ## 0.22.0 — 2026-12-24

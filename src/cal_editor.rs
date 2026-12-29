@@ -31,7 +31,7 @@ pub struct AccountOwner {
 pub struct OrganizerOnBehalf {
     pub name: String,
     pub email: String,
-    /// `mailto:<delegate>`; None for a group account or when no delegate address is known.
+    /// The plain address (Stalwart 1.4 refuses a mailto: one; the server adds it in the .ics); None for a group account or when no delegate address is known.
     pub sent_by: Option<String>,
 }
 
@@ -65,7 +65,7 @@ pub fn account_owner_of(principal: Option<&Value>, account_name: Option<&str>) -
 pub fn organizer_on_behalf_of(owner: &AccountOwner, me: &[String]) -> Option<OrganizerOnBehalf> {
     if !owner.is_group && owner.emails.iter().any(|e| is_me(e, me)) { return None; }
     let email = owner.emails.first()?.clone();
-    let sent_by = (!owner.is_group).then(|| me.first().map(|m| m.trim()).filter(|m| !m.is_empty()).map(|m| format!("mailto:{m}"))).flatten();
+    let sent_by = (!owner.is_group).then(|| me.first().map(|m| m.trim()).filter(|m| !m.is_empty()).map(String::from)).flatten();
     // Avoid duplicating a bare email address as the participant's display name.
     let name = if owner.name.eq_ignore_ascii_case(&email) { String::new() } else { owner.name.clone() };
     Some(OrganizerOnBehalf { name, email, sent_by })
@@ -2749,7 +2749,7 @@ mod wave3_tests {
 
         let alice_org = organizer_on_behalf_of(&alice, &me).unwrap();
         assert_eq!(alice_org.email, "alice@example.org");
-        assert_eq!(alice_org.sent_by.as_deref(), Some("mailto:bob@example.org"));
+        assert_eq!(alice_org.sent_by.as_deref(), Some("bob@example.org"));
 
         // New meeting in Alice's shared calendar: Alice organizes with sentBy Bob, and Bob can be a guest.
         let guests = vec![Person { name: String::new(), email: "guest@example.net".into() }, Person { name: String::new(), email: "bob@example.org".into() }];
@@ -2758,7 +2758,7 @@ mod wave3_tests {
         let ps = f["participants"].as_object().unwrap();
         let org = ps.values().find(|p| p["roles"]["owner"] == true).unwrap();
         assert_eq!(org["email"], "alice@example.org");
-        assert_eq!(org["sentBy"], "mailto:bob@example.org");
+        assert_eq!(org["sentBy"], "bob@example.org");
         assert!(ps.values().any(|p| p["email"] == "bob@example.org" && p["roles"]["attendee"] == true));
         assert!(ps.values().any(|p| p["email"] == "guest@example.net" && p["roles"]["attendee"] == true));
 
@@ -2770,7 +2770,7 @@ mod wave3_tests {
             }});
         let f = participant_fields_for(Some(&existing_alice), &guests[..1], &me, false, Some(&alice_org));
         assert!(!f.contains_key("organizerCalendarAddress"));
-        assert_eq!(f["participants"]["o"]["sentBy"], "mailto:bob@example.org");
+        assert_eq!(f["participants"]["o"]["sentBy"], "bob@example.org");
 
         // Existing event with another organizer keeps that organizer and does not write sentBy.
         let existing_carol = json!({"id": "e2", "organizerCalendarAddress": "mailto:carol@example.org",
@@ -2792,7 +2792,7 @@ mod wave3_tests {
         let all_patch = scoped_series_update_for(&series, "2026-12-08T09:00:00", dt("2026-12-08T09:00:00"), &data, &me, Some(&alice_org));
         assert_eq!(all_patch["organizerCalendarAddress"], "mailto:alice@example.org");
         let all_org = all_patch["participants"].as_object().unwrap().values().find(|p| p["roles"]["owner"] == true).unwrap();
-        assert_eq!(all_org["sentBy"], "mailto:bob@example.org");
+        assert_eq!(all_org["sentBy"], "bob@example.org");
         let (next, _) = following_series_for(&series, "2026-12-08T09:00:00", &data, &me, Some(&alice_org));
         assert_eq!(next["organizerCalendarAddress"], "mailto:alice@example.org");
 
