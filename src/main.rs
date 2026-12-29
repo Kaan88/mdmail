@@ -100,6 +100,7 @@ mod dead_entries_tests;
 #[cfg(test)]
 mod packaging_tests;
 mod sieve;
+mod smime;
 mod templates;
 mod tplflow;
 mod spam;
@@ -1664,6 +1665,35 @@ fn webview_env_to_clear(names: impl Iterator<Item = std::ffi::OsString>, keep: b
     names.filter(|n| n.to_string_lossy().to_ascii_uppercase().starts_with("WEBVIEW2_")).collect()
 }
 
+/// `mdmail --smime-import CERT KEY`: parse the certificate and private key (PEM or DER),
+/// check they belong together, store them in the OS keystore (macOS Keychain, Windows
+/// Credential Manager, Linux Secret Service) and print what Settings would show. The
+/// passphrase is not taken here (a script unwraps an encrypted key first with openssl);
+/// errors never echo key material.
+fn smime_import_cli(args: &[std::ffi::OsString]) -> std::io::Result<()> {
+    let paths: Vec<&std::ffi::OsString> = args.iter().filter(|a| a.to_str() != Some("--")).collect();
+    if paths.len() != 2 {
+        eprintln!("usage: mdmail --smime-import CERT.pem KEY.pem");
+        std::process::exit(2);
+    }
+    let read = |p: &std::ffi::OsString| {
+        std::fs::read(p).map_err(|e| format!("{}: {e}", p.to_string_lossy()))
+    };
+    let imported = read(paths[0])
+        .and_then(|cert| Ok((cert, read(paths[1])?)))
+        .and_then(|(cert, key)| smime::import_pem(&cert, &key, None));
+    match imported {
+        Ok(i) => {
+            println!("S/MIME key imported: {} (expires {})", i.subject, i.not_after);
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("mdmail --smime-import: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() -> std::io::Result<()> {
     #[cfg(all(target_os = "linux", feature = "linux-appimage-loader", not(feature = "linux-web")))]
     if let Some(result) = appimage_engine::start() {
@@ -1674,6 +1704,11 @@ fn main() -> std::io::Result<()> {
     // instance mutex, the updater and any profile or window initialization.
     if args.first().is_some_and(|arg| arg == "--ai-mcp-bridge") {
         return assistant::bridge::stdio(&args[1..]);
+    }
+    // A desktop-session script imports an S/MIME pair without the window (`--smime-import
+    // CERT KEY`): the same import Settings runs, into the OS keystore; nothing opens.
+    if args.first().is_some_and(|arg| arg == "--smime-import") {
+        return smime_import_cli(&args[1..]);
     }
     struct ClaudeCleanup;
     impl Drop for ClaudeCleanup {

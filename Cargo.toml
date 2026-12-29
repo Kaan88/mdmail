@@ -76,6 +76,23 @@ winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] 
 mail-parser = { version = "1.0.4", features = ["full_encoding"] }
 chardetng = "1"
 mime_guess = "2"
+# S/MIME (CMS EnvelopedData) decryption of encrypted-at-rest messages (src/smime.rs).
+# The same RustCrypto der-0.7 / spki-0.7 generation as the standalone spike; aes, cbc,
+# cipher, sha1 and sha2-0.10 already build in this tree via keyring's Secret Service.
+cms = "0.2"
+der = { version = "0.7", features = ["pem", "oid", "derive", "std"] }
+spki = "0.7"
+rsa = { version = "0.9", features = ["sha2", "pem"] }
+x509-cert = { version = "0.2", features = ["std"] }
+aes = "0.8"
+cbc = { version = "0.1", features = ["std"] }
+cipher = "0.4"
+sha1 = "0.10"
+# mdmail already depends on sha2 0.11; RSA-OAEP unwrap needs the digest 0.10 line.
+sha2-0-10 = { package = "sha2", version = "0.10" }
+# Passphrase-encrypted PKCS#8 PEM import (BEGIN ENCRYPTED PRIVATE KEY): the form an S/MIME
+# key is exported in most often. No PKCS#12: the pkcs12 crate is ASN.1 types only.
+pkcs8 = { version = "0.10", features = ["encryption", "pem", "3des", "sha1-insecure"] }
 # loads a library at run time: the AppImage engine (Linux) and the Servo engine (servo-reader)
 libloading = { version = "=0.8.9", optional = true }
 

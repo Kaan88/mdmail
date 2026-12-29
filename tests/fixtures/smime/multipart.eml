@@ -1,0 +1,17 @@
+From: alice@example.test
+To: bob@example.test
+Subject: multipart test
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="BOUND_1234"
+
+--BOUND_1234
+Content-Type: text/plain; charset=utf-8
+
+Hello plain world.
+
+--BOUND_1234
+Content-Type: text/html; charset=utf-8
+
+<html><body><p>Hello <b>html</b> world.</p></body></html>
+
+--BOUND_1234--

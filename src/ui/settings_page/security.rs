@@ -26,6 +26,7 @@ pub(super) fn search_target(rows: &[SettingRow], q: &str) -> Option<usize> {
         ["client", "secret"] => "server.sec.client.secret",
         ["your", "own", "sign", "in", "client"] => "server.sec.client.id",
         ["sign", "in"] | ["sign", "in", "again"] | ["how", "you", "sign", "in"] => "server.sec.client.again",
+        ["smime"] | ["s", "mime"] => "server.sec.smime.status",
         _ => return None,
     };
     rows.iter().position(|row| row.key == key)

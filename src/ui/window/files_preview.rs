@@ -1953,9 +1953,9 @@ pub(in crate::ui::window) fn att_can_preview(a: &Value) -> bool {
 /// server parses a message only from a blob of its own).
 fn att_preview_kind(name: &str, mime: &str, size: u64, a: &Value) -> Option<Kind> {
     let kind = model::preview_start(name, mime, size).ok()?;
-    let tnef = a.get("tnef").is_some();
+    let inner = a.get("tnef").is_some() || a.get("smime").is_some();
     let blob = a["blobId"].as_str().is_some_and(|b| !b.is_empty());
-    if (kind == Kind::Eml && tnef) || (!blob && !tnef) { return None; }
+    if (kind == Kind::Eml && inner) || (!blob && !inner) { return None; }
     Some(kind)
 }
 
@@ -1967,7 +1967,7 @@ fn att_preview_kind(name: &str, mime: &str, size: u64, a: &Value) -> Option<Kind
 fn load_att_preview(c: Option<&jmap::Client>, a: &Value, name: &str, mime: &str, kind: Kind) -> Shown {
     let blob = a["blobId"].as_str().unwrap_or("");
     match c {
-        Some(c) if a.get("tnef").is_some() => match crate::tnef::fetch(c, a) {
+        Some(c) if a.get("tnef").is_some() || a.get("smime").is_some() => match crate::tnef::fetch(c, a) {
             Ok(bytes) => model::preview_bytes_with(&bytes, mime, kind, false),
             Err(e) => Shown::Error(e),
         },
