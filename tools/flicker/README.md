@@ -42,12 +42,6 @@ sets the window size (default `1280 800`).
 `MDMAIL_FLICKER_NO_PRIME=1` (automation runs only) turns off `MailWeb::prime`/`prime_show`, for
 the before/after of the pages' park and show.
 
-What the in-app recording cannot see: the frosted chrome under Mica is keyed only while the window
-has the focus, and a background test window never does. The Settings hover fix is shown by
-`a_nav_hover_over_frosted_chrome_fades_without_a_step` instead, which draws the row with the
-toolkit's painter, keys it as the host's present does and lays it over a Mica colour as DWM does
-(`MDMAIL_FLICKER_OUT=<dir> cargo test frosted` writes its frames).
-
 Needs Python 3.11+, numpy, opencv-python, Pillow, websockets, windows-capture.
 
 `switch_speed.py` (c18-switch-speed) switches between three realistic HTML mails opened before (an

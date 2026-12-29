@@ -1,4 +1,4 @@
-//! Single-instance handoff for mailto: links (GAPS P0-8). When the OS starts mdmail for a
+//! Single-instance handoff for mailto: links. When the OS starts mdmail for a
 //! mailto: link while mdmail already runs, the new process hands the link to the running
 //! one over a loopback socket and exits, so the link opens in the window the user has.
 //!

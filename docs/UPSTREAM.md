@@ -102,6 +102,6 @@ MDMAIL_TEST_BULWARK_DIR=/tmp/bulwark-out cargo test --bin mdmail -- --ignored --
    stops it from being opened again.)
 2. Run the Upstream workflow by hand with that Stalwart version, or wait for the next daily run
    once it is the latest release. stalwart-live and bulwark should pass, or their failures should
-   be understood and recorded (a ROADMAP item, a `knownFailure` mark).
+   be understood and recorded (an entry in `GAPS.md`, a `knownFailure` mark).
 3. In `spec/upstream.toml`, set `version` to the release and `checked` to today's date. Commit,
    then close the release issue.

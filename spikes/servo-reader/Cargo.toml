@@ -4,7 +4,7 @@ default-run = "servo-reader-spike"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "Spike: render mdmail reader pages offscreen with Servo (GAPS.md, Servo reader experiment)"
+description = "Spike: render mdmail reader pages offscreen with Servo"
 
 # Its own workspace, so mdmail's build, lockfile and CI never see this crate.
 [workspace]

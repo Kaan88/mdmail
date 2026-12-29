@@ -482,7 +482,7 @@ fn every_setting_has_one_page() {
     for key in ["fontSize", "plainTextFont", "sendConfirmation", "confirmDelete", "confirmArchive", "mailViewMode", "spellCheck"] {
         assert!(seen.contains_key(key), "{key} has no page");
     }
-    // Bulwark's Accessibility homes (settings-plan.md lane 10)
+    // Bulwark's Accessibility homes
     for key in ["fontSize", "mailTextScale", "mailViewMode", "plainTextFont", "showRowActionButton", "unreadCountStyle",
         "toastDuration", "sendConfirmation", "confirmDelete", "confirmArchive"] {
         assert_eq!(seen.get(key).map(String::as_str), Some(settings::page::ACCESSIBILITY), "{key}");
@@ -535,7 +535,7 @@ fn no_page_has_an_empty_heading_and_accessibility_has_no_pointer_rows() {
 
 #[test]
 fn the_pages_are_few_and_none_is_empty() {
-    // the target structure has 22 pages here (settings-plan.md §3; lane 6 added Desktop app, lane 7 merged Deleting & retention into Message list)
+    // the target structure has 22 pages here (lane 6 added Desktop app, lane 7 merged Deleting & retention into Message list)
     assert!(settings::PAGES.len() <= 22);
     let mut p = crate::ui::settings_page::Page::new(false, acc());
     let ids: Vec<String> = p.tabs.iter().map(|t| t.id.clone()).collect();
@@ -557,7 +557,7 @@ fn the_pages_are_few_and_none_is_empty() {
     assert!(!p.rows.iter().any(|r| r.key == "admin.key"));
 }
 
-/// Lane 1 of the reorganisation (settings-plan.md §7, F67): every page and every id the later
+/// Lane 1 of the reorganisation: every page and every id the later
 /// lanes move pages to is a `settings::page` constant, so a rename changes one place.
 #[test]
 fn page_ids_are_constants_and_labels_follow_bulwark() {
@@ -642,7 +642,7 @@ fn page_ids_are_constants_and_labels_follow_bulwark() {
 
 #[test]
 fn the_old_page_ids_open_their_new_page_and_search_finds_rows_there() {
-    // lane 2 (settings-plan.md §6.2): `privacy` and `backup` changed meaning; the old `sync` and
+    // `privacy` and `backup` changed meaning; the old `sync` and
     // `admin` still open their page, and a keyed `privacy/<key>` link routes by the key
     for (old, new) in [("message_list", "message_list"), ("vacation", "vacation"), ("filters", "filters"), ("rules", "filters"), ("organize", "folders"),
         ("recover", "recovery"), ("recovery", "recovery"), ("calendars", "calendar"), ("addressbooks", "contacts"), ("desktop", "desktop"), ("spam", "message_list"),
@@ -1030,7 +1030,7 @@ fn the_accessibility_reset_says_what_it_resets_and_text_size_reads_old_values() 
     }
 }
 
-/// wave4/parity-smalls: Notifications comes before General (Bulwark, settings-plan.md §3 rows 4 and 5).
+/// wave4/parity-smalls: Notifications comes before General (as in Bulwark).
 #[test]
 fn notifications_comes_before_general_in_the_top_group() {
     use settings::page;

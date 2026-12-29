@@ -716,7 +716,7 @@ pub fn shown_tabs(all: Vec<SettingTab>, store: bool) -> Vec<SettingTab> {
     all.into_iter().filter(|t| store || !matches!(t.id.as_str(), crate::settings::page::AI)).collect()
 }
 
-/// What the session Settings shows offers (settings-plan.md §3 gates, L11). Read from the
+/// What the session Settings shows offers. Read from the
 /// account's JMAP session when Settings opens; `None` on the page (the demo, no session yet)
 /// keeps every page: a page is only hidden once the session says it is missing, so a late
 /// answer never takes a page away and puts it back.

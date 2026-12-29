@@ -1,5 +1,5 @@
 //! Servo mail viewer: a window that shows mails the way mdmail's reader would hand them to Servo,
-//! one at a time, to try Servo by hand (GAPS.md, Servo reader experiment).
+//! one at a time, to try Servo by hand.
 //!
 //!   servo-mail-viewer [folder]
 //!

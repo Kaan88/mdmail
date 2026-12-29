@@ -1,5 +1,5 @@
 //! Plain view data the logic hands to the UI: settings pages, colours and decoded pixels.
-//! Nothing here depends on a UI toolkit; the new UI (docs/UI-TOOLKIT-EVAL.md, U2-U4) maps these
+//! Nothing here depends on a UI toolkit; the UI (`src/ui`) maps these
 //! onto its own widgets.
 
 /// Settings pages and search results shared by account, security and desktop settings.

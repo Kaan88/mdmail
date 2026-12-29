@@ -1,63 +1,75 @@
 # Developer notes
 
+## Documents
+
+| File | What it holds |
+|---|---|
+| [ROADMAP.md](ROADMAP.md), [GAPS.md](GAPS.md), [docs/REVIEW-FINDINGS.md](docs/REVIEW-FINDINGS.md) | plans and decisions, open faults, low findings |
+| [docs/MISSING-FEATURES-2026-12.md](docs/MISSING-FEATURES-2026-12.md), [docs/FEATURE-CUT.md](docs/FEATURE-CUT.md), [docs/ARCHIVE.md](docs/ARCHIVE.md) | ideas to pick from, cut features, archived features and how to restore them |
+| [docs/AI-AGENT.md](docs/AI-AGENT.md), [docs/AI-ASSISTANT-SPEC.md](docs/AI-ASSISTANT-SPEC.md) | what the assistant can do, how it is built |
+| [JMAP-COMPLIANCE.md](JMAP-COMPLIANCE.md), [docs/SYNC.md](docs/SYNC.md) | talking to the server, sync between devices |
+| [docs/SERVO-READER-PLAN.md](docs/SERVO-READER-PLAN.md), [docs/webview-seams.md](docs/webview-seams.md) | the Servo engine, how pages sit in the window |
+| [docs/PORTING.md](docs/PORTING.md), [docs/RELEASING.md](docs/RELEASING.md), [docs/UPSTREAM.md](docs/UPSTREAM.md) | macOS and Linux, releases, new Stalwart and Bulwark versions |
+| [docs/CRATES-PLAN.md](docs/CRATES-PLAN.md) | libraries to use or to avoid |
+| [design/README.md](design/README.md), [design/MOTION.md](design/MOTION.md), `docs/mockups/` | look, motion, screen mockups |
+| [docs/HISTORY.md](docs/HISTORY.md) | the past, and where old documents are |
+
+## Safety rules
+
+- **Tests never use the real screen, mouse, keyboard focus or profile.** They run in a background window on their own profile.
+- **Mail is hostile input.** No script from mail runs, `base` and `meta refresh` are removed, remote content stays off until allowed, and
+  every decoder has a size limit.
+- **A key or password goes only to the origin it belongs to.** Redirects are followed by hand.
+- **When a send gets no clear answer, it may have gone out.** Look in Sent and never send again blindly.
+- **Signing out** removes that account's caches and page data.
+
 ## Privacy check (pre-push hook)
 
-This repository is public. `tools/privacy-check.sh` fails a push when what is being published
-carries personal data. For each pushed commit or annotated tag it checks:
+This repository is public. `tools/privacy-check.sh` stops a push that carries personal data. It looks at every pushed commit and tag:
 
-- the tree, and **every line and every blob added by every commit in the range** (a leak added and
-  removed in a later commit still fails, including a UTF-16 file whose NUL bytes are stripped and
-  rescanned), for the private patterns (see below), local home paths of real users
-  (`/home/<name>/`, `/Users/<name>/`, `C:\Users\<name>\`, `/c/Users/...`, `/mnt/c/Users/...`),
-  private-key blocks and obvious tokens; merge commits are scanned as combined diffs (with any
-  number of parents, octopus included), so content introduced while resolving a merge is caught
-  too;
-- tracked files with NUL bytes (UTF-16 text hides data), unless the extension is on the binary
-  allowlist in the script. The bytes are tested directly, so a `*.txt diff` line in
-  `.gitattributes` cannot make a UTF-16 file pass as text;
-- commit and tag metadata: names, messages and every e-mail address in them. The whole address of
-  an author, committer, tagger, or of any e-mail written in a commit message body or a tag message
-  must be `([0-9]+\+)?<login>@users.noreply.github.com` (or `noreply@anthropic.com`); a mere
-  suffix match does not count. An annotated tag is peeled through its whole chain of tag objects,
-  and each object's message (also when it is UTF-16) and tagger are checked.
+- **content:** each file and each line added by each commit, also when a later commit removes it, for private patterns, home folders of
+  real users, private keys and tokens. Text with NUL bytes (UTF-16) is refused unless the file type is on the script's list;
+- **names, messages and addresses:** every e-mail address must be a GitHub `noreply` address or `noreply@anthropic.com`.
 
-Turn the hook on once per clone (the hook files must keep their exec bit):
+Turn it on once per clone:
 
 ```sh
 git config core.hooksPath .githooks
 ```
 
-The hook reads git's `local_ref local_sha remote_ref remote_sha` lines. Deletions are skipped. A
-new ref is checked against what the remote already has; an existing ref from its old sha.
-
-The private patterns are not in the repository. Put them in `.local/privacy-patterns.txt` in the
-**main checkout** (the directory that holds the `.git` folder; linked worktrees use that same
-file). The first line is one extended regular expression, for example
-`name one|name two|mail\.example-host\.net`, saved as UTF-8 (a BOM and CRLF are tolerated).
-Matching is case-insensitive for ASCII only, so list every spelling and case variant of a name that
-must be caught (for example the Turkish dotted/dotless i forms).
-`.local/` is git-ignored. The script exits 2 (never "clean") when the file is missing, empty or
-UTF-16, when the regex is invalid, or when git or grep fails.
-
-Run it by hand before publishing anything unusual:
+The private patterns are in `.local/privacy-patterns.txt` in the **main checkout**, which git ignores; linked worktrees use the same file. Its
+first line is one extended regular expression, saved as UTF-8. Only ASCII letters match without regard to case, so list every spelling of a
+name. The script never reports "clean" when that file is missing or broken (exit code 2).
 
 ```sh
-sh tools/privacy-check.sh --worktree   # files on disk, tracked and untracked
-sh tools/privacy-check.sh              # HEAD, plus commits not on any origin branch
+sh tools/privacy-check.sh --worktree   # files on disk
+sh tools/privacy-check.sh              # HEAD and commits not on origin
 sh tools/privacy-check.sh <rev> <base> # the tree at <rev> and the commits <base>..<rev>
-sh tools/test-privacy-check.sh         # self-test in a throwaway repo under the temp dir
+sh tools/test-privacy-check.sh         # its own test
 ```
 
-Binary files are not searched as text: a NUL-containing blob added in a push is only rescanned
-after its NUL bytes are stripped, which does not decode compressed formats. Check binaries by hand.
+Compressed and other binary files are not decoded. Check those by hand.
 
 ## Parity table
 
-`spec/parity.csv` is the one parity table (one row per item). Validate it with
-`python tools/parity-check.py`.
+`spec/parity.csv` compares mdmail with Bulwark, one row per feature. `python tools/parity-check.py` checks it and prints the counts.
 
-Conventions: `G-nnn` ids are the C# port's `gaps.csv` ids (they cover every item in GAPS.md);
-`S-<key>` rows come from the C# `settings.csv`. `phase` is the ROADMAP.md phase; track C
-(distribution) rows use 7, and 0 marks rows with nothing left to schedule (already implemented).
-`rust_status` is `done` only with a call site in `src/` that really reads the setting or runs the
-feature (not a doc comment or a defaults table); implemented but not checked live is `unverified`.
+- `done` needs a place in `src/` that really runs the feature. `wont-do` needs the reason. `unverified` means built, not tried live.
+- `phase` is left over from an older roadmap; 0 means nothing is left to do.
+
+## Environment variables
+
+For tests and diagnosis. None is needed to use mdmail.
+
+| Variable | Effect |
+|---|---|
+| `MDMAIL_PROFILE=<name>` | a separate profile with its own settings, caches and sign-ins |
+| `MDMAIL_AUTOMATION=1`, `MDMAIL_AUTOMATION_PORT` (8792) | test commands over loopback; never on the default profile |
+| `MDMAIL_DEMO=1`, `mockups` or `mockups-html` | made-up data without a server |
+| `MDMAIL_WEBVIEW=servo`, `system`, `windowed` or `layers` | picks the message engine or, on Windows, how pages are shown |
+| `MDMAIL_SERVO_LIBRARY`, `MDMAIL_SERVO_LOG=1` | where the Servo library is; log its loads and console lines |
+| `MDMAIL_JMAP_TRACE=<file>` | logs JMAP method names, never content |
+| `MDMAIL_SHOTS_DIR`, `MDMAIL_STARTUP_SHOT` | where automation may save pictures; a picture of the first frame |
+| `MDMAIL_SETTINGS_RENDER_OUT`, `MDMAIL_TEST_UI_FONTS` | the Settings tests: save their pictures; fonts to measure with |
+| `MDMAIL_TEST_STALWART_PORT`, `MDMAIL_TEST_ALICE_PASSWORD`, `MDMAIL_TEST_BOB_PASSWORD`, `MDMAIL_SETTINGS_DISPOSABLE` | live tests against a throwaway server ([docs/UPSTREAM.md](docs/UPSTREAM.md)) |
+| `MDMAIL_TEST_BULWARK_DIR`, `MDMAIL_TEST_BULWARK_SCRIPT` | filter scripts made by Bulwark, for the round-trip tests |

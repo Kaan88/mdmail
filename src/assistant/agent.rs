@@ -16,7 +16,7 @@ pub const STEP_LIMIT: &str = "I stopped here because this took too many steps. A
 /// `Failed: ${message}`: a tool that threw.
 pub const FAILED: &str = "Failed: ";
 
-/// What the panel is told while a message runs (2.8's step log and 9's `AnswerEvent`).
+/// What the panel is told while a message runs (2.8's step log).
 pub trait Sink {
     /// Start the next streamed segment after a turn's tools.
     fn turn_start(&mut self) {}

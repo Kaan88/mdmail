@@ -67,7 +67,7 @@ fn m05_every_form_has_one_key_rule() {
 
 /// The pages that edit in their rows are told by the registry how to save, discard and
 /// refocus their editor: a page whose rows hold an editor without that entry would lose its
-/// unsaved-changes question (GAPS: dispatch outside the registry).
+/// unsaved-changes question.
 #[test]
 fn every_page_with_an_editor_in_its_rows_has_its_registry_entry() {
     for id in [settings::page::CONTACTS, settings::page::FOLDERS, settings::page::CALENDAR] {

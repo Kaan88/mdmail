@@ -9,7 +9,7 @@
 //! conversation's cards and dividers, Reply all's menu half) are hit-tested here; what they do is the
 //! window's (`window/reading.rs`).
 //!
-//! Two safety rules of the old reader are kept here (PLAN.md, "What U2/U3 must rebuild"):
+//! Two safety rules of the old reader are kept here:
 //! * the open-sequence guard (OLD msgload.rs OPEN_SEQ): every open takes the next number, and a
 //!   load that lands for an earlier open, or for a message that is no longer the one open, is
 //!   dropped, so a slow fetch never shows one message under another's header;

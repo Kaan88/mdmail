@@ -292,8 +292,8 @@ ZoneId=3
 }
 
 /// macOS: the `com.apple.quarantine` attribute, so Gatekeeper asks before the file (or what it
-/// unpacks to) runs. Set with the system's `xattr` tool to keep this free of FFI. Not built or
-/// run yet (F27): only the Windows build is tested here.
+/// unpacks to) runs. Set with the system's `xattr` tool to keep this free of FFI. Not
+/// tried on a real Mac yet.
 #[cfg(target_os = "macos")]
 pub fn mark_from_internet(path: &Path) -> std::io::Result<()> {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);

@@ -1,8 +1,9 @@
 # Servo reader spike
 
-A throwaway experiment for GAPS.md, "Servo reader experiment": does Servo (crates.io `servo` 0.9.0)
+The experiment that led to `engines/servo` (pull request 72): does Servo (crates.io `servo` 0.9.0)
 build as a plain cargo dependency, can it render the reader's mail pages offscreen, and what do
-size, memory and time look like. Findings are in GAPS.md under that item and in the pull request.
+size, memory and time look like. It stays as the test bench for
+updating Servo ([docs/SERVO-READER-PLAN.md](../../docs/SERVO-READER-PLAN.md)).
 
 This crate is its own workspace (`[workspace]` in Cargo.toml), so mdmail's build, lockfile and CI do
 not see it. Nothing in `src/` of mdmail depends on it.
@@ -71,6 +72,4 @@ mails, with Servo's own memory report).
 `src/bin/viewer.rs` (`servo-mail-viewer`) is a window for trying Servo by hand: it opens a folder of
 `.eml` files and `.html` bodies, reads an `.eml` the way the reader does (HTML body, else text as
 `<pre>`, `cid:` pictures as `data:` URIs), and shows each in the reader's page. Keys are in
-`windows-readme.txt`. `.github/workflows/servo-spike.yml` builds it on Windows (features
-`lean,jit,angle`: the prebuilt SpiderMonkey, ANGLE instead of WGL), runs the offscreen measurement there too, and uploads a zip.
-That workflow runs only on this spike's branch and should be dropped before anything reaches main.
+`windows-readme.txt`. On Windows build it with the features `lean,jit,angle`: the prebuilt SpiderMonkey, and ANGLE instead of WGL.

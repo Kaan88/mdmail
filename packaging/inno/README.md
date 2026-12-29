@@ -1,8 +1,7 @@
 # Windows installer (Inno Setup)
 
-`mdmail.iss` builds `mdmail-Setup-<version>.exe`, the installer people download and mdmail's own updater
-uses. The MSI (`wix/`) is on hold: CI and the release build it only when the repository variable
-`BUILD_MSI` is `true`.
+`mdmail.iss` builds `mdmail-Setup-<version>.exe`, which people download and mdmail's own updater runs. The MSI (`wix/`) is on hold: CI and the
+release build it only when the repository variable `BUILD_MSI` is `true`.
 
 ## Build it
 
@@ -13,62 +12,34 @@ cargo build --release
 pwsh tools/build-inno.ps1 -Version 0.1.0          # dist\mdmail-Setup-0.1.0.exe
 ```
 
-`-Version` is the release version without the `v` (`1.2.0`, `1.2.0-beta.1`). `-Exe` names another
-`mdmail.exe`; a stand-in file is enough to check that the script compiles. Straight with ISCC:
-`ISCC.exe /DAppVersion=0.1.0 packaging\inno\mdmail.iss`. CI compiles it on every push; the release
-workflow builds it from the tag and signs it when the Authenticode secrets are set.
+`-Version` has no `v`. `-Exe` names another `mdmail.exe`; any file will do to check that the script compiles. `-Servo <folder>` adds the Servo
+library and its two ANGLE files. CI compiles the script on every push, and the release builds it from the tag. It is not signed with a
+certificate.
 
 ## What it does
 
-- Per user: no administrator rights, installs to `%LOCALAPPDATA%\Programs\mdmail`, x64 only.
-- Start menu shortcut, optional desktop shortcut, an entry in Windows' list of installed apps
-  (uninstall key `{ACE04D99-4564-4E70-9A43-FE47A6A0E3B5}_is1`, never change the AppId).
-- Registers the toast app id `mdmail.Mail` under HKCU (what the MSI did) so notifications carry
-  mdmail's name and icon. The icon (`IconUri`) is `notification-icon.png`, installed next to the
-  exe from `packaging/icons/mdmail-64.png`, never the exe: Windows' notification host
-  (ShellExperienceHost) reads the whole icon file into memory twice for every notification and
-  keeps it, so the 52 MiB exe cost about 104 MiB per notification. Every install writes `IconUri`
-  again, so an update replaces an exe value left by an older version. `src/packaging_tests.rs`
-  keeps the icon a PNG of at most 16 KiB.
-- Writes `install-kind` (`inno`) next to `mdmail.exe`, so the updater knows this installer owns
-  the files.
-- Installing over an older version upgrades in place, keeping the folder. mdmail may sit in the
-  tray with no window and needs up to 15 s to write an open draft when it quits, so the installer
-  asks it to close and polls for up to 30 s; it never ends the process. Still running after that,
-  setup stops with a message asking you to close mdmail first (a silent setup exits non-zero,
-  a silent uninstall fails the same way), and nothing is installed or removed. Only the exe in the
-  install folder is asked: another copy, such as a development build, is left alone. If PowerShell
-  cannot be started at all, the same question is answered by the app's own mutex
-  (`Local\mdmail.Instance`, `src/platform/win.rs`): no mutex, no running mdmail, setup goes on.
-- The path handed to PowerShell can contain a quote character (a profile folder named `O'Brien`
-  or a curly-quote variant): every character PowerShell reads as a single quote is doubled, so the
-  path cannot end the string early and become commands.
-- Two setups cannot run at once (`SetupMutex`, `Global\mdmailSetup`).
-- Uninstalling removes the registry entries mdmail wrote for itself: the `Run` value `mdmail`
-  (start at login), the `mailto:` registration (`Software\Classes\mdmail.Url.mailto`,
-  `Software\Clients\Mail\mdmail`, `Software\RegisteredApplications` value `mdmail`) and the
-  toast app id. The `[Registry]` entries that only clean up have `ValueType: none` and
-  `dontcreatekey`, so setup creates nothing there; only the uninstaller acts on them.
-- A silent install (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`) shows nothing, starts nothing and
-  exits 0. Interactive installs offer "Start mdmail" at the end.
-- The license page shows the repository's `LICENSE` (AGPL-3.0-only), which is also installed next to
-  the program. A silent install shows no page.
+- Installs for the user only, without administrator rights, to `%LOCALAPPDATA%\Programs\mdmail`, x64. **Never change the AppId**
+  (`{ACE04D99-4564-4E70-9A43-FE47A6A0E3B5}`).
+- Adds a Start menu shortcut, an optional desktop shortcut and an entry in the list of installed apps.
+- Registers the notification id `mdmail.Mail`. Its icon is `notification-icon.png`, **never the exe**: Windows reads the whole icon file into
+  memory twice for each notification and keeps it. `src/packaging_tests.rs` keeps the picture at 16 KiB or less.
+- Writes `install-kind` (`inno`) beside the program, so the updater knows who owns the files.
+- **Upgrades in place.** mdmail may sit in the tray and needs up to 15 s to save a draft, so setup asks it to close, waits up to 30 s and never
+  ends it. If mdmail still runs, setup stops and changes nothing. Only the copy in the install folder is asked. If PowerShell cannot start,
+  the app's mutex (`Local\mdmail.Instance`) answers in its place.
+- The install path reaches PowerShell with every kind of single quote doubled, so a folder like `O'Brien` cannot end the text early.
+- Only one setup runs at a time (`Global\mdmailSetup`).
+- `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` shows nothing, starts nothing and exits 0.
+- **Uninstalling** also removes what mdmail registered for itself: start at login, the `mailto:` registration and the notification id. Mail data
+  and settings stay.
 
-## What it does not do
-
-No file associations, no `mailto:` registration, no start at login: mdmail does those itself when
-the user asks (`src/desktop.rs`, `src/mailto.rs`). Nothing system-wide. Uninstalling leaves the
-user's mail data and settings (`%APPDATA%`, `%LOCALAPPDATA%\mdmail` data) alone.
+mdmail registers `mailto:` and start at login itself, when the user asks (`src/desktop.rs`, `src/mailto.rs`).
 
 ## Updates
 
-`mdmail-Setup-<version>.exe` is an asset of each release and of the signed update manifest
-(`windows-x86_64-inno`, `src/release_manifest.rs`). An install with the `inno` marker downloads the
-setup, checks its SHA-256 against the signed manifest, and when the user says so runs a hidden
-PowerShell helper (`INNO_SCRIPT` in `src/updater.rs`): it waits for mdmail to exit, runs the setup
-silently with `/CLOSEAPPLICATIONS`, and starts mdmail again. It never ends mdmail itself: after
-120 s the app is still there, the helper exits 1 and nothing is installed, so a draft being saved
-is not lost (same for the on-hold MSI helper).
+A copy with the `inno` marker reads `hub.txt` from the latest release, downloads the setup it names, and checks its size and SHA-256, once
+after the download and again before it runs. When the user agrees, a hidden PowerShell helper (`INNO_SCRIPT` in `src/updater.rs`) waits for
+mdmail to exit, runs the setup silently with `/CLOSEAPPLICATIONS`, and starts mdmail again. If mdmail is still there after 120 s, nothing is
+installed, so a draft being saved is not lost.
 
-mdmail's updater reads `hub.txt` from the latest release: see `tools/write-hub-txt.ps1` and
-`tools/verify-hub-txt.ps1`. Release notes come from `CHANGELOG.md` (`tools/changelog-notes.ps1`).
+`tools/write-hub-txt.ps1` writes `hub.txt` and `tools/verify-hub-txt.ps1` checks it. The notes come from `CHANGELOG.md`.

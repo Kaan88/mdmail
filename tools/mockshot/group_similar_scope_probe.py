@@ -5,7 +5,7 @@ More menu, keys, the New tag card, a tag's view) and checks that an action takes
 the scope label said when the gesture began. The demo Inbox's Payment edited run is m6, m7 and
 m8, newest first; pin and unpin m6 change the group while a gesture is under way.
 
-    python tools/mockshot/group_similar_scope_probe.py --exe target/debug/mdmail.exe --out docs/reviews/group-similar/round3
+    python tools/mockshot/group_similar_scope_probe.py --exe target/debug/mdmail.exe --out target/group-similar-scope
 
 Every scenario runs on its own fresh profile in a scratch folder (--work), MDMAIL_AUTOMATION=1
 MDMAIL_DEMO=1, as a background window (`mockshot.App`): never the real profile. Exit code 1 when a

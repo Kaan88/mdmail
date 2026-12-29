@@ -1,4 +1,4 @@
-//! The window (docs/UI-TOOLKIT-EVAL.md U4), on the owner's toolkit `mdshared-ui` (its `host`:
+//! The window, on the owner's toolkit `mdshared-ui` (its `host`:
 //! one undecorated window, its loop, its timers and the worker proxy). U4a is the shell: the
 //! title row with the search field, the rail, the sidebar with the account switcher and the
 //! folder tree (folding to an icon strip), the splitters, light and dark, the window's place,

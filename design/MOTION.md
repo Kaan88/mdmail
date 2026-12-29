@@ -59,12 +59,10 @@ code is `src/ui/fx.rs` (durations, `Slot`), `src/ui/window/motion.rs` and
 Every blend slot is cancelled in the frame its region's content swaps (a view, layout, folder,
 message or scroll change), so a hover or head fade never prints old pixels over new ones.
 
-## Not here yet (the audit's later lanes)
+## Not here yet
 
-- The HTML page's own reveal fade (`MailWeb::reveal`) and its handover to a still while a popup
-  is open: UI audit lanes L2 and L3.
-- Hover and popup blends replaced by per-control animation through the toolkit (audit lane L19), and damage
-  rectangles for toasts, toggles and pointer moves (L4).
+- The HTML page's own reveal fade (`MailWeb::reveal`), and its change to a still while a popup is open.
+- Hover and popup blends done by the toolkit for each control, and smaller redraw areas for toasts, toggles and pointer moves.
 
 ## Measuring
 

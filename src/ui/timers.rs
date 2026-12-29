@@ -1,5 +1,5 @@
 //! The UI thread's named timers, over the window host's (`Cx::timer_at` / `cancel_timer` /
-//! `App::timer_fired`): the debounces and ticks PLAN.md lists for the rebuilt window. Each kind
+//! `App::timer_fired`): the window's debounces and ticks. Each kind
 //! has a name, a delay and a policy:
 //!
 //! * `Coalesce`: the first request arms it and later ones before it fires change nothing (push
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Timer {
-    /// Push StateChanges coalesced before the views reload (700 ms, PLAN.md).
+    /// Push StateChanges coalesced before the views reload (700 ms).
     Push,
     /// A throttled reconnect refresh has reached its deadline.
     PimWake,
@@ -303,8 +303,7 @@ impl Timers {
     pub fn take_changes(&mut self) -> Vec<Change> { std::mem::take(&mut self.changes) }
 }
 
-/// What a push of these JMAP data types asks the views to reload (the old `schedule_refresh`,
-/// PLAN.md "Slint removal": Mailbox/Email/Thread -> folders and list, Email/EmailDelivery ->
+/// What a push of these JMAP data types asks the views to reload (Mailbox/Email/Thread -> folders and list, Email/EmailDelivery ->
 /// new-mail check, ContactCard/AddressBook, CalendarEvent/Calendar, FileNode, Identity, notices).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Refresh {

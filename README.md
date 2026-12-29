@@ -129,7 +129,8 @@ To build with Servo, add `--features servo-reader` and build the engine library 
 
 - [CHANGELOG.md](CHANGELOG.md): what changed in each release.
 - [docs/AI-AGENT.md](docs/AI-AGENT.md): what the AI assistant can and can't do.
-- [ROADMAP.md](ROADMAP.md) and [GAPS.md](GAPS.md): what's planned and what's still missing.
+- [ROADMAP.md](ROADMAP.md) and [GAPS.md](GAPS.md): what's planned and what doesn't work yet.
+- [CONTRIBUTING-DEV.md](CONTRIBUTING-DEV.md): developer notes and a list of all documents.
 
 ## License
 

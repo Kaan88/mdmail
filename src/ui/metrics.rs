@@ -1,5 +1,4 @@
-//! Every size and colour the shell draws with, in one value (docs/UI-TOOLKIT-EVAL.md section 6:
-//! "from U4 on, mdmail's own screens read their sizes and colours from one mdmail value").
+//! Every size and colour the shell draws with, in one value.
 //! A later skin changes this value, not the screens. Sizes are logical px and follow the approved
 //! mockups (`docs/mockups/tokens.css`), which take most of them from the toolkit.
 use mdshared_ui::gfx::Rgb;

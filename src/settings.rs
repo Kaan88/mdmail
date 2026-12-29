@@ -678,7 +678,7 @@ pub const TAG_NEW_CREATE: &str = "tag.new.create";
 /// any other page is left out; the home page builds or borrows it, see `Settings::arrange`).
 /// Text size, Message text size, Show messages as, Plain text mail font, the Actions button,
 /// Unread counts, Notification duration and the three Confirm rows are on Accessibility, as in
-/// Bulwark (settings-plan.md lane 10): their schema rows are native there; only Plain text mail font,
+/// Bulwark: their schema rows are native there; only Plain text mail font,
 /// which the Reading tab of the schema also has, needs an entry.
 pub const HOME: &[(&str, &str)] = &[
     ("plainTextFont", "accessibility"),
@@ -795,7 +795,7 @@ pub mod page {
     // Lane 7: Deleting & retention became sections of Message list; its old id stays an alias.
     pub const RETENTION: &str = "retention";
     pub const PRIVACY: &str = "privacy";
-    // Old ids kept as aliases (settings-plan.md §6.2): `sync` was Backup & sync's id, `addresses`
+    // Old ids kept as aliases: `sync` was Backup & sync's id, `addresses`
     // was Addresses & signatures' (Account took it in, lane 4).
     pub const SYNC: &str = "sync";
     pub const ADDRESSES: &str = "addresses";
@@ -804,8 +804,7 @@ pub mod page {
     pub const FILTERS: &str = "filters";
     pub const VACATION: &str = "vacation";
     pub const RECOVERY: &str = "recovery";
-    // The ids the reorganisation (docs/bulwark-1.22.2/settings-plan.md §7) moves pages to. Lane 6
-    // made `desktop` a page; `organize` is still an alias of Folders & tags.
+    // Desktop app is a page of its own; `organize` is still an alias of Folders & tags.
     pub const DESKTOP: &str = "desktop";
     pub const ORGANIZE: &str = "organize";
 }
@@ -1776,7 +1775,7 @@ impl Settings {
                     };
                     trust_rows.push(toggle(crate::trustbook::SETTING_KEY, "Sync with address book", book_desc, crate::trustbook::setting_on(&self.prefs)));
                     out.splice(2..2, trust_rows);
-                    // Read receipts sit between the images and the sender pictures (settings-plan.md §3)
+                    // Read receipts sit between the images and the sender pictures
                     let receipts = vec![
                         row("section", "", "Read receipts", ""),
                         toggle("requestReadReceiptDefault", "Ask for a read receipt", "Ask recipients of new messages to confirm they read them.", self.bool("requestReadReceiptDefault", false)),

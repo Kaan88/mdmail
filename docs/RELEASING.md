@@ -1,87 +1,63 @@
-# Releasing mdmail 0.5.0
+# Releasing mdmail
 
-The in-app updater uses the public GitHub release and the per-user Windows
-installer. It follows stable releases. Pre-releases stay on their
-own GitHub release pages.
+A release needs the owner's approval. Installed copies follow stable releases; a pre-release only has its own GitHub page.
 
-1. Add a `## 0.5.0` entry to `CHANGELOG.md` with the release highlights. The complete
-   entry must fit within 64 KiB of UTF-8. The first text line is the short
-   note in `hub.txt`. Check the entry before committing it to the release commit.
+## Steps
 
-   ```powershell
-   pwsh -NoProfile -File tools/changelog-notes.ps1 -Version 0.5.0
-   ```
+`X.Y.Z` is the new version.
 
-2. From that commit on `main`, create and push the stable tag. The Release workflow
-   takes the executable version from the tag, uploads the draft's assets, checks the
-   uploaded `hub.txt`, and publishes the release.
+1. Check that `main` is green on Windows, Linux and macOS, Servo included. The Release workflow does not run every check that CI
+   runs on `main`.
+2. In `CHANGELOG.md` rename "Unreleased" to `## X.Y.Z — <date>`. The first line of text becomes the short note in `hub.txt`. The
+   whole entry must fit in 64 KiB. Check it:
 
    ```powershell
-   git tag -a v0.5.0 -m "mdmail 0.5.0"
-   git push origin refs/tags/v0.5.0
+   pwsh -NoProfile -File tools/changelog-notes.ps1 -Version X.Y.Z
    ```
 
-## What the Release workflow produces
+3. Push that commit to `main`, then tag it:
 
-The `Release` workflow (`.github/workflows/release.yml`) first checks the tag has a
-`CHANGELOG.md` entry, then builds and tests on Windows x64, Ubuntu 22.04 x64 and an
-Apple Silicon runner. The `publish` job collects every artifact, writes the notes,
-`hub.txt`, the desktop update manifests and `SHA256SUMS`, creates a draft release with
-all of `dist/*`, checks `hub.txt` and both manifests by downloading them again, and
-only then publishes. A stable release is marked latest only when it is the highest
-stable tag.
+   ```powershell
+   git tag -a vX.Y.Z -m "mdmail X.Y.Z"
+   git push origin refs/tags/vX.Y.Z
+   ```
 
-The Servo engine library (`engines/servo`) is built once per change, not on every
-release. `Servo engine build` (`.github/workflows/servo-engine-build.yml`) builds and
-tests it from scratch, without any Actions cache, on each push to `main` that changes
-`engines/servo`, and keeps it for 90 days as `servo-engine-v1-<system>-<tree hash>`.
-Each release job takes the engine whose name carries its own checkout's
-`git rev-parse HEAD:engines/servo`, and only from a push or manual run of that workflow
-on `main` (`tools/find-servo-engine.sh`). When there is none (the engine changed and its
-build has not finished, or it expired), the release job builds and tests the engine
-itself, which adds about 50 minutes on Windows and macOS. mdmail's own tests with
-`servo-reader` run in every release against the engine it ships. To build a fresh engine
-for an unchanged `engines/servo` (a new Rust or runner image), run the workflow by hand
-on `main`, or change `SERVO_ENGINE_ARTIFACT` in both workflows.
+4. **The tag publishes by itself** once Windows, Linux and macOS have all passed. If a job fails by chance or gets no runner, run
+   the failed job again on the same tag. That also publishes when it passes.
+5. Check the result (below).
 
-| Platform | Assets | Used for |
-| --- | --- | --- |
-| Windows | `mdmail-Setup-<v>.exe`, `mdmail-<v>-windows-x86_64.zip` (the MSI only with `vars.BUILD_MSI`) | The in-app updater, manual install |
-| Linux | `mdmail-<v>-linux-x86_64.AppImage`, the `.deb` from cargo-deb | AppImage self-update and manual install; the `.deb` is manual install |
-| macOS | `mdmail-<v>-macos-aarch64.zip` (ditto ZIP with one ad-hoc-signed `mdmail.app`), `mdmail-<v>-macos-aarch64.dmg` | ZIP for self-update; DMG for manual install |
-| All | `hub.txt`, `mdmail-update.txt`, `mdmail-update-macos.txt`, `release-notes-<v>.md`, `SHA256SUMS` | The in-app updater (`hub.txt` on Windows), notes, checksums |
+The version comes from the tag. `version` in `Cargo.toml` is not used for releases.
 
-The update manifests come from `packaging/write-desktop-manifests.sh`. Each is a
-small `key: value` file with `manifest: 1`, `version`, and `<platform>.asset`,
-`.url`, `.sha256` and `.size` for the release download:
+## What the workflow makes
 
-- `mdmail-update.txt` (the Linux manifest, found by the toolkit under the base name)
-  describes the AppImage as `linux-x86_64`.
-- `mdmail-update-macos.txt` describes the app ZIP as `macos-aarch64`.
+`.github/workflows/release.yml` checks the changelog, builds and tests on the three systems, then makes a draft with every file,
+reads `hub.txt` and both update manifests back, and publishes. It is marked "latest" only when it is the highest stable version.
 
-The script refuses a package over 128 MiB, the toolkit's limit. Windows keeps
-`hub.txt` and the Inno installer as before. The macOS app is ad-hoc signed only (no
-Developer ID, no notarisation), so the first launch on a Mac needs **System
-Settings → Privacy & Security → Open Anyway**.
+| System | Files | Used for |
+|---|---|---|
+| Windows | `mdmail-Setup-<v>.exe`, `mdmail-<v>-windows-x86_64.zip` | setup: install and update; ZIP: portable |
+| Linux | `mdmail-<v>-linux-x86_64.AppImage`, a `.deb` | AppImage: install and update; `.deb`: by hand |
+| macOS | `mdmail-<v>-macos-aarch64.zip`, `.dmg` | ZIP: update; DMG: install |
+| All | `hub.txt`, `mdmail-update.txt`, `mdmail-update-macos.txt`, `release-notes-<v>.md`, `SHA256SUMS` | update information, notes, checksums |
 
-`hub.txt` describes the Windows setup only. It is named after Hub, a retired launcher, and stays
-because every Windows mdmail since 0.5.0 reads it to update itself. Everything
-in `dist/` is uploaded, so macOS and Linux files appear next to them.
+- **`hub.txt` must stay, with this name and format.** Every Windows mdmail since 0.5.0 reads it to find updates. It is named after
+  Hub, a retired launcher.
+- `mdmail-update.txt` (Linux) and `mdmail-update-macos.txt` come from `packaging/write-desktop-manifests.sh`, which refuses a package
+  over 128 MiB, the toolkit's limit.
+- Nothing is signed by a certificate authority. The Windows updater compares size and SHA-256 with `hub.txt`; the macOS app is
+  signed ad hoc.
+- The MSI is built only when the repository variable `BUILD_MSI` is `true`.
 
-CI builds on pushes and pull requests keep the macOS DMG, the macOS app ZIP and the Linux
-AppImage as workflow artifacts for 14 days (`.github/workflows/ci.yml`). They are test
-builds and never a release.
+## The Servo library
 
-## Verify after publishing
+It is built once for each change, not for each release. `servo-engine-build.yml` builds and tests it without a cache on every push to
+`main` that changes `engines/servo`, and keeps it for 90 days under the hash of that folder. A release takes the library with its own
+hash, only from that workflow on `main` (`tools/find-servo-engine.sh`). Without one it builds the library itself, about 50 minutes
+longer on Windows and macOS. To force a new build, run the workflow by hand on `main`.
 
-- Confirm the Release run succeeded and GitHub's latest release contains
-  `hub.txt`, `mdmail-Setup-0.5.0.exe`, the portable ZIP, `SHA256SUMS`, and
-  `release-notes-0.5.0.md`, plus the AppImage, `.deb`, macOS ZIP and DMG, and
-  `mdmail-update.txt` and `mdmail-update-macos.txt`. Check that the latest `hub.txt`
-  downloads publicly.
-- On the next newer stable release, use **Settings → About → Check now** in the
-  default profile of an Inno install and verify the in-app update separately.
-  The updater uses GitHub HTTPS and compares the installer size and SHA-256 with
-  `hub.txt` before staging and again before setup.
+## After publishing
 
-The Windows setup mutex guards concurrent installer launches.
+- The run succeeded, and GitHub's latest release is the new one with all files of the table.
+- Every file matches `SHA256SUMS`, and the version, size and checksum in `hub.txt` and both manifests match the files.
+- `https://github.com/Kaan88/mdmail/releases/latest/download/hub.txt` names the new version.
+- On an installed copy, **Settings > About > Check now** offers the update.

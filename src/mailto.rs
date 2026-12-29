@@ -1,4 +1,4 @@
-//! mailto: links (GAPS P0-8), after Bulwark lib/protocol-handlers/mailto.ts:
+//! mailto: links, after Bulwark lib/protocol-handlers/mailto.ts:
 //! - RFC 6068 parsing with lenient percent-decoding ('+' stays '+'), quote-aware recipient
 //!   splitting, control characters stripped, recipient/subject/body limits;
 //! - registration as the default mail app: Windows (HKCU, user-triggered from Settings;

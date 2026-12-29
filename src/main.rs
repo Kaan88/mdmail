@@ -1,5 +1,5 @@
-//! mdmail: a mail, calendar and contacts client for Stalwart. The UI is being rebuilt on the
-//! owner's toolkit (docs/UI-TOOLKIT-EVAL.md, U4 onwards; `src/ui`): the executable hands a
+//! mdmail: a mail, calendar and contacts client for Stalwart. The UI is built on the
+//! owner's toolkit (`src/ui`): the executable hands a
 //! mailto: link to a running mdmail, installs an approved update, and otherwise opens the
 //! window (with the opt-in automation channel when asked for).
 // A GUI app: no console window opens with it (mailto: and update starts included).
@@ -146,9 +146,9 @@ mod release_manifest;
 mod livesync;
 mod notices;
 mod motion;
-// plain view data the logic hands to the UI (docs/UI-TOOLKIT-EVAL.md, U1)
+// plain view data the logic hands to the UI
 mod ui_types;
-// the window (docs/UI-TOOLKIT-EVAL.md, U4)
+// the window
 mod ui;
 
 use chrono::{DateTime, Local};

@@ -6,7 +6,7 @@ list with the collapsed group, the group open in the reading pane, a 520 x 480 w
 then the group full width with Back) and Settings > Message list, in light and dark, and checks
 that the row folds three messages and that opening it stacks three cards.
 
-    python tools/mockshot/group_similar_probe.py --exe target/debug/mdmail.exe --out docs/reviews/group-similar
+    python tools/mockshot/group_similar_probe.py --exe target/debug/mdmail.exe --out target/group-similar
 
 The app runs with MDMAIL_AUTOMATION=1 MDMAIL_DEMO=1 on a fresh profile in a scratch folder (--work,
 a new temporary one by default), as a background window (`mockshot.App`): never the real profile.

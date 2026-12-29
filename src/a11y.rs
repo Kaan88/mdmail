@@ -13,7 +13,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
 
 /// Accessibility rows whose keys are not in [`DEFAULTS`] (they are not device-local
 /// accessibility values, see `device_sync::local`): Text size, Plain text mail font and Confirm
-/// before sending, which Bulwark puts on this page too (settings-plan.md lane 10).
+/// before sending, which Bulwark puts on this page too.
 const PAGE_EXTRA: &[&str] = &["fontSize", "plainTextFont", "sendConfirmation"];
 
 /// Keys "Reset accessibility settings" puts back: exactly the rows the Accessibility page shows

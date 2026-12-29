@@ -1258,7 +1258,7 @@ fn unlicensed(err: &Value) -> bool {
         .any(|f| err[*f].as_str().is_some_and(|d| d.contains("Enterprise edition")))
 }
 
-/// Why a page left the list for this session (settings-plan.md §3, L11), shown at the top of
+/// Why a page left the list for this session, shown at the top of
 /// the page when a search or a link opens it anyway.
 /// Recover deleted items: its one section, and the plain line in its box when there is nothing to list.
 pub const RECOVER_HEADING: &str = "Recoverable items";

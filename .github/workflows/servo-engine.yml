@@ -5,7 +5,7 @@
 name: Servo engine
 on:
   push:
-    branches: ["main", "claude/servo-reader-pn17ii"]
+    branches: ["main"]
     paths: ["engines/servo/**", "src/**", "packaging/**", "Cargo.toml", "Cargo.lock", ".github/workflows/servo-engine.yml"]
   pull_request:
     paths: ["engines/servo/**", "src/**", "packaging/**", "Cargo.toml", "Cargo.lock", ".github/workflows/servo-engine.yml"]

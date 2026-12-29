@@ -17,7 +17,7 @@
 //! * [`openai`]: the OpenAI-compatible Chat Completions client (3.3).
 //! * [`prompts`]: the system prompt, the "Now:" line, the quick actions and the writing help's
 //!   prompts (2.0, 2.3 to 2.6, 2.13 to 2.19).
-//! * [`tools`]: the 43 tools and their shared risk and approval runner (5).
+//! * [`tools`]: the tools (listed in docs/AI-AGENT.md) and their shared risk and approval runner (5).
 //! * [`claude`] and [`bridge`]: Claude Code and its token-authenticated stdio MCP bridge (3.5).
 //! * [`conversation`]: the frozen chat state and events consumed by the window.
 //!

@@ -2,8 +2,8 @@
 //! signing in (form and single sign-on), restoring a remembered session, signing out, the push
 //! stream, new-mail notifications, and the settings page rows.
 //!
-//! Each operation returns what a view needs to show (a status line, rows, a client); the new UI
-//! (docs/UI-TOOLKIT-EVAL.md, U2-U4) calls these and draws the result. The session generation
+//! Each operation returns what a view needs to show (a status line, rows, a client); the UI
+//! (`src/ui`) calls these and draws the result. The session generation
 //! (`SESSION_GEN`) makes work started for one session drop its result once another sign-in or a
 //! sign-out has happened.
 use crate::{admin, ai, bodycache, folders, gsearch, jmap, livesync, mail, notices, notify, oauth, reminders, restore, secrets, security, server_settings, settings, settings_sync, trustbook, unified, Shared};

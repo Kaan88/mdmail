@@ -3,7 +3,7 @@
 
 Usage: python tools/parity-check.py [path]   (default: spec/parity.csv)
 Checks: exact header, unique non-empty ids, rust_status in the allowed set,
-phase an integer in ALLOWED_PHASES (ROADMAP.md phases 0-7; 0 also marks rows with
+phase an integer in ALLOWED_PHASES (phases 0-7 of an older roadmap; 0 marks rows with
 nothing left to schedule), non-empty feature, every row has the full column
 count, and status done => a non-empty rust_call_site.
 Exit code 0 when valid, 1 otherwise.

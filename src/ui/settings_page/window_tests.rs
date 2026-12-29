@@ -87,7 +87,7 @@ pub(super) fn label_problems(page: &Page, gfx: &mut Gfx, window: (u32, u32)) -> 
         // the buttons whose caption alone is wider than their row's insides at 200% text in
         // the 520x480 window: four with Segoe UI, two more (Password, Create an app password)
         // with a wider interface font such as DejaVu Sans (the form's buttons do not wrap their
-        // caption; listed in GAPS); in no other window or size
+        // caption; listed in docs/REVIEW-FINDINGS.md); in no other window or size
         let caption_too_wide = window == (520, 480) && (page.zoom - 2.0).abs() < 0.01 && matches!(form_row, Row::Action { .. }) && ctrl.w > rect.w - 2.0 * pad
             && (matches!(row.key.as_str(), "server.sec.totp.start" | "contacts.manage.newBook" | "contacts.carddav" | "server.sec.pw.open" | "server.sec.app.new")
                 || row.key.starts_with("server.rule.condition.remove:"));
@@ -567,8 +567,8 @@ fn nothing_paints_over_an_open_popup() {
     assert_eq!(n, 0, "the meter painted over the menu {menu:?} (first at {first:?})");
 }
 
-/// `MDMAIL_SETTINGS_RENDER_OUT=<dir>` writes the cases of this review in the real window
-/// (docs/reviews/c17-render): Account at 520×480 scrolled to its details, Calendar with a
+/// `MDMAIL_SETTINGS_RENDER_OUT=<dir>` writes the cases of this review in the real window:
+/// Account at 520×480 scrolled to its details, Calendar with a
 /// drop-down open, Appearance's Density and Desktop's "How links open" at 520×480, light and dark.
 #[test]
 fn render_window_cases() {
@@ -1404,8 +1404,8 @@ fn an_api_key_field_and_its_test_button_stay_in_their_card() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// `MDMAIL_SETTINGS_RENDER_OUT=<dir>` writes round 2's cases in the real window
-/// (docs/reviews/c17-render/round2): each scrolled to its row.
+/// `MDMAIL_SETTINGS_RENDER_OUT=<dir>` writes round 2's cases in the real window,
+/// each scrolled to its row.
 #[test]
 fn render_round2_cases() {
     let _scope = settings::CacheScope::new();
@@ -1448,8 +1448,8 @@ fn render_round2_cases() {
     crate::ui::shot::write_png(&out.join("recovery-long-name.png"), 520, 480, &bmp.pixels).unwrap();
 }
 
-/// `MDMAIL_SETTINGS_RENDER_OUT=<dir>` writes round 3's cases in the real 520×480 window
-/// (docs/reviews/c17-render/round3), light and dark, at 100%, 150% and 200% text: Account at
+/// `MDMAIL_SETTINGS_RENDER_OUT=<dir>` writes round 3's cases in the real 520×480 window,
+/// light and dark, at 100%, 150% and 200% text: Account at
 /// rest, with its first wrapped card's first row just scrolled away (look N01), with the demo's
 /// saved sign-in in view (N03), and at 200% scrolled back up with a field focused (code 4); and
 /// Move folder after the first real destination was picked (code 1).

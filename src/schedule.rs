@@ -1,4 +1,4 @@
-//! Schedule send (GAPS P0-2), after Bulwark lib/schedule-presets.ts,
+//! Schedule send, after Bulwark lib/schedule-presets.ts,
 //! components/email/schedule-send-dialog.tsx, lib/scheduled-send-label.ts and the Scheduled
 //! view's Reschedule / Cancel and edit / Cancel send (message-actions.ts).
 //!

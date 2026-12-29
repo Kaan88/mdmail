@@ -1,39 +1,42 @@
-# macOS and Linux port
+# macOS and Linux
 
-## Status
+What differs from Windows, and what nobody has checked on a real desktop yet. Packages and updates are described in
+[RELEASING.md](RELEASING.md).
 
-Done and merged to `main` (CI is green on Windows, macOS and Linux):
+## Both
 
-- Builds and packaging: macOS Apple Silicon `.app` (ad-hoc signed) as ZIP and DMG, Linux x86_64 AppImage and `.deb`, with toolkit update manifests in releases (see [RELEASING.md](RELEASING.md)). CI keeps test DMG, app ZIP and AppImage builds for 14 days.
-- Platform basics: macOS Keychain and Linux Secret Service, per-OS paths, open and file dialogs, profile locks, single-instance hand-off, system DNS for SRV and TXT, proxy for reader images on macOS.
-- macOS desktop: Launch Services for `mailto:`, `webcal:`, `webcals:` and `.ics`, default-handler setting, login LaunchAgent, notifications with actions, Dock badge.
-- HTML mail, conversation cards and HTML and PDF previews: WKWebView on macOS, WebKitGTK 4.1 on Linux, with the Linux text-reader fallback when WebKitGTK is missing.
-- Self-update on macOS (app bundle) and Linux (AppImage) through the toolkit updater, saving drafts before quit. Windows keeps Hub, `hub.txt` and Setup.
-- Device sync ([SYNC.md](SYNC.md)) uses the OS secret store for its passphrase on all three systems.
+- Updates run through the toolkit's updater for a writable app bundle or AppImage. A `.deb` and other copies offer a download link.
+- One instance per profile, by a lock held as long as the program runs. SRV and TXT records come from the system's DNS.
+- Device sync keeps its passphrase in the Keychain or the Secret Service ([SYNC.md](SYNC.md)).
+- Without Servo, a menu or dialog over a message page parks the page and shows a still picture
+  ([webview-seams.md](webview-seams.md)).
 
-Remaining: the checks on real desktops and native quarantine, listed at the end.
+## macOS (Apple silicon)
 
-## Behaviour
+- **First start:** the app is signed ad hoc, not notarised, so it may need **Privacy & Security > Open Anyway**.
+- **Links:** Launch Services opens `mailto:`, `webcal:`, `webcals:` and `.ics`. Settings can make mdmail the default.
+- **Start at login** writes a LaunchAgent for the user.
+- **Notifications** carry actions and the profile. Failures are logged without message content in
+  `~/Library/Application Support/mdmail/notifications.log`. The Dock shows the unread count.
+- **Pages** use WKWebView with a store that is never written to disk. Remote pictures follow the system proxy and PAC settings.
+- **Saved attachments** get the quarantine mark (`platform::mark_from_internet`).
 
-macOS (Apple Silicon) and Linux (x86_64) use the toolkit's updater for writable app bundles and AppImages. Debian packages and other copies offer a download link. The macOS DMG is for manual installation. Its ad-hoc-signed app may require **Privacy & Security → Open Anyway** on first launch.
+## Linux (x86-64)
 
-The macOS bundle accepts `mailto:`, `webcal:`, `webcals:`, and `.ics` through Launch Services. Settings can make the bundle the default for mail and calendar links. Start at login writes a per-user LaunchAgent with the existing start-hidden flag. macOS notifications use UserNotifications with the system notification sound and carry the profile and action into the existing mail and reminder queue. The Dock tile shows the same unread count as the tray.
+- **Pages** use WebKitGTK 4.1 with a private store, on X11 or XWayland. Without WebKitGTK or an X11 display, for example with
+  `GDK_BACKEND=wayland`, mdmail shows messages as text.
+- **AppImage:** it starts without WebKitGTK. For full messages install the system's GTK 3 and WebKitGTK 4.1: `libgtk-3-0` (or
+  `libgtk-3-0t64`) and `libwebkit2gtk-4.1-0` on Debian and Ubuntu, `webkit2gtk4.1` on Fedora. The `.deb` asks for its own
+  dependencies.
+- **PDFs** show inline when the installed WebKitGTK can, else mdmail offers the download.
+- `mailto:` registration exists but was never tried [G-007].
 
-macOS and Linux use process-lifetime locks for profile ownership and system DNS for SRV and TXT. The macOS reader's external image requests use CFNetwork proxy settings and PAC resolution, matching the Windows call site.
+## Not checked on a real desktop
 
-macOS embeds WKWebView in the reader, expanded conversation cards, and HTML and PDF file previews. WebKit uses nonpersistent website data stores. Preview bytes stay in memory and closing a Files preview drops its store and document. When a menu, modal or scrim covers a native child, the child parks offscreen and the host draws a snapshot or placeholder.
+CI runs smoke tests only.
 
-On macOS, only children intersecting a painted overlay are parked. A modal scrim covers the whole window. The title row reserves the space occupied by AppKit's window buttons, and the menu bar uses an 18-point template envelope with an unread dot. Notification authorization and submission failures are recorded in `~/Library/Application Support/mdmail/notifications.log` without message content. Check System Settings → Notifications → mdmail if the log shows authorization was denied.
-
-Linux uses WebKitGTK 4.1 with a private, nonpersistent store for HTML mail, expanded conversation cards, and Files previews. The GTK host uses X11, including XWayland on a Wayland desktop. If the X11 display cannot connect, or an explicit backend choice such as `GDK_BACKEND=wayland` selects a different route, mdmail uses its native text reader. The Files viewer shows PDFs inline when the system WebKitGTK advertises support and offers Download otherwise.
-
-The Linux AppImage can start in text mode without WebKitGTK. Its executable loads the optional web engine in-process, so the updater can still identify the running AppImage in either mode. For embedded previews, install the system GTK 3 and WebKitGTK 4.1 runtimes, including WebKit's subprocesses and sandbox helpers. Debian and Ubuntu provide `libgtk-3-0` (or `libgtk-3-0t64`) and `libwebkit2gtk-4.1-0`. Fedora provides `webkit2gtk4.1`. The Debian package declares its runtime dependencies. System packaging supplies WebKit updates for both formats. GTK selects X11 inside mdmail, so launched programs inherit the user's backend settings.
-
-## Remaining: real-device checks and later work
-
-Not yet done (CI smoke tests run, but these need an interactive desktop):
-
-- Verify WebKitGTK focus and shortcuts, link and remote-content handling, overlay placement and fractional scaling on interactive X11 and XWayland desktops.
-- Verify WKWebView keyboard focus, PDF rendering and scrolling, link routing, and overlay placement on a Mac desktop.
-- Add native macOS attachment quarantine.
-- Verify default-handler confirmation, login and start-hidden, notification buttons and reminders, Dock badges, proxy/PAC environments, Finder drops, Keychain access after bundle replacement, and AppImage updates on interactive desktops.
+- **Linux:** focus and shortcuts in a page, links and remote content, overlays, fractional scaling, on X11 and XWayland.
+- **macOS:** focus and shortcuts in a page, PDF scrolling, links, overlays, and that a saved attachment really gets the quarantine
+  question.
+- **Both:** becoming the default app, start at login, notification buttons, reminders, Dock badge, proxies, dropping files from the
+  file manager, Keychain access after an update, and an AppImage update from start to end.

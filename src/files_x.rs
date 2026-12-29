@@ -1,4 +1,4 @@
-//! Files depth (ROADMAP Phase 4): download as zip (G-017, Bulwark lib/files-zip.ts), the
+//! Files: download as zip (G-017, Bulwark lib/files-zip.ts), the
 //! upload conflict question (G-016, lib/files-upload-conflicts.ts and
 //! components/files/upload-conflict-dialog.tsx) and a new text file (G-018,
 //! components/files/new-file-dialog.tsx), with the server's naming rules

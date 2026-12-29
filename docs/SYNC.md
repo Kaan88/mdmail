@@ -1,6 +1,6 @@
 # Sync between devices
 
-Enable **Sync between devices** in **Settings → Backup & reset**. mdmail uses the first saved login by default. Choose **Sync account** to use another account’s personal Files. Devices should choose the same Stalwart account. Each signs in separately. An account selected for sync can stay connected in the background while you read another account’s mail.
+Enable **Sync between devices** in **Settings > Backup & sync**. mdmail uses the first saved login by default. Choose **Sync account** to use another account’s personal Files. Devices should choose the same Stalwart account. Each signs in separately. An account selected for sync can stay connected in the background while you read another account’s mail.
 
 **This device only** pauses sending and receiving the selected section on that installation. The other devices keep their copy. Turning off the main switch pauses all sections. The device list shows the last time each installation checked in. mdmail records a check-in with local changes and at most once per 15 minutes for a pull alone, to avoid triggering an endless exchange of status updates.
 
@@ -10,15 +10,15 @@ An upgrade keeps the existing Inbox settings sync until the first successful Fil
 
 | Section | Data |
 | --- | --- |
-| Preferences | Known mdmail settings, including display, reading, composing, desktop behavior, accessibility, external content, and confirmation choices. |
-| Mail and Files | Pins, notification mutes, Do Not Disturb, trusted senders, folder appearance, keywords, identity preferences, Files view preferences and favorites, saved searches. |
-| Calendar | View mode, display preferences and shared calendar colors. |
+| Preferences | Known mdmail settings, including display, reading, composing, accessibility, external content, and confirmation choices. |
+| Mail and Files | Pins, notification mutes, trusted senders, folder appearance, keywords, identity preferences, Files view preferences and favorites, saved searches. |
+| Calendar | Display preferences and shared calendar colors. |
 | Assistant providers and preferences | Providers, endpoints, models, prompts, and assistant behavior. |
 | Assistant chat and memory | Per-account notes and saved chat transcripts. Chats finished while sync is enabled appear under **Assistant → Chat history**. The archive contains user-visible text without tool state, approvals or live Claude sessions. |
 | Search and compose | Per-account recent searches and learned compose-style statistics. |
 | AI API keys | OpenAI-compatible and Anthropic key entries and each key’s bound provider origin, encrypted as described below. |
 
-Start at login, OS handler registrations, window and pane geometry, local CLI paths, command approvals, caches, recent Files activity, recovery drafts, account credentials and administrative keys are device-local. The profile’s login IDs are local as well. Per-account data uses a hash of the canonical server and authenticated principal to find the matching login on another install. Accounts present on only one device can keep their data in the shared document until a matching login is available on another device.
+Do Not Disturb, the calendar's view mode, desktop settings, start at login, OS handler registrations, window and pane geometry, local CLI paths, command approvals, caches, recent Files activity, recovery drafts, account credentials and administrative keys are device-local. The profile’s login IDs are local as well. Per-account data uses a hash of the canonical server and authenticated principal to find the matching login on another install. Accounts present on only one device can keep their data in the shared document until a matching login is available on another device.
 
 ## Passphrase and security
 

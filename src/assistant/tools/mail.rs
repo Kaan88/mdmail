@@ -1992,7 +1992,7 @@ fn mark_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     }).collect::<Result<Vec<_>, _>>()?;
     if patches.iter().any(|patch| !patch.is_empty()) {
         check_messages(ctx, &groups)?;
-        // §8.4 calls for mdmail's spam flow, which also moves mail. Resolve all destinations
+        // 5.5 calls for mdmail's spam flow, which also moves mail. Resolve all destinations
         // before writing anything, including when flags and tags are changed in this same call.
         let destinations = groups.iter().map(|(t, _)| {
             let Some(is_junk) = junk else { return Ok(None) };
