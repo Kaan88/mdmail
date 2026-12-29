@@ -11,8 +11,9 @@ const EXTERNAL: &str = "# --- External rules (managed outside Bulwark) ---";
 const SERVER_BEGIN: &str = "# --- Server rules (managed outside Bulwark) ---";
 const SERVER_END: &str = "# --- End of server rules ---";
 const VACATION_FORWARD_MARKER: &str = "# Vacation forwarding";
+const EXTERNAL_RULES_CHECKED: &str = "externalRulesChecked";
 /// Metadata keys this editor regenerates.
-const KNOWN_KEYS: [&str; 6] = ["version", "rules", "vacation", "includeVacation", "vacationForward", "vacationAudience"];
+const KNOWN_KEYS: [&str; 7] = ["version", EXTERNAL_RULES_CHECKED, "rules", "vacation", "includeVacation", "vacationForward", "vacationAudience"];
 
 pub struct Parsed {
     /// The whole metadata object; save with `with_rules` so the extras are kept.
@@ -81,7 +82,10 @@ pub fn parse(script: &str) -> Parsed {
     source.push_str(&rest_clean);
     let external = with_server_region(&region, external_blocks(&source, &metadata, true, !region.is_empty()));
     let (include_name, audience_idle) = if metadata["includeVacation"] == true {
-        vacation_include_of(&rest_clean, metadata.get("vacationAudience").is_some())
+        let own = if metadata[EXTERNAL_RULES_CHECKED] == true {
+            external_headers(&rest_clean).next().map_or(rest_clean.as_str(), |(at, _)| &rest_clean[..at])
+        } else { &rest_clean };
+        vacation_include_of(own, metadata.get("vacationAudience").is_some())
     } else { (None, false) };
     Parsed { metadata, external, locked, include_name, audience_idle }
 }
@@ -123,7 +127,11 @@ fn vacation_include_of(rest: &str, has_audience: bool) -> (Option<String>, bool)
     (None, false)
 }
 
-/// Everything after the metadata that is not Bulwark's own output, as Bulwark's parser finds it:
+fn external_headers(rest: &str) -> impl Iterator<Item = (usize, &str)> {
+    comment_lines(rest).into_iter().filter(|(_, line)| line.trim() == EXTERNAL)
+}
+
+/// Everything after the metadata that is not Bulwark's own output:
 /// every top-level block is scanned (not only what follows the External header), so rules
 /// written by hand between the generated blocks survive a save. After Bulwark's metadata
 /// (`after_meta`) the blocks that are Bulwark's ("# Rule: <name>" of a metadata rule,
@@ -132,8 +140,13 @@ fn vacation_include_of(rest: &str, has_audience: bool) -> (Option<String>, bool)
 /// without metadata is nobody's output but its author's: all of it is kept.
 fn external_blocks(rest: &str, meta: &Value, after_meta: bool, has_region: bool) -> String {
     let mut rest = rest.to_string();
+    let mut own_end = usize::MAX;
     if after_meta {
-        let headers: Vec<_> = comment_lines(&rest).iter().filter(|(_, l)| l.trim() == EXTERNAL).map(|(at, l)| *at..at + l.len()).collect();
+        let headers: Vec<_> = external_headers(&rest).map(|(at, line)| at..at + line.len()).collect();
+        // A checked script can deliberately keep a rule below the header that looks like our own.
+        if meta[EXTERNAL_RULES_CHECKED] == true {
+            if let Some(first) = headers.first() { own_end = first.start; }
+        }
         for line in headers.into_iter().rev() { rest.replace_range(line, ""); }
     }
     let names: Vec<String> = meta["rules"].as_array().map(|a| a.iter().map(|r| collapse_ws(r["name"].as_str().unwrap_or("")).trim().to_string()).collect()).unwrap_or_default();
@@ -156,7 +169,7 @@ fn external_blocks(rest: &str, meta: &Value, after_meta: bool, has_region: bool)
             let t = l.trim_start().strip_prefix('#')?.trim_start();
             t.strip_prefix("Rule:").map(|n| collapse_ws(n).trim().to_string())
         });
-        if after_meta {
+        if after_meta && consumed - b.statement.len() < own_end {
             if rule_name.is_some_and(|n| names.contains(&n)) { continue; }
             if has_vacation_comment(raw) { continue; }
             if forward_on && comments.iter().any(|(_, l)| l.trim() == VACATION_FORWARD_MARKER) { continue; }
@@ -463,6 +476,7 @@ fn metadata_ok(m: &Value) -> bool {
     let Some(o) = m.as_object() else { return false };
     if !(m["version"] == 1 || m["version"] == 2) { return false; }
     if o.keys().any(|k| !KNOWN_KEYS.contains(&k.as_str())) { return false; }
+    if m.get(EXTERNAL_RULES_CHECKED).is_some_and(|v| v != true) { return false; }
     let Some(rules) = m["rules"].as_array() else { return false };
     if has_duplicate_rule_ids(rules) { return false; }
     let bound_ok = |x: &Value, k: &str| x.get(k).is_none_or(|v| v.as_str().and_then(period_boundary).is_some());
@@ -528,7 +542,12 @@ fn header_name(c: &Value) -> String {
     }
 }
 
-fn condition(c: &Value, req: &mut Vec<&'static str>) -> String {
+fn condition(c: &Value, req: &mut Vec<&'static str>, literal_affixes: bool) -> String {
+    // Bulwark 1.26 escapes glob metacharacters in literal prefixes and suffixes.
+    // Keep the old form for unmarked scripts, including those made by 1.24.
+    let literal = |s: &str| if literal_affixes {
+        s.replace('\\', "\\\\").replace('*', "\\*").replace('?', "\\?")
+    } else { s.to_string() };
     let field = c["field"].as_str().unwrap_or("from");
     let cmp = c["comparator"].as_str().unwrap_or("contains");
     if field == "all" { return "true".into(); }
@@ -548,8 +567,8 @@ fn condition(c: &Value, req: &mut Vec<&'static str>) -> String {
             "not_contains" => format!("not body :contains {}", arg(&vals, |s| s.into())),
             "is" => format!("body :is {}", arg(&vals, |s| s.into())),
             "not_is" => format!("not body :is {}", arg(&vals, |s| s.into())),
-            "starts_with" => format!("body :matches {}", arg(&vals, |s| format!("{s}*"))),
-            "ends_with" => format!("body :matches {}", arg(&vals, |s| format!("*{s}"))),
+            "starts_with" => format!("body :matches {}", arg(&vals, |s| format!("{}*", literal(s)))),
+            "ends_with" => format!("body :matches {}", arg(&vals, |s| format!("*{}", literal(s)))),
             "matches" => format!("body :matches {}", arg(&vals, |s| s.into())),
             "regex" => format!("body :regex {}", arg(&vals, |s| s.into())),
             _ => format!("body :contains {}", arg(&vals, |s| s.into())),
@@ -578,8 +597,8 @@ fn condition(c: &Value, req: &mut Vec<&'static str>) -> String {
         "not_contains" => format!("not header :contains \"{h}\" {}", arg(&vals, |s| s.into())),
         "is" => format!("header :is \"{h}\" {}", arg(&vals, |s| s.into())),
         "not_is" => format!("not header :is \"{h}\" {}", arg(&vals, |s| s.into())),
-        "starts_with" => format!("header :matches \"{h}\" {}", arg(&vals, |s| format!("{s}*"))),
-        "ends_with" => format!("header :matches \"{h}\" {}", arg(&vals, |s| format!("*{s}"))),
+        "starts_with" => format!("header :matches \"{h}\" {}", arg(&vals, |s| format!("{}*", literal(s)))),
+        "ends_with" => format!("header :matches \"{h}\" {}", arg(&vals, |s| format!("*{}", literal(s)))),
         "matches" => format!("header :matches \"{h}\" {}", arg(&vals, |s| s.into())),
         "regex" => format!("header :regex \"{h}\" {}", arg(&vals, |s| s.into())),
         _ => format!("header :contains \"{h}\" {}", arg(&vals, |s| s.into())),
@@ -770,6 +789,10 @@ pub fn generate_meta_with_vacation(meta: &Value, external: &str, server_ext: &[S
         || forward.as_ref().is_some_and(|f| f["enabled"] == true) || audience.is_some();
     let mut m = serde_json::Map::new();
     m.insert("version".into(), json!(if v2 { 2 } else { 1 }));
+    // Editing doesn't undo Bulwark's one-time cleanup of 1.26.1 duplicates.
+    // Keep its marker so Bulwark won't mistake a genuine external rule for a leftover.
+    let external_rules_checked = meta[EXTERNAL_RULES_CHECKED] == true;
+    if external_rules_checked { m.insert(EXTERNAL_RULES_CHECKED.into(), json!(true)); }
     m.insert("rules".into(), json!(rules));
     if let Some(v) = vacation { m.insert("vacation".into(), v.clone()); }
     if include_vac { m.insert("includeVacation".into(), json!(true)); }
@@ -788,7 +811,7 @@ pub fn generate_meta_with_vacation(meta: &Value, external: &str, server_ext: &[S
         if guarded { req.extend(SPAM_GUARD_REQUIRES); }
         let period = period_tests(r);
         if period.as_ref().is_some_and(|p| !p.is_empty()) { req.extend(PERIOD_REQUIRES); }
-        let conds: Vec<String> = conds_v.iter().map(|c| condition(c, &mut req)).collect();
+        let conds: Vec<String> = conds_v.iter().map(|c| condition(c, &mut req, external_rules_checked)).collect();
         let mut acts = actions(&acts_v, use_mbid, &mut req);
         if conds.is_empty() || acts_v.is_empty() { continue; }
         let bad_header = conds_v.iter().filter(|c| c["field"] == "header").map(header_name)
@@ -835,7 +858,9 @@ pub fn generate_meta_with_vacation(meta: &Value, external: &str, server_ext: &[S
     if include_vac {
         lines.push(String::new());
         lines.push("# Vacation auto-reply".into());
-        let once = if once { " :once" } else { "" };
+        // Bulwark recognizes its plain include, but would keep a :once include as external
+        // and write a second one on save. Use its form for these scripts.
+        let once = if once && !external_rules_checked { " :once" } else { "" };
         let inc = format!(r#"include :personal :optional{once} "{}";"#, esc_line(vacation_script));
         match narrow {
             Some(a) => {
@@ -1196,10 +1221,72 @@ mod tests {
     }
 
     #[test]
+    fn bulwark_external_rules_marker_round_trips() {
+        // Bulwark 1.26.3 output for the upstream quoting fixture.
+        let script = r##"/* @metadata:begin
+{"version":1,"externalRulesChecked":true,"rules":[{"id":"q1","name":"Quote \" backslash \\ and *\/ end","enabled":true,"matchType":"all","conditions":[{"field":"header","headerName":"X-Review","comparator":"contains","value":"quoted \"value\" \\ *\/"}],"actions":[{"type":"add_label","value":"odd \"label\""}],"stopProcessing":false}]}
+@metadata:end */
+
+require ["imap4flags"];
+
+# Rule: Quote " backslash \ and */ end
+if header :contains "X-Review" "quoted \"value\" \\ */" {
+    addflag "$label:odd \"label\"";
+}
+"##;
+        let p = super::parse(script);
+        assert!(!p.locked);
+        assert_eq!(super::generate_meta(&p.metadata, &p.external, &[]), script);
+    }
+
+    #[test]
+    fn marked_external_rules_survive_edits() {
+        let script = r##"/* @metadata:begin
+{"version":1,"externalRulesChecked":true,"rules":[{"id":"x","name":"News","enabled":true,"matchType":"all","conditions":[{"field":"subject","comparator":"starts_with","value":"News?"}],"actions":[{"type":"star"}],"stopProcessing":false}]}
+@metadata:end */
+
+require ["imap4flags"];
+
+# Rule: News
+if header :matches "Subject" "News\\?*" {
+    addflag "\\Flagged";
+}
+
+# --- External rules (managed outside Bulwark) ---
+# Rule: News
+if header :matches "Subject" "News?*" {
+    addflag "\\Flagged";
+}
+"##;
+        let p = super::parse(script);
+        assert!(!p.locked);
+        assert_eq!(super::generate_meta(&p.metadata, &p.external, &[]), script);
+
+        // The external rule looks like the older form of News, but is not a duplicate.
+        let mut rules = p.metadata["rules"].as_array().unwrap().clone();
+        rules[0]["actions"][0]["type"] = json!("mark_read");
+        let mut m = super::with_rules(&p.metadata, &rules);
+        m["includeVacation"] = json!(true);
+        let saved = super::generate_meta_with_vacation(&m, &p.external, &[], "managed", true, false);
+        let again = super::parse(&saved);
+        assert!(!again.locked);
+        assert_eq!(again.metadata["externalRulesChecked"], true);
+        assert_eq!(again.metadata["rules"], json!(rules));
+        assert_eq!(again.include_name.as_deref(), Some("managed"));
+        assert!(!saved.contains(":once"));
+        assert!(saved.contains(r#"addflag "\\Seen";"#));
+        assert_eq!(again.external, p.external);
+    }
+
+    #[test]
     fn unknown_or_bad_extras_stay_locked() {
         let s = |m: serde_json::Value| format!("/* @metadata:begin\n{m}\n@metadata:end */\n");
         assert!(super::parse(&s(json!({"version": 3, "rules": []}))).locked);
-        assert!(super::parse(&s(json!({"version": 1, "rules": [], "other": 1}))).locked);
+        assert!(super::parse(&s(json!({"version": 1, "externalRulesChecked": true, "rules": [], "other": 1}))).locked);
+        for value in [json!(false), json!("true"), json!(1), json!(null)] {
+            assert!(super::parse(&s(json!({"version": 1, "rules": [], "externalRulesChecked": value}))).locked, "{value}");
+        }
+        assert!(!super::generate(&[], "").contains("externalRulesChecked"));
         assert!(super::parse(&s(json!({"version": 2, "rules": [{"activeFrom": "soon"}]}))).locked);
         assert!(super::parse(&s(json!({"version": 2, "rules": [], "vacationAudience": {"only": "x", "domains": []}}))).locked);
         assert!(!super::parse(&s(json!({"version": 2, "rules": [], "vacationAudience": {"only": "internal", "domains": ["a.de"]}}))).locked);
@@ -1335,7 +1422,7 @@ mod tests {
             let parsed = super::parse(&original);
             let include = parsed.include_name.as_deref().unwrap_or(crate::vacation::VACATION_SCRIPT_NAME);
             let saved = super::generate_meta_with_vacation(&parsed.metadata, &parsed.external, &ext, include, false, parsed.audience_idle);
-            let same = !parsed.locked && saved.trim_end() == original.trim_end();
+            let same = !parsed.locked && saved == original;
             let known = case["knownFailure"].as_str();
             match (same, known) {
                 (true, None) => eprintln!("PASS {name}"),
