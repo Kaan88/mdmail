@@ -72,12 +72,21 @@ pub fn participant_email(p: &Value) -> Option<String> {
     p["sendTo"].as_object().and_then(|o| o.values().filter_map(|v| v.as_str()).map(norm_addr).find(|e| !e.is_empty()))
 }
 
-fn is_organizer(p: &Value) -> bool { p["roles"]["owner"] == true || p["roles"]["chair"] == true }
+/// Whether `p` organises `ev`. A chair can be any guest an outside invitation names, so the role
+/// counts only for the organizer's own address, or where nothing else says who organises.
+fn is_organizer(ev: &Value, p: &Value) -> bool {
+    if p["roles"]["owner"] == true { return true; }
+    if p["roles"]["chair"] != true { return false; }
+    match ev["organizerCalendarAddress"].as_str().map(norm_addr).filter(|a| !a.is_empty()) {
+        Some(org) => participant_email(p) == Some(org),
+        None => !ev["participants"].as_object().is_some_and(|o| o.values().any(|p| p["roles"]["owner"] == true)),
+    }
+}
 
 /// The organizer's address: an owner/chair participant, else organizerCalendarAddress.
 pub fn organizer(ev: &Value) -> Option<(String, String)> {
     let ps = ev["participants"].as_object();
-    let by_role = ps.and_then(|o| o.values().find(|p| is_organizer(p)));
+    let by_role = ps.and_then(|o| o.values().find(|p| is_organizer(ev, p)));
     let by_addr = ev["organizerCalendarAddress"].as_str().and_then(|a| ps.and_then(|o| o.values().find(|p| p["calendarAddress"].as_str() == Some(a))));
     if let Some(p) = by_role.or(by_addr) {
         let e = participant_email(p).unwrap_or_default();
@@ -99,7 +108,7 @@ pub fn my_participant(ev: &Value, mine: &[String]) -> Option<(String, String)> {
     };
     let mut best: Option<(usize, &String, &str)> = None;
     for (id, p) in ps {
-        if is_organizer(p) && p["roles"]["attendee"] != true { continue; }
+        if is_organizer(ev, p) && p["roles"]["attendee"] != true { continue; }
         let Some(pos) = lower.iter().position(|m| !m.is_empty() && matches(p, m)) else { continue };
         let status = p["participationStatus"].as_str().filter(|s| !s.is_empty()).unwrap_or("needs-action");
         let rank = if status != "needs-action" { 0 } else { lower.len() } + pos;
@@ -114,7 +123,7 @@ pub fn i_organize(ev: &Value, mine: &[String]) -> bool {
 }
 
 fn looks_like_reply(ev: &Value) -> bool {
-    ev["participants"].as_object().is_some_and(|o| o.values().any(|p| p["roles"]["attendee"] == true && !is_organizer(p)
+    ev["participants"].as_object().is_some_and(|o| o.values().any(|p| p["roles"]["attendee"] == true && !is_organizer(ev, p)
         && (p["participationStatus"].as_str().is_some_and(|s| s != "needs-action") || p["participationComment"].is_string())))
 }
 
@@ -126,7 +135,7 @@ pub fn method(ev: &Value, raw_ics: Option<&str>) -> Method {
     if let Some(m) = raw_ics.map(method_from_ics).filter(|m| *m != Method::Unknown) { return m; }
     if ev["status"] == "cancelled" { return Method::Cancel; }
     if looks_like_reply(ev) { return Method::Reply; }
-    if ev["participants"].as_object().is_some_and(|o| o.values().any(is_organizer)) { return Method::Request; }
+    if ev["participants"].as_object().is_some_and(|o| o.values().any(|p| is_organizer(ev, p))) { return Method::Request; }
     Method::Unknown
 }
 
@@ -534,7 +543,7 @@ pub fn participants_asked_again(ev: &Value) -> Option<Value> {
     let mut asked = false;
     let mut out = serde_json::Map::new();
     for (id, p) in ps {
-        let is_org = is_organizer(p) || (org.is_some() && participant_email(p) == org);
+        let is_org = is_organizer(ev, p) || (org.is_some() && participant_email(p) == org);
         let st = p["participationStatus"].as_str().unwrap_or("");
         if is_org || st.is_empty() || st == "needs-action" { out.insert(id.clone(), p.clone()); continue; }
         let mut p = p.clone();
@@ -611,7 +620,7 @@ impl Proposal {
 fn has_answered_attendees(ev: &Value) -> bool {
     let org = stored_organizer(ev);
     ev["participants"].as_object().is_some_and(|o| o.values().any(|p| {
-        let is_org = is_organizer(p) || (org.is_some() && participant_email(p) == org);
+        let is_org = is_organizer(ev, p) || (org.is_some() && participant_email(p) == org);
         !is_org && !matches!(p["participationStatus"].as_str().unwrap_or(""), "" | "needs-action" | "declined")
     }))
 }
@@ -793,7 +802,7 @@ pub fn proposal(stored: &[Value], counter: &Value, sender: Option<&str>, mine: &
     // can put in From), and not one of the user's own addresses
     let is_mine = |a: &str| mine.iter().any(|m| norm_addr(m) == a);
     let from = |target: &Value| s.as_ref().is_some_and(|s| !is_mine(s) && stored_organizer(target).as_deref() != Some(s.as_str())
-        && target["participants"].as_object().is_some_and(|o| o.values().any(|p| !is_organizer(p) && p["roles"]["attendee"] != false && participant_email(p).as_deref() == Some(s.as_str()))));
+        && target["participants"].as_object().is_some_and(|o| o.values().any(|p| !is_organizer(target, p) && p["roles"]["attendee"] != false && participant_email(p).as_deref() == Some(s.as_str()))));
     if let Some(target) = counter_target(stored, counter) {
         // a proposal without a zone is read in the event's own, as for an occurrence of a series
         let counter = &in_occurrence_zone(&target, counter);
@@ -912,7 +921,7 @@ pub fn trust(ev: &Value, method: &Method, from: Option<&str>, auth: &[crate::aut
     let from_attendee = matches!(method, Method::Reply | Method::Counter | Method::Refresh);
     // a COUNTER may carry the whole attendee list with others' answers in it: the sender is
     // expected to be one of its attendees, not the first who answered
-    let attendees: Vec<String> = ev["participants"].as_object().map(|o| o.values().filter(|p| !is_organizer(p)).filter_map(participant_email).map(|e| norm_addr(&e)).collect()).unwrap_or_default();
+    let attendees: Vec<String> = ev["participants"].as_object().map(|o| o.values().filter(|p| !is_organizer(ev, p)).filter_map(participant_email).map(|e| norm_addr(&e)).collect()).unwrap_or_default();
     let expected = if *method == Method::Counter {
         sender.clone().filter(|s| attendees.contains(s)).or_else(|| attendees.first().cloned())
     } else if from_attendee {
@@ -982,6 +991,29 @@ mod tests {
         assert!(my_participant(&only_owner, &["o@x".into()]).is_none());
         let stalwart = json!({"organizerCalendarAddress": "mailto:boss@x.org", "participants": {"b": {"calendarAddress": "mailto:boss@x.org", "name": "Boss"}}});
         assert_eq!(organizer(&stalwart), Some(("Boss".into(), "boss@x.org".into())));
+    }
+
+    #[test]
+    fn a_guest_marked_as_chair_is_not_the_organizer() {
+        use crate::auth::parse;
+        // ATTENDEE;ROLE=CHAIR as Stalwart 1.3 and 1.4 (through jmap_compat) hand it over; the guest comes first
+        let e = json!({"@type": "Event", "uid": "u", "organizerCalendarAddress": "mailto:boss@acme.com", "participants": {
+            "a": {"calendarAddress": "mailto:guest@evil.net", "roles": {"chair": true}, "participationStatus": "needs-action"},
+            "b": {"calendarAddress": "mailto:boss@acme.com", "roles": {"owner": true}}}});
+        let guest = ["guest@evil.net".to_string()];
+        assert_eq!(organizer(&e).unwrap().1, "boss@acme.com");
+        assert_eq!(my_participant(&e, &guest), Some(("a".into(), "needs-action".into())), "the chair can answer");
+        assert!(!i_organize(&e, &guest));
+        let warned = |e: &Value| trust(e, &Method::Request, Some("guest@evil.net"), &parse("mx; spf=pass smtp.mailfrom=x@evil.net"), true, &[]).is_some();
+        assert!(warned(&e), "a chair who sends it is not the organizer it names");
+        // also when the organizer is not among the participants
+        let mut alone = e.clone();
+        alone["participants"].as_object_mut().unwrap().remove("b");
+        assert_eq!(organizer(&alone).unwrap().1, "boss@acme.com");
+        assert!(warned(&alone) && my_participant(&alone, &guest).is_some());
+        // a chair is all there is to go by
+        alone.as_object_mut().unwrap().remove("organizerCalendarAddress");
+        assert!(i_organize(&alone, &guest));
     }
 
     #[test]

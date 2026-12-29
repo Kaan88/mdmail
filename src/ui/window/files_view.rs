@@ -703,8 +703,7 @@ impl Shell {
         }
         let question = self.files.upload.take().unwrap();
         let existing = files::children(&question.cwd);
-        let version = |nodes: &[Value], name: &str| nodes.iter()
-            .find(|n| n["name"] == name && !files::is_dir(n))
+        let version = |nodes: &[Value], name: &str| transfer::met(nodes, name, false)
             .map(|n| (files::raw_id(n), n["blobId"].clone(), n["modified"].clone()));
         if question.asking.choices.iter().any(|(name, choice)| *choice == transfer::Choice::Replace
             && version(&question.original, name) != version(&existing, name)) {
@@ -718,7 +717,7 @@ impl Shell {
         let Some(u) = self.files.upload.as_mut() else { return; };
         let Some((conflict, _)) = u.asking.current() else { return; };
         let path = match &u.job {
-            transfer::Job::Files(paths) => paths.iter().find(|p| p.file_name().is_some_and(|n| n.to_string_lossy() == conflict.name)),
+            transfer::Job::Files(paths) => paths.iter().find(|p| transfer::file_name(p, "file") == conflict.name),
             transfer::Job::Folder(path) => Some(path),
         }.cloned();
         let Some(path) = path else { return; };
@@ -1318,7 +1317,7 @@ impl Shell {
         let rect = fr.card;
         let is_folder = conflict.kind == transfer::Kind::Folder;
         let x = rect.x + 25.0;
-        let existing = question.original.iter().find(|n| n["name"] == *name && files::is_dir(n) == is_folder);
+        let existing = transfer::met(&question.original, name, is_folder);
         let (icon, tint) = if is_folder { (icons::FOLDER, pal.folder) } else { (files_page::file_icon(name), files_page::file_tint(name)) };
         let folder = if question.cwd.is_empty() { "My files".into() } else {
             files::node(&question.cwd).and_then(|n| n["name"].as_str().map(str::to_owned)).unwrap_or_else(|| "Folder".into())

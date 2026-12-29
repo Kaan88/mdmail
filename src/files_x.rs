@@ -249,8 +249,22 @@ impl Choice {
 
 /// What in the folder an upload meets: (name, is a folder, raw id). Symlinks are left out:
 /// their name is taken, but they can't be replaced (file-store.ts:508-509).
+/// Of two names that only differ in how their accents are stored, the exact NFC one comes last.
 pub fn existing_entries(children: &[Value]) -> Vec<(String, bool, String)> {
-    children.iter().filter(|n| !is_other(n)).map(|n| (nfc(n["name"].as_str().unwrap_or("")), is_dir(n), raw_id(n))).collect()
+    exact_last(children.iter().filter(|n| !is_other(n))).into_iter().map(|n| (nfc(n["name"].as_str().unwrap_or("")), is_dir(n), raw_id(n))).collect()
+}
+
+/// A folder an older server filled can hold one name in two Unicode forms. Everything that looks
+/// a name up takes the last match in this order: the exact NFC name where there is one.
+fn exact_last<'a>(nodes: impl Iterator<Item = &'a Value>) -> Vec<&'a Value> {
+    let mut nodes: Vec<_> = nodes.collect();
+    nodes.sort_by_cached_key(|n| n["name"].as_str().is_some_and(|name| nfc(name) == name));
+    nodes
+}
+
+/// The node an upload named `name` (NFC) meets in a folder, the one Replace would overwrite.
+pub fn met<'a>(children: &'a [Value], name: &str, dir: bool) -> Option<&'a Value> {
+    exact_last(children.iter().filter(|n| !is_other(n) && is_dir(n) == dir && n["name"].as_str().is_some_and(|x| nfc(x) == name))).pop()
 }
 
 /// What of `incoming` clashes with `existing`, in order; only a file over a file and a folder
@@ -349,7 +363,7 @@ pub fn replace_blob(c: &Client, acc: &str, id: &str, blob: &str) -> Result<(), S
 pub type ChildIndex = HashMap<(String, String, bool), String>;
 
 pub fn child_index(nodes: &[Value], acc: &str) -> ChildIndex {
-    nodes.iter().filter(|n| acc_of(n) == acc && !is_other(n))
+    exact_last(nodes.iter().filter(|n| acc_of(n) == acc && !is_other(n))).into_iter()
         .filter_map(|n| Some(((n["parentId"].as_str().unwrap_or("").to_string(), nfc(n["name"].as_str()?), is_dir(n)), raw_id(n))))
         .collect()
 }
@@ -383,7 +397,7 @@ pub enum Job {
 }
 
 /// A name on disk as the server stores it: macOS can hand out decomposed accents.
-fn file_name(p: &std::path::Path, fallback: &str) -> String { p.file_name().map(|n| nfc(&n.to_string_lossy())).unwrap_or_else(|| fallback.into()) }
+pub fn file_name(p: &std::path::Path, fallback: &str) -> String { p.file_name().map(|n| nfc(&n.to_string_lossy())).unwrap_or_else(|| fallback.into()) }
 
 /// The names an upload puts right into the target folder (the files, or the folder's top), to
 /// ask about with [`find_conflicts`] and [`Asking`].
@@ -463,7 +477,7 @@ pub fn run_upload(c: &Client, t: &UploadTarget, job: Job, choices: &HashMap<Stri
             }
             Job::Folder(root) => {
                 let top = file_name(&root, "Folder");
-                let existing_dir = existing.iter().find(|e| e.1 && e.0 == top).map(|e| e.2.clone());
+                let existing_dir = existing.iter().rfind(|e| e.1 && e.0 == top).map(|e| e.2.clone());
                 let (top_id, merged) = match (choices.get(&top), existing_dir) {
                     (Some(Choice::Skip), _) => { skipped += count_files(&root); return Ok(()); }
                     (Some(Choice::Replace), Some(id)) => (id, true),
@@ -472,6 +486,8 @@ pub fn run_upload(c: &Client, t: &UploadTarget, job: Job, choices: &HashMap<Stri
                 // breadth-first: each directory is there before what is inside it; a merged
                 // folder reuses its subfolders and replaces files of the same name
                 let mut queue = vec![(root.clone(), top_id, merged)];
+                // two files on disk can have the same name in NFC: the second goes beside the first
+                let mut replaced = HashSet::new();
                 while let Some((dir, id, merged)) = queue.pop() {
                     let mut entries: Vec<_> = std::fs::read_dir(&dir).map_err(|e| e.to_string())?.filter_map(|e| e.ok()).collect();
                     entries.sort_by_key(|e| e.file_name());
@@ -487,7 +503,7 @@ pub fn run_upload(c: &Client, t: &UploadTarget, job: Job, choices: &HashMap<Stri
                             }
                         } else {
                             let t = crate::compose::mime_for(&name);
-                            let r = put(&e.path(), &name).and_then(|blob| match there(false) {
+                            let r = put(&e.path(), &name).and_then(|blob| match there(false).filter(|old| replaced.insert(old.clone())) {
                                 Some(old) => replace_blob(c, acc, &old, &blob),
                                 None => crate::files::create_in(c, draft, acc, Some(&id), &name, Some((&blob, t))).map(|_| ()),
                             });
@@ -673,6 +689,47 @@ mod tests {
             assert_eq!(plan_file_uploads(&[on_disk[0].name.clone()], &existing, &taken_names(&kids), &choices), [Step::Replace("f".into())]);
             assert_eq!(child_named(&child_index(&kids, "A"), "", "\u{fc}ber.txt", false).as_deref(), Some("f"));
         }
+    }
+
+    #[test]
+    fn replace_takes_the_file_the_question_shows() {
+        // an older server can hold both forms of one name, in any order
+        let (exact, other) = (n("exact", None, "\u{fc}ber.txt", false, 1), n("other", None, "u\u{308}ber.txt", false, 2));
+        let name = "\u{fc}ber.txt".to_string();
+        for kids in [[exact.clone(), other.clone()], [other, exact]] {
+            assert_eq!(met(&kids, &name, false).map(raw_id).as_deref(), Some("exact"));
+            assert!(met(&kids, &name, true).is_none());
+            let choices = HashMap::from([(name.clone(), Choice::Replace)]);
+            assert_eq!(plan_file_uploads(std::slice::from_ref(&name), &existing_entries(&kids), &taken_names(&kids), &choices), [Step::Replace("exact".into())]);
+            assert_eq!(child_named(&child_index(&kids, "A"), "", &name, false).as_deref(), Some("exact"));
+        }
+    }
+
+    // macOS treats both names as one file, so they cannot stand side by side there
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_merged_folder_keeps_two_files_with_the_same_name_in_nfc() {
+        let dir = scratch("twins");
+        std::fs::write(dir.join("\u{fc}ber.txt"), b"one").unwrap();
+        std::fs::write(dir.join("u\u{308}ber.txt"), b"two").unwrap();
+        let top = file_name(&dir, "Folder");
+        let sets = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let log = sets.clone();
+        let c = Client::fake("https://mail.example.test", "A", &[CAP], move |calls| {
+            if calls[0][0] == "blob/upload" { return Ok(vec![json!(["blob/upload", {"blobId": calls[0][1]["text"]}, "u"])]); }
+            log.lock().unwrap().push(calls[0][1].clone());
+            Ok(vec![json!(["FileNode/set", {"created": {"n": {"id": "new"}}}, "s"])])
+        });
+        let t = UploadTarget { draft: false, acc: "A".into(), parent: None, existing: vec![(top.clone(), true, "d".into())], taken: HashSet::from([top.clone()]),
+            replacement_versions: HashMap::new(), ix: ChildIndex::from([(("d".into(), "\u{fc}ber.txt".into(), false), "f".into())]) };
+        let said = run_upload(&c, &t, Job::Folder(dir.clone()), &HashMap::from([(top, Choice::Replace)]));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(said, ("Uploaded 2 files".to_string(), false));
+        let sets = sets.lock().unwrap();
+        assert_eq!(sets.len(), 2);
+        let (old, new) = (&sets[0]["update"]["f"]["blobId"], &sets[1]["create"]["n"]["blobId"]);
+        assert!(old.is_string() && new.is_string() && old != new, "{sets:?}");
+        assert_eq!(sets[1]["onExists"], "rename");
     }
 
     #[test]
