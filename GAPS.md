@@ -133,6 +133,18 @@ planned, or delete it:
   of a single drag, and uses the paragraph for the hit area. Watch the next hosted runs for recurrence.
   The release runs this test too; there, re-run the failed job on the same tag.
 
+## Later: macOS launch test and Servo memory test (2026-12-29)
+
+- **The packaged macOS app stops answering in the launch test.** `tools/desktop-smoke.py` (CI step "Bundle and launch
+  the macOS demo", only on `main`) failed twice on c67ecfa6 at the same place: no answer within 2 seconds to
+  `reader-pref body-from` or `open 0` in `check_web_reader` (run 52533365583, attempts 1 and 3). Cause unknown. The
+  last pass was eff99f23 with Rust 1.100.1; both failures used 1.101.0. A diagnosis (run 52569634896) passed 3 of 3
+  launches with the old code on 1.101.0 and 3 of 3 with the new code on 1.100.1; the new code on 1.101.0 got no Mac
+  runner. Next: run that one, and CI's exact steps (tests and disk image first), with a stack sample at the
+  timeout. The owner released 0.23.0 with this open. The release workflow does not run the launch test.
+- **Servo `profile_private_memory_lifecycle` can fail by chance on Windows.** Run 52512671726 (#187) measured 111.5 MiB
+  against a limit of 107.9 and passed on the re-run with the same code. If it fails again, look for a real leak.
+
 ## Owner todos (2026-12-24)
 
 - **Later: the Servo reader is very slow with a big pasted Excel table.** A real message (the owner has the .eml)

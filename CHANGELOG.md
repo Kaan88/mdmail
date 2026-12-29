@@ -5,7 +5,7 @@ GitHub release, its first line is the note Hub shows, and a release is refused w
 has no section here. Before tagging, rename "Unreleased" to the version and the date, for
 example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
-## Unreleased
+## 0.23.0 — 2026-12-29
 
 Calendars and files work with Stalwart 1.4. Filters saved by recent versions of Bulwark can be edited in mdmail again.
 
