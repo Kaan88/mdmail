@@ -29,7 +29,8 @@ This repository is public. `tools/privacy-check.sh` stops a push that carries pe
 
 - **content:** each file and each line added by each commit, also when a later commit removes it, for private patterns, home folders of
   real users, private keys and tokens. Text with NUL bytes (UTF-16) is refused unless the file type is on the script's list;
-- **names, messages and addresses:** every e-mail address must be a GitHub `noreply` address or `noreply@anthropic.com`.
+- **names, messages and addresses:** every e-mail address must be a GitHub `noreply` address, `noreply@anthropic.com` or
+  `noreply@openai.com`.
 
 Turn it on once per clone:
 

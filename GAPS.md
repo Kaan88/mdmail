@@ -97,6 +97,9 @@ Last checked against the code on 2026-12-29 (0.23.0).
     `a_waiting_open_never_opens_unwanted_or_half_made` on Windows.
 - `avatars::tests::gravatar_on_asks_for_the_photo_once_and_falls_back_to_initials` fails when the suite runs one
   test at a time. Not traced yet.
+- **`tools/privacy-check.sh` always fails** on a made-up web address in a test in `src/vcard.rs` (the directory
+  entry on `dir.example.com`), which it takes for a home folder. With the pre-push hook on, every push would stop. Change the
+  test's address or the rule for `/users/`.
 - No workflow runs `tools/test_upstream_watch.py`.
 
 ## Not tried by hand yet
