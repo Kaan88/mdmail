@@ -469,6 +469,13 @@ pub struct State {
     pub pk_desc: String, pub pk_key: String,
     pub enc_pick: Option<String>,
     pub enc_append: bool, pub enc_spam: bool,
+    /// S/MIME key import form (Settings > Password & sign-in): the two files' paths and the
+    /// optional passphrase, kept in memory only until the import runs or the form closes
+    /// (stored in the keystore as plain PEM, see src/smime.rs).
+    pub smime_form: bool,
+    pub smime_cert: String,
+    pub smime_key: String,
+    pub smime_pass: String,
 }
 
 impl State {
@@ -520,6 +527,9 @@ impl State {
         self.shown = None;
         self.pk_key.clear();
         self.confirm.clear();
+        // the S/MIME import form's chosen file paths are dropped with the page's other input
+        self.smime_form = false;
+        self.smime_cert.clear(); self.smime_key.clear(); self.smime_pass.clear();
         self.enc_pick = None;
         self.client_secret = Default::default();
         self.client_remove_secret = false;
@@ -642,6 +652,7 @@ pub fn rows(st: &State) -> Option<Vec<SettingRow>> {
     // setting is on its page), so they show whenever the server offers them
     if st.api_keys_available { credential_rows(&mut out, st, Kind::ApiKey); }
     if st.crypto_available { crypto_rows(&mut out, st); }
+    smime_rows(st, &mut out);
     Some(out)
 }
 
@@ -721,6 +732,44 @@ fn crypto_rows(out: &mut Vec<SettingRow>, st: &State) {
     out.push(row("button", "server.sec.pk.add", "", "", "Add public key", false));
 }
 
+/// The reader's S/MIME key (encryption at rest): imported from the UI into the system keystore,
+/// kept on this computer only, never on the server. Shows what is configured and the import form.
+fn smime_rows(st: &State, out: &mut Vec<SettingRow>) {
+    out.push(row("section", "", "S/MIME key", "Your S/MIME certificate and private key, kept in this computer's keychain, to read mail the server stores encrypted.", "", false));
+    match crate::smime::info() {
+        Some(info) => {
+            // the subject is what an S/MIME sender sees; the expiry is its notAfter (UTC)
+            let mut text = format!("{} · expires {}", info.subject, info.not_after);
+            if info.expired { text.push_str(" · expired"); }
+            out.push(row("value", "server.sec.smime.status", "S/MIME key", "", &text, false));
+        }
+        None => {
+            out.push(row("value", "server.sec.smime.status", "S/MIME key", "Import your certificate and private key to read mail the server stores encrypted.", "Not imported", false));
+        }
+    }
+    // the Remove row is offered whenever a key is stored, even one that no longer parses
+    if crate::smime::stored() {
+        out.push(row("button", "server.sec.smime.remove", "", "Forget this key: mail stored encrypted can no longer be read here.", "Remove S/MIME key\u{2026}", false));
+    }
+    if st.smime_form { smime_form_rows(st, out) }
+    else {
+        out.push(row("button", "server.sec.smime.new", "", "Import your S/MIME certificate and private key (PEM files).", "Import S/MIME key\u{2026}", false));
+    }
+}
+
+/// The import form: the two files are picked with the system dialog (the window handles those
+/// buttons), the passphrase is typed here (only needed for an encrypted PKCS#8 key), and Import
+/// reads them and stores the pair.
+fn smime_form_rows(st: &State, out: &mut Vec<SettingRow>) {
+    let cert = if st.smime_cert.is_empty() { "Choose certificate file\u{2026}" } else { st.smime_cert.as_str() };
+    let key = if st.smime_key.is_empty() { "Choose private key file\u{2026}" } else { st.smime_key.as_str() };
+    out.push(row("button", "server.sec.smime.cert", "Certificate file", "Your S/MIME certificate (PEM or DER).", cert, false));
+    out.push(row("button", "server.sec.smime.key", "Private key file", "The private key for this certificate (PKCS#8 or PKCS#1 PEM).", key, false));
+    out.push(row("password", "server.sec.smime.pass", "Key passphrase", "Only for a passphrase-protected key; leave empty otherwise.", &st.smime_pass, false));
+    out.push(row("button", "server.sec.smime.import", "", "Import the certificate and private key into this computer's keychain.", "Import", false));
+    out.push(row("button", "server.sec.smime.cancel", "", "", "Cancel", false));
+}
+
 // ---------------------------------------------------------------- edits and buttons
 
 /// Typing in a field of the page. Nothing is sent.
@@ -754,6 +803,7 @@ pub fn edit(st: &mut State, field: &str, value: &Value) {
         "key.ips" => st.key_ips = text(),
         "pk.desc" => st.pk_desc = text(),
         "pk.key" => st.pk_key = text(),
+        "smime.pass" => st.smime_pass = text(),
         "enc.append" => st.enc_append = value.as_bool().unwrap_or(false),
         "enc.spam" => st.enc_spam = value.as_bool().unwrap_or(false),
         // read-only text (the secret and link being shown): ignore edits
@@ -962,6 +1012,11 @@ pub fn disclosure(st: &mut State, action: &str) -> bool {
         }
         "totp.manage" => st.totp_manage = st.otp_enabled,
         "revoke.keep" => {},
+        "smime.new" => st.smime_form = true,
+        "smime.cancel" => {
+            st.smime_form = false;
+            st.smime_cert.clear(); st.smime_key.clear(); st.smime_pass.clear();
+        }
         "app.new" | "app.more" | "app.cancel" | "key.new" | "key.more" | "key.cancel" => {
             let (name, verb) = action.split_once('.').unwrap();
             let (form, desc, expires, ips) = if name == "app" {
@@ -1116,6 +1171,8 @@ pub fn confirm_prompt(st: &State, what: &str) -> Option<(&'static str, &'static 
         "enc.enable" if st.enc_pick.is_some() => Some(("Turn on encryption at rest?", ENCRYPT_WARNING, "Turn on")),
         "enc.disable" if st.encryption.enabled() => Some(("Turn off encryption at rest?",
             "New mail is stored without encryption from then on. Mail already stored stays encrypted.", "Turn off")),
+        "smime.remove" if crate::smime::stored() => Some(("Remove the S/MIME key?",
+            "Mail the server stores encrypted can no longer be read here until you import the key again.", "Remove")),
         _ => None,
     }
 }
@@ -1333,6 +1390,15 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant, asked: bool) -
                 let calls = update_encryption_calls(&c.account, "Disabled", None, false, false)?;
                 check_singleton_set(&send(c, calls)?, "x:AccountSettings/set", "Failed to update encryption settings")?;
                 Ok(Box::new(|s: &mut State| s.status = "Encryption at rest is off.".into()) as Update)
+            })
+        }
+        "smime.remove" => {
+            if !crate::smime::stored() { return None; }
+            if !confirmed { arm(st); return noop(); }
+            // local only: forget the keychain entries and stop decrypting at once (no server call)
+            run(st, move |_c| {
+                crate::smime::clear_key();
+                Ok(Box::new(move |s: &mut State| s.status = "S/MIME key removed.".into()) as Update)
             })
         }
         _ => None,
@@ -2083,5 +2149,57 @@ mod tests {
         edit(&mut st, "app.expires", &json!("2027-02-03"));
         assert!(button(&mut st, "app.create").is_some());
         assert!(st.status.is_empty());
+    }
+
+    /// The reader's S/MIME key (encryption at rest) section: its status, the import form and the
+    /// confirmed removal. The key is in the process keystore (`crate::smime`), so the test starts
+    /// from a clean slate and skips itself when an env override is in force (it would win over the
+    /// in-memory store under cfg(test)).
+    #[test]
+    fn smime_key_section_lists_imports_and_removes_the_key() {
+        let _store = crate::smime::test_store_lock();
+        crate::smime::clear_key();
+        let env = std::env::var_os(crate::smime::CERT_ENV).is_some() || std::env::var_os(crate::smime::KEY_ENV).is_some();
+        if env { return; }
+        let mut st = page();
+        // no key: the section, its "not imported" status and the Import button; no Remove
+        let r = rows(&st).unwrap();
+        assert!(r.iter().any(|x| x.kind == "section" && x.label == "S/MIME key"));
+        assert_eq!(r.iter().find(|x| x.key == "server.sec.smime.status").map(|x| x.text.as_str()), Some("Not imported"));
+        assert!(r.iter().any(|x| x.key == "server.sec.smime.new"));
+        assert!(!r.iter().any(|x| x.key == "server.sec.smime.remove"), "no Remove without a key");
+        assert!(confirm_prompt(&st, "smime.remove").is_none(), "no question without a key");
+        // the import form opens, shows the two file rows and its Import/Cancel, and closes cleanly
+        assert!(disclosure(&mut st, "smime.new"));
+        st.smime_cert = "/tmp/cert.pem".into(); st.smime_key = "/tmp/key.pem".into();
+        let r = rows(&st).unwrap();
+        assert!(r.iter().any(|x| x.key == "server.sec.smime.cert"));
+        assert!(r.iter().any(|x| x.key == "server.sec.smime.key"));
+        assert!(r.iter().any(|x| x.key == "server.sec.smime.import"));
+        assert!(r.iter().any(|x| x.key == "server.sec.smime.cancel"));
+        assert!(disclosure(&mut st, "smime.cancel"));
+        assert!(!st.smime_form && st.smime_cert.is_empty() && st.smime_key.is_empty());
+        // import the fixture key: the status shows it, Remove is offered and confirms
+        crate::smime::import_pem(
+            include_bytes!("../tests/fixtures/smime/cert.pem"),
+            include_bytes!("../tests/fixtures/smime/key.pem"),
+            None,
+        ).unwrap();
+        assert!(crate::smime::stored());
+        let r = rows(&st).unwrap();
+        assert!(r.iter().any(|x| x.key == "server.sec.smime.remove"));
+        assert!(r.iter().find(|x| x.key == "server.sec.smime.status").map(|x| x.text.as_str()).unwrap_or("").contains("expires"));
+        let (_, _, action) = confirm_prompt(&st, "smime.remove").expect("the question");
+        assert_eq!(action, "Remove");
+        // the dialog's answer runs the removal at once, with no server request
+        let c = Client::fake("https://mail.example.test", "test", &[], |_| unreachable!("removal makes no request"));
+        st.owner = c.state_key();
+        let job = confirmed_button(&mut st, "smime.remove").expect("the job");
+        assert!(st.busy);
+        let shared: Shared = std::sync::Arc::new(std::sync::Mutex::new(crate::server_settings::Cache::default()));
+        shared.lock().unwrap().sec = st;
+        job(&c, &shared).expect("removed");
+        assert!(!crate::smime::stored(), "clear_key ran");
+        assert!(crate::smime::info().is_none());
     }
 }

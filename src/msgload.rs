@@ -192,6 +192,7 @@ fn fetch_in(c: &jmap::Client, id: &str, shared: Option<&String>, want_thread: bo
                 if prefetch && crate::tnef::has_tnef(&m) { refuse(key, gen); return Err("winmail.dat".into()); }
                 inline_cid_images(c, &mut m);
                 crate::tnef::expand_message(c, &mut m);
+                crate::smime::expand_message(c, &mut m);
                 // the body is prepared (joined once, sanitised) here, off the UI thread, and cached
                 // with it, so reopening the message skips the sanitisation
                 let prepared = std::sync::Arc::new(crate::prepare_message_body(&m));
@@ -267,7 +268,13 @@ pub fn fetch_plain(c: &jmap::Client, id: &str) -> Result<Arc<Value>, String> {
     let acct = c.account_scope();
     let shared = unified::parse_row(id).and_then(|(_, shared, _)| shared);
     if let Some(m) = bodycache::with(|b| b.get(&acct, id)) { return Ok(for_row(m, id, shared)); }
-    c.email_body(unified::real_id(id)).map(|m| for_row(Arc::new(m), id, shared))
+    c.email_body(unified::real_id(id)).map(|mut m| {
+        // the text-only reader reads encrypted messages too: decrypt the body here,
+        // the same graceful fallback (no key / not decryptable leaves the raw
+        // "no text, smime.p7m attachment" state) as the HTML reader.
+        crate::smime::expand_message(c, &mut m);
+        for_row(Arc::new(m), id, shared)
+    })
 }
 
 /// A row of the conversation strip.

@@ -1265,7 +1265,7 @@ pub fn carry_plan(from: (&str, &str), to: (&str, &str)) -> Carry {
 /// winmail.dat is decoded from its parent and uploaded.
 pub fn carry_blob(from: &Client, to: &Client, to_acc: &str, a: &Value) -> Result<String, String> {
     let mime = a["type"].as_str().filter(|t| !t.is_empty()).unwrap_or("application/octet-stream");
-    if a.get("tnef").is_some() {
+    if a.get("tnef").is_some() || a.get("smime").is_some() {
         return to.upload_to(to_acc, crate::tnef::fetch(from, a)?, mime).map(|u| u.0);
     }
     let blob = a["blobId"].as_str().filter(|b| !b.is_empty()).ok_or("The attachment has no content.")?;

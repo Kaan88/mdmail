@@ -1,0 +1,18 @@
+From: alice@example.test
+To: bob@example.test
+Subject: binary attachment test
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="MBOUND_9"
+
+--MBOUND_9
+Content-Type: text/plain; charset=utf-8
+
+See attached.
+
+--MBOUND_9
+Content-Type: application/octet-stream; name="blob.bin"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="blob.bin"
+
+YXR0YWNobWVudC1ieXRlcy0wMTIzNDU2Nzg5YWJjZGVm
+--MBOUND_9--
