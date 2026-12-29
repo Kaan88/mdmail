@@ -69,6 +69,9 @@ For tests and diagnosis. None is needed to use mdmail.
 | `MDMAIL_DEMO=1`, `mockups`, `mockups-html` or `mockups-banners` | made-up data without a server; needs `MDMAIL_AUTOMATION=1` and a profile of its own |
 | `MDMAIL_WEBVIEW=servo`, `system`, `windowed` or `layers` | picks the message engine or, on Windows, how pages are shown |
 | `MDMAIL_SERVO_LIBRARY`, `MDMAIL_SERVO_LOG=1` | where the Servo library is; log its loads and console lines |
+| `MDMAIL_WEBKIT_GPU=1`, `MD_SHADOW=none` | Linux: let WebKitGTK use the graphics card; draw no window shadow |
+| `MDMAIL_RICH_COMPOSE=0` or `1` | forces the plain-text or formatted composer |
+| `MDMAIL_UPDATE_KIND`, `MDMAIL_UPDATES_DIR` | update tests, with automation on: the kind of installation, where downloads go |
 | `MDMAIL_JMAP_TRACE=<file>` | logs JMAP method names, never content |
 | `MDMAIL_SHOTS_DIR`, `MDMAIL_STARTUP_SHOT` | where automation may save pictures; a picture of the first frame |
 | `MDMAIL_SETTINGS_RENDER_OUT`, `MDMAIL_TEST_UI_FONTS` | the Settings tests: save their pictures; fonts to measure with |

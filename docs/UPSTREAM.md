@@ -41,8 +41,8 @@ Run it by hand from the Actions tab: Upstream, then Run workflow. You can enter 
 version.
 
 The workflow only uses `GITHUB_TOKEN`. watch and report can write issues; every other job can
-only read. Checkouts do not keep the token, and only plan looks releases up, so no step that runs
-third-party code has it. The `upstream` label is created the first time it is needed.
+only read. Checkouts do not keep the token, and only plan and watch use it to look releases up. Neither
+runs third-party code, and no step that does has the token. The `upstream` label is created the first time it is needed.
 
 GitHub turns off scheduled workflows in a repository with no activity for 60 days. When that
 happens, the Actions tab shows it; turn the workflow back on there (Upstream, Enable workflow).

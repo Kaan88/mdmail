@@ -29,7 +29,7 @@ git checkout v0.23.0 -- docs/reviews/settings-polish   # bring a folder back
 | `docs/CLOUD-HANDOFF.md` | the brief for one batch of work in December 2026 |
 | `docs/toolkit-suggestions-2026-12.md` | toolkit pieces to adopt; what is left is in [CRATES-PLAN.md](CRATES-PLAN.md) |
 | `docs/mockups/v35-fontpass.md` | text sizes compared with the mockups in December 2026 |
-| `docs/reviews/`, `review/` | review reports and about 1,900 pictures, 380 MB; open findings are in [REVIEW-FINDINGS.md](REVIEW-FINDINGS.md) |
+| `docs/reviews/`, `review/` | review reports and about 1,900 pictures, 380 MB; open findings are in [GAPS.md](../GAPS.md) and [REVIEW-FINDINGS.md](REVIEW-FINDINGS.md) |
 
 Comments, tests and `spec/parity.csv` still name old plans, such as "PLAN.md v28" or "GAPS P1-3"; those mean the files in this tag. `G-nnn`, `S-…`, `N-nnn`, `U-nnn` and `T-nnn` are rows of the parity table; "lane",
 "U4" and the like are steps of these plans.

@@ -1,6 +1,6 @@
 # Review findings left for later
 
-Low or unlikely findings from reviews of 0.12 to 0.23. None blocked a merge. The code nearby has changed
+Low or unlikely findings from reviews of 0.9 to 0.23. None blocked a merge. The code nearby has changed
 since, so **check that a finding still holds before fixing it**, and delete it here when it is gone. Faults
 people are likely to meet are in [GAPS.md](../GAPS.md).
 
@@ -83,6 +83,11 @@ Numbers such as #128 are the pull requests the finding came from.
   table; the caret can enter a covered slot of a merged cell.
 - Address hints (#176): none for an ending that does not exist (`gmail.con`); a typo saved in a reopened reply loses its
   hint; Cc and Bcc hints come after the To field in the Tab order.
+- A damaged `drafts.json` or `saved-drafts.json` reads as empty, but every later save of a recovery copy fails, so each send asks
+  whether to go on without one. The file is not moved aside (`src/recovery.rs`).
+- After a send, the move to Sent is not checked. If the Sent folder changed in the last 5 minutes, the sent copy can stay a draft
+  (`src/jmap.rs`).
+- When the answer to a read receipt is lost, it counts as not sent, so a second one can go out (`src/mdn.rs`).
 - Learned completion (#42, #43): counts from two devices overwrite each other; a cached copy can count twice; Quit
   Anyway skips learning; a removed login's files can come back during a sync. Ghost text in centred or styled text
   is unchecked.
@@ -116,6 +121,11 @@ Numbers such as #128 are the pull requests the finding came from.
   position jumps when the width changes; absolute local picture paths are read from disk.
 - `winmail.dat` names are decoded by guessing, not by the code page the file states (#176).
 - Turning a photo upright can double its memory for a moment (#176).
+- Linux and macOS: opened attachments lie in the temporary folder with default permissions until sign-out
+  (`fresh_open_dir` in `src/platform/mod.rs`).
+- `files::open_external` has no caller and skips the checks for risky files. Delete it.
+- Mail export checks a message's size only after downloading it (`src/mailexport.rs`), and mbox import has no limit for one message
+  (`src/mailimport.rs`).
 - A crash between write and rename can leave a `.tmp` file behind (#176).
 - Files: the text of a risky link in an HTML preview, and a "0 rows" note on some CSV files (#139).
 - Hover states of a closed Files or Contacts view may be kept (`kit::end_frame`).
@@ -132,6 +142,7 @@ Numbers such as #128 are the pull requests the finding came from.
   line does not count toward the card's size.
 - "This and following" cannot be edited (#154); the assistant points to the event editor.
 - A JMAP request that already runs cannot be cancelled by Stop.
+- An approval card for Claude on this computer can outlive the 1-hour limit of its call and still run (`src/assistant/bridge.rs`).
 - `open_message` still offers the model a choice of tab or window, which does nothing (`src/assistant/tools/jmap.rs`).
 - A tool that times out tells the model "no answer from Thunderbird" (`src/assistant/tools/mod.rs`).
 - Ctrl+K and Ctrl+1 to 4 while the assistant has the keyboard are unchecked.
@@ -184,6 +195,11 @@ Numbers such as #128 are the pull requests the finding came from.
   book into a list for the whole device, and can miss senders that are just being filed.
 - A running mdmail can pair a new refresh token with an old client secret.
 - Sign-in errors show the provider's own text.
+- Signing in without "remember" still fails when the system's key store cannot be read (`src/app.rs`).
+- Browser sign-in (`src/oauth.rs`): an error answer is accepted before its `state` is checked; when registering the client fails,
+  mdmail goes on with a fixed name and the browser can stop there; a lost answer to a token renewal is not asked for again.
+- Linux and macOS: the settings folder, the hand-off token and lock files have default permissions (`src/settings.rs`,
+  `src/instance.rs`).
 - The scrollbar on the sign-in card is only drawn; it cannot be dragged.
 - 0.13.0 and older beside newer versions: "Tell accounts apart", All mail and connected tools can revert until every device
   is updated.
@@ -194,6 +210,7 @@ Numbers such as #128 are the pull requests the finding came from.
   macOS. Keep the checked band inside the control.
 - The save-order test checks only the order of collecting; the filter repaint test presses Edit, not Delete (#129).
 - The Send later test accepts a row lit by the pointer (#137).
+- `tools/stalwart-live-run.sh` passes when its list of tests is empty.
 - No test covers: two accounts with different trust lists, records from a 0.13.0 peer, sign-in with a password code and a
   client secret, a folder role changing while its question is open, or the wait timer and diagonal wheel in Servo.
 - Alt+L and Alt+R are untested on macOS, where Option can change the character.

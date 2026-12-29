@@ -26,7 +26,9 @@ Last checked against the code on 2026-12-29 (0.23.0).
   - Delete, Reply, Archive and the like on a message whose page is still being made open it half made.
 - **Tray and window on Linux.** Opening a windowed mdmail from the tray draws its shadow margin as an opaque
   black band. On X11 the focus request at that moment is dropped, because the window is mapped later. Both are
-  probably fixes in the toolkit.
+  probably fixes in the toolkit. Check whether `MD_SHADOW=none` avoids the band.
+- **Quitting while maximised on Linux or macOS loses the normal window size.** The toolkit's `window_state::capture`
+  knows no normal rectangle there and saves the maximised one. Needs a fix in the toolkit.
 - **macOS: the previous message can show for a moment** before the next one. Reported on 0.8; not checked again
   since the switching work in 0.18.
 
@@ -66,6 +68,21 @@ Last checked against the code on 2026-12-29 (0.23.0).
 
 - **Crash guard and safe mode** (`src/crashguard.rs`). Nothing starts it; only the sender pictures ask whether safe
   mode is on. Connect it or delete it.
+- **A second store for the window's place** (`src/winstate.rs`). Nothing calls it; the toolkit's is used. Delete it once the
+  toolkit remembers the normal size on every system.
+
+## Assistant
+
+- **Claude on macOS and Linux copies the whole Claude program on every turn** into the conversation's temporary folder
+  (`launch_file` in `src/assistant/claude.rs`). With `/tmp` in memory each copy takes RAM, and a `/tmp` that forbids
+  running programs stops it from working.
+
+## Updates
+
+- **Update information is not signed.** `hub.txt` and `mdmail-update*.txt` come from the same GitHub release as the files
+  whose checksums they hold, so whoever can change a release can change both.
+- **macOS and Linux check only the first address** (`src/updater/desktop.rs`). Redirects stay on HTTPS and the checksum is
+  still compared, but Windows also refuses other hosts (`src/updater.rs`).
 
 ## Accessibility (paused by the owner)
 
