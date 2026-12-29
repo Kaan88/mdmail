@@ -73,4 +73,6 @@ pick can say "10, 12, 46".
 - Text completion and known names for the spell check are learned on the device, without AI, and only counts are kept.
 - The assistant always asks before sending and deleting, also in Automatic mode.
 
-**Releases** wait for the owner's approval: [docs/RELEASING.md](docs/RELEASING.md).
+**Releases**
+- They wait for the owner's approval: [docs/RELEASING.md](docs/RELEASING.md).
+- Updates are not signed with a key of our own, and do not need to be. Size and SHA-256 are checked.

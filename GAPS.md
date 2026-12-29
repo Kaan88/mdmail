@@ -79,8 +79,6 @@ Last checked against the code on 2026-12-29 (0.23.0).
 
 ## Updates
 
-- **Update information is not signed.** `hub.txt` and `mdmail-update*.txt` come from the same GitHub release as the files
-  whose checksums they hold, so whoever can change a release can change both.
 - **macOS and Linux check only the first address** (`src/updater/desktop.rs`). Redirects stay on HTTPS and the checksum is
   still compared, but Windows also refuses other hosts (`src/updater.rs`).
 
